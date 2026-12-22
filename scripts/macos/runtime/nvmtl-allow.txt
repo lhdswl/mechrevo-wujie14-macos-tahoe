@@ -1,0 +1,6 @@
+# phxboot: Metal for every app; WindowServer composites on the 780M (armed only)
+-mediaanalysisd
+-photoanalysisd
+-Spotlight
+*
+!WindowServer

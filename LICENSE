@@ -1,0 +1,23 @@
+# Licenses — mechrevo-wujie14-macos-tahoe
+
+This project builds on upstream open-source work and therefore combines code under multiple licenses. Full license texts are stored in [`LICENSES/`](LICENSES/). Third-party attributions and notices are listed in [`NOTICE`](NOTICE).
+
+| Component | License |
+|---|---|
+| Original WUJIE 14 adaptation code, VCN 4.0.2 VideoToolbox/AV1 drivers (`scripts/macmini/phxva/`), `PhxS0ix.kext` (`scripts/macmini/phxs0ix/`), `WujieBar.app` (`apps/WujieBar/`), `PhxAV1Decoder.appex` (`apps/PhxMediaExtensions/`), custom SSDTs, and deployment/verification scripts | MIT ([`LICENSES/MIT.txt`](LICENSES/MIT.txt)), or at your option GPL-2.0-only ([`LICENSES/GPL-2.0-only.txt`](LICENSES/GPL-2.0-only.txt)) |
+| `PhxBringup` (`scripts/macmini/PhxBringup_wujie14.cpp`), `PhxCPPC` (`scripts/macmini/phxcppc/`), `mesboot`, `mtlprobe`, `hangprobe`, and runtime scripts derived from [`luuumi-dev/nullarc`](https://github.com/luuumi-dev/nullarc) / [`QiRanChenk/nullarc`](https://github.com/QiRanChenk/nullarc) | MIT ([`LICENSES/MIT.txt`](LICENSES/MIT.txt)), or at your option GPL-2.0-only ([`LICENSES/GPL-2.0-only.txt`](LICENSES/GPL-2.0-only.txt)) |
+| `PhxAccel` (`scripts/macmini/{nvrm_accel,phxfb,phxagdc}_wujie14.cpp`, `phxaccel-harness/`) and `NVMTLDriver` (`scripts/macmini/{NVMTL*,nvmtl_vk}_wujie14.*`, `scripts/macos/build-out/nvmtl/NVMTLDriver.new`) — derived from NullMoth's macOS driver and `luuumi-dev/nullarc` | **PolyForm Noncommercial 1.0.0** ([`LICENSES/PolyForm-Noncommercial-1.0.0.txt`](LICENSES/PolyForm-Noncommercial-1.0.0.txt)) |
+| AMD Radeon 780M / Phoenix GPU microcode (`hardware-profile/linux-firmware-wujie14/*.bin`, `scripts/macos/ext-display/dcn_3_1_4_dmcub.bin`) from Linux `linux-firmware` | AMD Redistributable Firmware License ([`LICENSES/LICENSE.amdgpu.txt`](LICENSES/LICENSE.amdgpu.txt)): binary redistribution only, no reverse engineering |
+| `XHCILagFix.kext` (`scripts/macmini/xhcilagfix/`) — built against Acidanthera Lilu SDK | BSD-3-Clause / MIT |
+
+## PolyForm Noncommercial 1.0.0 Required Notice
+
+The parts derived from NullMoth (`PhxAccel` and `NVMTLDriver`) may be used, modified, and shared **for noncommercial purposes only**. Anyone receiving them must receive the license terms in [`LICENSES/PolyForm-Noncommercial-1.0.0.txt`](LICENSES/PolyForm-Noncommercial-1.0.0.txt) and the required notice below:
+
+```text
+Required Notice: Copyright (c) 2026 NullMoth Systems (https://nullmothsystems.com)
+```
+
+## No Apple Proprietary Redistribution
+
+This repository does **not** redistribute any Apple proprietary binaries, macOS installers, sealed SSV system files, OEM VBIOS dumps, ACPI `MSDM` keys, or personal SMBIOS serial numbers. All macOS frameworks and runtime dependencies come from the user's own macOS installation; users must generate their own unique SMBIOS identifiers before booting OpenCore.

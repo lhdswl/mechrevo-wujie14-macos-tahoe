@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDisplayName</key>
+	<string>Radeon 780M VCN AV1 Hardware Decoder</string>
+	<key>CFBundleExecutable</key>
+	<string>PhxAV1Decoder</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.wujie14.PhxMediaExtensions.PhxAV1Decoder</string>
+	<key>CFBundleName</key>
+	<string>PhxAV1Decoder</string>
+	<key>CFBundlePackageType</key>
+	<string>XPC!</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>EXAppExtensionAttributes</key>
+	<dict>
+		<key>ClassImplementationID</key>
+		<string>com.wujie14.videodecoder.av1.vcn4</string>
+		<key>CodecInfo</key>
+		<array>
+			<dict>
+				<key>CodecName</key>
+				<string>AV1 (VCN 4.0.2 HW)</string>
+				<key>CodecType</key>
+				<string>av01</string>
+			</dict>
+			<dict>
+				<key>CodecName</key>
+				<string>Phx AV1 Test</string>
+				<key>CodecType</key>
+				<string>pAv1</string>
+			</dict>
+		</array>
+		<key>EXExtensionPointIdentifier</key>
+		<string>com.apple.mediaextension.videodecoder</string>
+		<key>EXPrincipalClass</key>
+		<string>PhxAV1VideoDecoderExtension</string>
+		<key>ObjectName</key>
+		<string>Radeon 780M VCN 4.0.2 AV1 Hardware Decoder</string>
+	</dict>
+	<key>LSMinimumSystemVersion</key>
+	<string>15.0</string>
+</dict>
+</plist>

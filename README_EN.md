@@ -1,0 +1,105 @@
+# MECHREVO WUJIE 14 (Ryzen 7 7840HS / Radeon 780M) — macOS Tahoe Full-Stack Bring-Up
+
+<p align="center">
+  <a href="README.md">简体中文</a> | <strong>English</strong>
+</p>
+
+[![macOS](https://img.shields.io/badge/macOS-Tahoe%2026.7.3%20(x86__64)-black?logo=apple)](https://www.apple.com/macos/)
+[![GPU](https://img.shields.io/badge/Radeon%20780M-Metal%203%20%7C%20GB7%2024%2C780%20(11%2F11)-ED1C24?logo=amd)](https://browser.geekbench.com/v7/gpu/532221)
+[![VCN](https://img.shields.io/badge/VCN%204.0.2-H.264%20%7C%20HEVC%20%7C%20VP9%20%7C%20System%20AV1-2ea44f)](#3-vcn-402-full-codec-hardware-acceleration-including-system-wide-av1)
+[![S0i3](https://img.shields.io/badge/True%20S0i3-0.34%E2%80%930.42%20W%20(99.95%25)-0969da)](#4-true-hardware-s0i3-deep-sleep--runtime-power-management)
+[![SSV](https://img.shields.io/badge/System%20Volume-Zero%20SSV%20Edits-brightgreen)](#architecture--safety-boundaries)
+[![License](https://img.shields.io/badge/License-MIT%20%2F%20PolyForm--NC%201.0-blue)](LICENSE)
+
+Built on top of [`luuumi-dev/nullarc`](https://github.com/luuumi-dev/nullarc), [`QiRanChenk/nullarc`](https://github.com/QiRanChenk/nullarc), and [`nullmoth/nvidia-macos-driver`](https://github.com/nullmoth/nvidia-macos-driver), this repository shares the pure macOS MECHREVO WUJIE 14 (`1002:15bf`, stock 512 MiB BIOS UMA, `2880×1800 @ 120Hz` eDP) kernel/userspace drivers, sanitized OpenCore config, custom ACPI SSDTs, signed artifacts, and companion apps — with **zero sealed macOS SSV system volume modifications**.
+
+---
+
+## Highlights
+
+| Subsystem | Active Components | Measured Live Results on WUJIE 14 (macOS Tahoe `26.7.3`) |
+|---|---|---|
+| **Radeon 780M Metal 3 & GPU Compute** | `PhxBringup` **Build 68** + `PhxAccel` + `NVMTLDriver` (SPIR-V global-barrier `UniformMemory` fix, in-process Compute PSO cache, `VkPipelineCache`, multi-plane `IOSurface` host DMA, read-only host zero-copy, IH v6.0 hardware MSI & multi-workgroup hang recovery) | `2880×1800 @ 120Hz` desktop **`114.4 FPS`**; **Geekbench 7.1.0 Metal `11/11` PASS — `24,780`** ([result](https://browser.geekbench.com/v7/gpu/532221), `kills=0`, `ovf=0`); MSI wakeup hit **`99.98%`** (`WindowServer` CPU `55% → 25.8%`); System Settings → Displays **`~14–30s → 1.27s`**; 4K HEIC thumbnail **`6–7.5×` faster** |
+| **4-Head 4K@60Hz HiDPI & Zero-Copy Scanout** | `PhxAccel.kext` (4-head `DCN_VM_CONTEXT15` zero-copy + off-thread VSYNC-latched async flip + `DSCL0` HiDPI + 120/60Hz + zero-flash wake) + `dmubboot` / `ddcbb` / `local.hdmid` | Built-in eDP `2880×1800@120Hz` + HDMI 2.0 + Dual USB-C DP all **4K@60Hz Retina HiDPI**; scanout flip **`1–6 µs/frame`** (vs `766 µs` SSE, **128–766× faster**), `zc_faults=0`; zero display-sleep/wake flash (`+7 ms` hardware latch) |
+| **VCN 4.0.2 Full Video Codec Suite (incl. System-Wide Native AV1)** | `PhxVADriver.bundle` / `AMDRadeonVADriver2.bundle` + **`PhxAV1VideoDecoder.bundle`** (`NVMTLDriver` auto-registration + `PhxAccel` `debug.phx_av1_cap`) + `PhxAV1Decoder.appex` + `phx_av1` CLI | **H.264** 1080p/4K dec & enc (incl. custom 4×4/8×8 scaling-matrix camera `.MOV` 120/120 bit-exact); **HEVC 8-bit & 10-bit P010** dec & enc (`90–103 fps` 1080p / `52.5 fps` 4K); **VP9 8-bit & 10-bit** MD5 exact (`309 / 227 fps`); **AV1 8-bit & 10-bit** **59/59 AOM MD5 exact** + **native Safari (`com.apple.WebKit.GPU`), Chrome, QuickTime & AVFoundation `'av01'` HW decode** (`powerEfficient: true`, VCN submits verified live) |
+| **True Hardware S0i3 Deep Sleep** | `PhxS0ix.kext` **v21.5.0** + `SSDT-DEEPIDLE.aml` + `PhxBringup` **Build 68** + `local.phxs0ixd` + `edp-on.sh` | Pure battery clamshell **`0.34–0.42 W`** (`99.945%` hardware S0i3 residency); 3-display True S0i3 **`141.84 s`** (`WakeTime 0.54–0.74 s`); single-reveal zero-flash wake; RTC DarkWake block without touching HPET IRQ 8; AC-only `0xAC` lockup fixed (`dc_dirty` BIOS AC preservation + zero `AppleRTC` CMOS race); `~8 s` post-wake single-channel Wi-Fi auto-reconnect |
+| **Zen 4 Power, CPPC & Battery Cold-Boot Fix** | `PhxS0ix.kext` **v21.5.0** (adaptive C2/CC6 on Battery, native C1 on AC, `+2.5s` battery RSMU ALIB, AX200 ASPM L1.2) + `PhxCPPC.kext` **1.0.3** + `GFXOFF/CG` + `local.phxcppcd` | Fixed unplugged battery cold-boot `400/545 MHz` PROCHOT/EDC lock (`phxboot` `54–69s → 8s`, `throttler=0x0`, **36× faster** single-core); battery idle **`3.68–4.03 W`**; Geekbench 7 CPU **`2069` SC / `10027` MC** |
+| **Native Wi-Fi / AirDrop / Instant Hotspot / Audio / Input** | `ForbiddenItlwm 0.7.0-beta.2` + `BTLEAdvFixup 0.9.11` + `BlueToolFixup` + `SimpleHDA` + SN6140 `AppleALC` + `XHCILagFix.kext` + `WujieBar.app` | Native `en0` + `awdl0` AirDrop & iPhone Instant Hotspot (`bluetoothd` 0 crashes); 48 kHz speakers & mic; 1K Hz wireless mouse lag reduced **1000–4000×** via Ring 0 xHCI routing; native menu bar control center `WujieBar.app` |
+
+---
+
+## Hardware & OS Target
+
+| Item | Specification |
+|---|---|
+| **Laptop** | MECHREVO WUJIE 14 |
+| **CPU / iGPU** | AMD Ryzen 7 7840HS (Zen 4 / Phoenix, 8C/16T) · AMD Radeon 780M (`1002:15bf`, rev `0xc7`, subsys `1e50:8018`, 12 CU) |
+| **RAM / BIOS UMA** | 16 GiB LPDDR5-6400 · Stock 512 MiB BIOS UMA (no BIOS UMA mod required) |
+| **Internal Panel** | 14" eDP `2880×1800 @ 120.00 Hz` (`3040×1889` OTG0, `60/120 Hz` + `DSCL0` HiDPI) |
+| **4-Head Topology** | Head 0 `eDP` · Head 1 `HDMI 2.0` (`HPD1 0x53dc`) · Head 2 `USB-C DP #1` (`HPD2 0x53e4`) · Head 3 `USB-C DP #2` (`HPD3 0x53ec`) |
+| **Wi-Fi / BT / Audio** | Intel AX200 (`8086:2723` / `8087:0029`) · Senary SN6140 (`0x14F11F87`, `layout-id=21`) |
+| **Touchpad** | I2C HID `PNP0C50:00 093A:0255` on `AMDI0010:00` |
+| **OS** | macOS Tahoe `26.7.3` (`25G342`, `x86_64`), OpenCore on dedicated ESP, **zero SSV modifications** |
+
+---
+
+## Key Technical Breakthroughs
+
+### 1. Radeon 780M Metal 3, Dynamic GPUVM & Geekbench 7 `11/11` (`24,780`)
+- **512 MiB UMA Adaptation & Non-Contiguous 4K Page Table Pool** (`scripts/macmini/PhxBringup_wujie14.cpp` Build 68): relocates PSP/TMR/SMU tables clear of the `2880×1800` GOP framebuffer, expands GPUVM to 4,096 non-contiguous 4K page tables (`~8 GiB` VA) with automatic empty-PT reclamation (`kVisTotal=2048 MiB`, `kGttCap=4096 MiB`), adds OSSSYS IH v6.0 hardware MSI fence interrupts (`99.98%` hit rate) + kernel IH overflow auto-recovery + looped `SQ_CMD` multi-workgroup hang soft-recovery, and supports read-only `kIODirectionOut` host-pointer zero-copy (`kPteSysRoFlags`).
+- **SPIR-V Global-Memory Workgroup Barrier Fix** (`scripts/macmini/nvmtl_vk_wujie14.c`): `libnvmtl_translate.dylib` lowers wrapper-inlined `@air.wg.barrier(i32 %0, i32 1)` calls (such as `_Z7barrierj(2)` in Geekbench 7 ORB `sort_keypoints`, `face_descriptors`, `find_min_and_max`) to WorkgroupMemory-only `OpControlBarrier(..., 0x108)`, causing RADV/ACO on RDNA3 to omit `s_waitcnt_vscnt(0)` / `s_waitcnt vmcnt(0)` before `s_barrier`. `nvmtl_spirv_fix_wg_dev_barrier()` promotes barriers in LDS-free compute shaders with writable SSBOs by adding `UniformMemory (0x40)` via fresh SPIR-V constant IDs (zero cost on LDS-tiled shaders), lifting Geekbench 7.1.0 Metal from `10/11 (8,663)` to **`11/11 (24,780)`**.
+- **In-Process Compute PSO Cache & Multi-Plane Surface DMA** (`scripts/macmini/NVMTLDevice_wujie14.m`, `NVMTLLibraryLoad_wujie14.m`): adds bounded compute PSO reuse (`countLimit=96`), binary SHA-256 function-constant memoization, device-wide `VkPipelineCache`, per-plane host-page import for NV12/P010 video `IOSurface`s, and `mach_vm_read_overwrite` safety for read-only `CoreAnimation` host pointers — cutting 4K HEIC thumbnail latency by `6–7.5×` and System Settings → Displays load time from `~14–30s` to **`1.27s`**.
+
+### 2. 4-Head 4K@60Hz HiDPI, DCN 3.1.4 Zero-Copy & Zero-Flash Wake
+- `PhxAccel.kext` (`scripts/macmini/{phxfb,phxagdc,nvrm_accel}_wujie14.cpp`) implements `DCN_VM_CONTEXT15` 4-head zero-copy scanout directly from scattered macOS `IOSurface` pages (`1–6 µs/flip`), off-thread VSYNC-latched async flips (`gIopAsyncFlipVblSeq`), `DSCL0` hardware HiDPI scaling (`1280×800` / `1440×900` / `1680×1050` / `1920×1200`), 4-register S0i3 BLON gate, and `EARLIEST_INUSE`-latched zero-flash display wake (`+7 ms`).
+
+### 3. VCN 4.0.2 Full Codec Hardware Acceleration (Including System-Wide AV1)
+- Pure-C VCN 4.0.2 VideoToolbox drivers (`scripts/macmini/phxva/`), staged on the writable Data-volume firmlink `/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU/` (allowed by Safari's `com.apple.WebKit.GPUProcess.sb` sandbox, **zero SSV edits**):
+  - `PhxVADriver.bundle` / `AMDRadeonVADriver2.bundle`: H.264 (with custom 4×4/8×8 scaling-matrix zigzag→raster scatter fix), HEVC 8-bit & 10-bit P010 decode/encode, VP9 8-bit & 10-bit decode, concurrent `stream_handle` isolation.
+  - **System-Wide Native `'av01'` Hardware Decode**: pure-C `VTVideoDecoder` `CMBaseObject` plugin `PhxAV1VideoDecoder.bundle` (`scripts/macmini/phxva/phx_av1_vt_decoder.c`, 8-bit NV12 + 10-bit P010 + HDR CICP) auto-registered at `VTRating=1000` by `NVMTLDriver.bundle` (`nvmtl_phx_av1_register()`, skipping `WindowServer` with root-only path checks), paired with sysctl-gated `debug.phx_av1_cap` (`IOAVDAV1DecodeCapabilities`, boot-arg `-phx_no_av1_cap`) in `PhxAccel.kext` and kill-switch sync in `phxcppcd.sh`. Verified live across **Safari (`WKWebView` / `com.apple.WebKit.GPU`)**, **Google Chrome** (default GPU sandbox ON), **AVFoundation / QuickTime**, and bare CLI Call #1 (**59/59 AOM conformance MD5 exact**).
+
+### 4. True Hardware S0i3 Deep Sleep & Runtime Power Management
+- `PhxS0ix.kext` **v21.5.0** (`scripts/macmini/phxs0ix/PhxS0ix.cpp`) + `SSDT-DEEPIDLE.aml`:
+  - True AMD PMC `OS_HINT` + CC6 S0i3 (`0.34–0.42 W` clamshell, `141.84 s` 3-display S0i3) with pure ACPI `PM1_EN.RTC_EN` DarkWake blocking (never touching HPET IOAPIC IRQ 8).
+  - Eliminates AC-only `0xAC` wake lockups via `debug.phxs0ix_trace_awake=0` (zero `AppleRTC` Bank 0 CMOS `0x70/0x71` race), `dc_dirty` gating (preserving pristine BIOS `msg=0x49` AC state on AC cold-boot/wake while applying `28 W / 0x12 DC` on battery cold-boot at `+2.5 s` to prevent `400/545 MHz` PROCHOT/EDC lock), and `ctl/idle-cstate=auto` (`C1 HLT` on AC, adaptive `C2/CC6` on Battery for `3.68–4.03 W` idle).
+
+---
+
+## Prerequisites & Quick Start
+
+> ⚠️ **Important Disclaimer**
+> - Intended for **noncommercial research and personal use**. Always keep a working Linux/Windows boot entry or USB OpenCore recovery EFI before touching `OC_EFI` or AuxKC.
+> - **Third-Party Binaries Not Bundled**:
+>   1. **OpenCore & Standard Kexts**: see [`scripts/macos/custom-efi/REQUIRED_KEXTS.md`](scripts/macos/custom-efi/REQUIRED_KEXTS.md).
+>   2. **Vulkan / Translator Runtime**: obtain Mesa RADV (`libvulkan_radeon.dylib`), Vulkan Loader, and `libnvmtl_translate.dylib` (`v3.2`, plus `air-runtime/`) from upstream [`luuumi-dev/nullarc`](https://github.com/luuumi-dev/nullarc) / [`nullmoth/nvidia-macos-driver`](https://github.com/nullmoth/nvidia-macos-driver).
+>   3. **OEM VBIOS (`vbios.bin`, optional for external displays)**: dump your laptop's own ACPI `VFCT` table under Linux (`/sys/firmware/acpi/tables/VFCT`) and extract the embedded AMD VBIOS image to `/Users/Shared/gpu/hdmi/vbios.bin`.
+>   4. **Unique SMBIOS**: generate your own unique `MacBookPro16,1` SMBIOS via [GenSMBIOS](https://github.com/corpnewt/GenSMBIOS) before booting [`scripts/macos/custom-efi/config.sanitized.plist`](scripts/macos/custom-efi/config.sanitized.plist).
+
+### Common Deployment Commands
+```bash
+# 1) Core kernel kexts (PhxBringup B68 / PhxAccel / PhxS0ix / PhxCPPC 1.0.3)
+sudo bash scripts/macos/install_kernel_hardening_b68_v21_4.sh
+sudo bash scripts/macos/install_phxs0ix_v21_5.sh      # PhxS0ix v21.5.0 + idle-cstate=auto
+
+# 2) System-wide native VideoToolbox AV1 ('av01') HW decode (zero SSV edits)
+sudo bash scripts/macos/install_av1_hw_vt.sh          # hot-swap PhxAV1VideoDecoder + NVMTLDriver (no reboot)
+sudo bash scripts/macos/install_av1_phxaccel.sh       # deploy PhxAccel debug.phx_av1_cap + phxcppcd (reboot)
+
+# 3) NVMTLDriver SPIR-V global-barrier fix (Geekbench 7 Metal 11/11 -> 24,780, no reboot)
+sudo bash scripts/macos/install_nvmtl_barrier_fix.sh
+
+# 4) Menu bar control center (WujieBar.app + local.phxcppcd)
+sudo bash scripts/macos/install_wujiebar.sh
+```
+
+### Architecture & Safety Boundaries
+- **Zero SSV Modifications**: All userspace Metal/VideoToolbox bundles live on the writable Data-volume firmlink `/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU/`.
+- **OTA Update Warning**: Remove all `-btleadv*` boot-args in OpenCore `config.plist` before macOS OTA updates; never touch FileVault in System Settings while `amfi=0x80` is enabled.
+- **Verified Hardware Invariants**: Keep `debug.phx_pm_dcn_s0i3=127`, never mask IOAPIC IRQ 8 (HPET), and keep `debug.phxs0ix_trace_awake=0` & `debug.phx_wake_cmos=0`.
+
+---
+
+## Credits & Licenses
+
+See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE) for full terms:
+- [`luuumi-dev/nullarc`](https://github.com/luuumi-dev/nullarc) · [`QiRanChenk/nullarc`](https://github.com/QiRanChenk/nullarc) · [`nullmoth/nvidia-macos-driver`](https://github.com/nullmoth/nvidia-macos-driver) (**PolyForm Noncommercial 1.0.0**, `Copyright (c) 2026 NullMoth Systems`) · [`retropineaple/ForbiddenItlwm`](https://github.com/retropineaple/ForbiddenItlwm) · [Acidanthera](https://github.com/acidanthera)

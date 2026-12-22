@@ -1,0 +1,37 @@
+{
+  "edid_bytes": 256,
+  "monitor_name": "TL140ADXP24-0",
+  "physical_size_cm": [
+    30,
+    19
+  ],
+  "dtd0": {
+    "pixel_clock_khz": 344560,
+    "h_active": 2880,
+    "h_blank": 160,
+    "h_total": 3040,
+    "h_sync_offset": 48,
+    "h_sync_width": 32,
+    "v_active": 1800,
+    "v_blank": 89,
+    "v_total": 1889,
+    "v_sync_offset": 3,
+    "v_sync_width": 6,
+    "refresh_hz": 60.0
+  },
+  "modes": [
+    "2880x1800",
+    "2880x1800",
+    "1920x1200",
+    "1920x1080",
+    "1600x1200",
+    "1680x1050",
+    "1280x1024",
+    "1440x900",
+    "1280x800",
+    "1280x720",
+    "1024x768",
+    "800x600",
+    "640x480"
+  ]
+}

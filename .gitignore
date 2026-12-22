@@ -1,0 +1,10 @@
+.DS_Store
+*.bak
+*.bak-*
+*.orig
+*.tmp
+*.log
+build-cache/
+reference/
+efi-overlay/
+dist/
