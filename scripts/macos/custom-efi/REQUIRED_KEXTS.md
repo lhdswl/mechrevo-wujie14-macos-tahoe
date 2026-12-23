@@ -13,7 +13,7 @@ This document lists the required and recommended third-party OpenCore kernel ext
 | :--- | :--- | :--- |
 | **Lilu.kext** | Essential kernel patching engine required by all other kexts. | [acidanthera/Lilu](https://github.com/acidanthera/Lilu/releases) |
 | **VirtualSMC.kext** | Emulates Apple SMC chip. Its `SMCBatteryManager` plugin gives the battery readout on laptops. | [acidanthera/VirtualSMC](https://github.com/acidanthera/VirtualSMC/releases) |
-| **RestrictEvents.kext** | Blocks unwanted system events, enables CPU name spoofing (`revpatch=cpuname,sbvmm`). | [acidanthera/RestrictEvents](https://github.com/acidanthera/RestrictEvents/releases) |
+| **RestrictEvents.kext** | Blocks unwanted system events and enables Tahoe OTA/update compatibility (`revpatch=sbvmm`, `revcpu=0`). **Do NOT enable `revpatch=cpuname` on macOS Tahoe** — it triggers APFS `_apfs_vnop_verify` `SIGBUS` crashes in `AppleSystemInfo` after long uptime / S0i3 (Acidanthera #2575). | [acidanthera/RestrictEvents](https://github.com/acidanthera/RestrictEvents/releases) |
 | **AMFIPass.kext** | Keeps apps that check AMFI working while the `amfi=0x80` boot-arg (needed to load nullarc into WindowServer) relaxes it; pair with `-amfipassbeta` on Tahoe. | [acidanthera/AMFIPass](https://github.com/acidanthera/AMFIPass/releases) |
 
 ---
@@ -44,7 +44,8 @@ This document lists the required and recommended third-party OpenCore kernel ext
 
 | Kext | Target Hardware | Official Release Repository |
 | :--- | :--- | :--- |
-| **AirportItlwm.kext** / **itlwm.kext** | Intel Wi-Fi cards (e.g. AX200 / AX210). | [OpenIntelWireless/itlwm](https://github.com/OpenIntelWireless/itlwm/releases) |
+| **ForbiddenItlwm.kext** + **BTLEAdvFixup.kext** | **Recommended for Intel AX200 AirDrop & Instant Hotspot on macOS Tahoe** (`ForbiddenItlwm 0.7.0-beta.4+` + `BTLEAdvFixup 0.9.13+` with `BlueToolFixup.kext` + `IntelBluetoothFirmware.kext`, replacing `AirportItlwm`/`itlwm` and disabling `IntelBTPatcher` to avoid Lilu multiroute conflicts; fixes `beta.2` Intel LAR / stale-queue Wi-Fi dropouts). | [retropineaple/ForbiddenItlwm](https://github.com/retropineaple/ForbiddenItlwm/releases) |
+| **AirportItlwm.kext** / **itlwm.kext** | Intel Wi-Fi cards (e.g. AX200 / AX210, legacy non-AWDL alternative). | [OpenIntelWireless/itlwm](https://github.com/OpenIntelWireless/itlwm/releases) |
 | **IntelBluetoothFirmware.kext** + **IntelBTPatcher.kext** | Intel Bluetooth adapters. On Tahoe use a build with Tahoe support (2.5.1 or newer, e.g. [lshbluesky/IntelBluetoothFirmware](https://github.com/lshbluesky/IntelBluetoothFirmware/releases)) together with `BlueToolFixup.kext` from BrcmPatchRAM. | [OpenIntelWireless/IntelBluetoothFirmware](https://github.com/OpenIntelWireless/IntelBluetoothFirmware/releases) |
 | **LucyRTL8125Ethernet.kext** | Realtek 2.5GbE Ethernet controllers. | [Mieze/LucyRTL8125Ethernet](https://github.com/Mieze/LucyRTL8125Ethernet/releases) |
 

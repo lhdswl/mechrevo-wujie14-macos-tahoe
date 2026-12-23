@@ -425,13 +425,21 @@ static NSString *nvmtl_spvcache_path(NSData *air, NSString *stage) {
 @implementation NVMTLAirDigest
 @end
 static const void *NVMTL_AIRDIGEST_KEY = &NVMTL_AIRDIGEST_KEY;
+static BOOL nvmtl_str_is_immutable(NSString *s) {
+    // Foundation's immutable __NSCFString inherits from NSMutableString, so
+    // isKindOfClass:[NSMutableString class] is YES even for immutable strings.
+    // [s copy] returns self in O(1) for immutable strings and allocates a
+    // distinct copy only for genuinely mutable NSMutableString instances.
+    return [s copy] == s;
+}
 static NVMTLAirDigest *nvmtl_air_state(NSString *ll) {
     if (!ll) return nil;
     // Keep the state only on long strings that cannot change: for a short one the hash costs less than the lookup (and a
     // tagged-pointer string cannot hold an associated object), and a state kept on a mutable string would go stale.
-    const BOOL cacheable = ll.length >= 4096 && ![ll isKindOfClass:[NSMutableString class]];
-    NVMTLAirDigest *d = cacheable ? objc_getAssociatedObject(ll, NVMTL_AIRDIGEST_KEY) : nil;
+    const BOOL longStr = ll.length >= 4096;
+    NVMTLAirDigest *d = longStr ? objc_getAssociatedObject(ll, NVMTL_AIRDIGEST_KEY) : nil;
     if (d) return d;
+    const BOOL cacheable = longStr && nvmtl_str_is_immutable(ll);
     NSData *air = [ll dataUsingEncoding:NSUTF8StringEncoding];
     if (!air) return nil;
     d = [NVMTLAirDigest new];
@@ -703,6 +711,7 @@ static int nvmtl_llvm_walk_load(nvmtl_llvm_walk *w, void *library) {
     return 1;
 }
 static nvmtl_llvm_walk gLLVMWalk;
+static void *gLLVMLib;
 
 // Set only when the reader reports an ERROR about a module - it used to only log, so a module the reader
 // had rejected was still compiled. Severity matters: the same handler carries warnings, remarks and notes,
@@ -725,6 +734,7 @@ static BOOL nvmtl_bitcode_reader_ready(void) {
                          stringByAppendingPathComponent:@"air-runtime/libLLVM.dylib"];
         void *library = dlopen(path.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
         if (!library) { nvlog("library: in-memory bitcode reader unavailable: %s", dlerror()); return; }
+        gLLVMLib = library;
 #define NV_LLVM_LOAD(name) do { nv##name = (void *)dlsym(library, #name); if (!nv##name) { nvlog("library: bitcode reader missing " #name); return; } } while (0)
         NV_LLVM_LOAD(LLVMContextCreate);
         NV_LLVM_LOAD(LLVMContextDispose);
@@ -1361,6 +1371,492 @@ static NSString *nvmtl_link_dump_dir(void) {
 static __thread int g_fc_expect_link;
 void nvmtl_fc_expect_link(int on) { g_fc_expect_link = on; }
 BOOL nvmtl_needs_visible_link(NSString *air, NSString *why);
+// PR #68: Pre-specialize large AIR modules containing `air.static_init` (such as CoreAnimation's
+// `ogl_metal_uber.metal` / `fixed_frag_lpf_cpf`, ~694 KB IR with 60 function constants) using
+// the in-process libLLVM before handing the IR to libnvmtl_translate.dylib.
+// Set NVMTL_NO_FC_DCE=1 to disable.
+typedef struct {
+    void *(*CreateMemBufRange)(const char *, size_t, const char *, int);
+    int (*ParseIRInContext)(void *, void *, void **, char **);
+    void *(*CloneModule)(void *);
+    void *(*GetModuleDataLayout)(void *);
+    unsigned long long (*ABISizeOfType)(void *, void *);
+    unsigned long long (*OffsetOfElement)(void *, void *, unsigned);
+    void *(*GetNamedGlobal)(void *, const char *);
+    void *(*GetFirstFunction)(void *);
+    void *(*GetNextFunction)(void *);
+    int (*GetLinkage)(void *);
+    int (*IsDeclaration)(void *);
+    void (*DeleteFunction)(void *);
+    const char *(*GetSection)(void *);
+    void *(*GetInitializer)(void *);
+    int (*IsNull)(void *);
+    int (*IsUndef)(void *);
+    void *(*IsALoadInst)(void *);
+    void *(*IsAStoreInst)(void *);
+    void *(*IsACallInst)(void *);
+    void *(*IsAConstant)(void *);
+    void *(*IsAGlobalVariable)(void *);
+    void *(*IsAGetElementPtrInst)(void *);
+    unsigned long long (*ConstIntGetZExtValue)(void *);
+    void *(*GetCalledValue)(void *);
+    const char *(*GetValueName2)(void *, size_t *);
+    void *(*GetInstructionParent)(void *);
+    void *(*GetBasicBlockParent)(void *);
+    void *(*TypeOf)(void *);
+    unsigned (*GetPointerAddressSpace)(void *);
+    unsigned (*GetVectorSize)(void *);
+    void *(*StructGetTypeAtIndex)(void *, unsigned);
+    void *(*Int1TypeInContext)(void *);
+    void *(*ConstVector)(void **, unsigned);
+    void *(*GetAggregateElement)(void *, unsigned);
+    void (*InstructionEraseFromParent)(void *);
+    void *(*GetFirstBasicBlock)(void *);
+    void *(*GetNextBasicBlock)(void *);
+    void *(*GetFirstInstruction)(void *);
+    void *(*GetNextInstruction)(void *);
+    void *(*RunPassesOnFunction)(void *, const char *, void *, void *);
+} nvmtl_fc_dce_api;
+
+#define NVMTL_FC_DCE_API_NAMES \
+    "LLVMCreateMemoryBufferWithMemoryRange", "LLVMParseIRInContext", "LLVMCloneModule", \
+    "LLVMGetModuleDataLayout", "LLVMABISizeOfType", "LLVMOffsetOfElement", "LLVMGetNamedGlobal", \
+    "LLVMGetFirstFunction", "LLVMGetNextFunction", "LLVMGetLinkage", "LLVMIsDeclaration", \
+    "LLVMDeleteFunction", "LLVMGetSection", "LLVMGetInitializer", "LLVMIsNull", "LLVMIsUndef", \
+    "LLVMIsALoadInst", "LLVMIsAStoreInst", "LLVMIsACallInst", "LLVMIsAConstant", \
+    "LLVMIsAGlobalVariable", "LLVMIsAGetElementPtrInst", "LLVMConstIntGetZExtValue", \
+    "LLVMGetCalledValue", "LLVMGetValueName2", "LLVMGetInstructionParent", "LLVMGetBasicBlockParent", \
+    "LLVMTypeOf", "LLVMGetPointerAddressSpace", "LLVMGetVectorSize", "LLVMStructGetTypeAtIndex", \
+    "LLVMInt1TypeInContext", "LLVMConstVector", "LLVMGetAggregateElement", \
+    "LLVMInstructionEraseFromParent", "LLVMGetFirstBasicBlock", "LLVMGetNextBasicBlock", \
+    "LLVMGetFirstInstruction", "LLVMGetNextInstruction", "LLVMRunPassesOnFunction"
+
+static nvmtl_fc_dce_api gFcDce;
+static BOOL nvmtl_fc_dce_ready(void) {
+    static dispatch_once_t once; static BOOL ok;
+    dispatch_once(&once, ^{
+        if (!nvmtl_bitcode_reader_ready() || !gLLVMLib || !nvLLVMRunPasses) return;
+        static const char *names[] = { NVMTL_FC_DCE_API_NAMES };
+        void **slot = (void **)&gFcDce;
+        for (unsigned k = 0; k < sizeof names / sizeof *names; k++) {
+            if (!(slot[k] = dlsym(gLLVMLib, names[k]))) {
+                nvlog("fc dce: unavailable - libLLVM lacks %s", names[k]);
+                return;
+            }
+        }
+        ok = YES;
+    });
+    return ok;
+}
+
+static int nvmtl_fc_resolve_off(void *dl, void *ptr, void **baseOut, long long *offOut) {
+    if (gFcDce.IsAGlobalVariable(ptr)) { *baseOut = ptr; *offOut = 0; return 1; }
+    if ((gLLVMWalk.IsAConstantExpr(ptr) && gLLVMWalk.GetConstOpcode(ptr) == 29) || gFcDce.IsAGetElementPtrInst(ptr)) {
+        void *base = NULL; long long off = 0;
+        if (!nvmtl_fc_resolve_off(dl, gLLVMWalk.GetOperand(ptr, 0), &base, &off)) return 0;
+        void *curTy = gLLVMWalk.GetGEPSourceElementType(ptr);
+        const int nops = gLLVMWalk.GetNumOperands(ptr);
+        for (int i = 1; i < nops; i++) {
+            void *ix = gLLVMWalk.GetOperand(ptr, (unsigned)i);
+            if (!gLLVMWalk.IsAConstantInt(ix)) return 0;
+            const long long idx = gLLVMWalk.ConstIntGetSExtValue(ix);
+            if (i == 1) {
+                off += idx * (long long)gFcDce.ABISizeOfType(dl, curTy);
+            } else {
+                const int tk = gLLVMWalk.GetTypeKind(curTy);
+                if (tk == 10 /* Struct */) {
+                    off += (long long)gFcDce.OffsetOfElement(dl, curTy, (unsigned)idx);
+                    curTy = gFcDce.StructGetTypeAtIndex(curTy, (unsigned)idx);
+                } else if (tk == 11 /* Array */ || tk == 13 /* FixedVector */) {
+                    curTy = gLLVMWalk.GetElementType(curTy);
+                    off += idx * (long long)gFcDce.ABISizeOfType(dl, curTy);
+                } else return 0;
+            }
+        }
+        *baseOut = base; *offOut = off; return 1;
+    }
+    return 0;
+}
+
+static int nvmtl_fc_write_const(void *dl, void *val, uint8_t *dst, size_t dstSz, long long off) {
+    void *ty = gFcDce.TypeOf(val);
+    const int tk = gLLVMWalk.GetTypeKind(ty);
+    if (tk == 8 /* Integer */) {
+        const unsigned bytes = (gLLVMWalk.GetIntTypeWidth(ty) + 7) / 8;
+        if (bytes == 0 || bytes > 8 || off < 0 || (size_t)off + bytes > dstSz) return 0;
+        const unsigned long long v = gLLVMWalk.IsAConstantInt(val) ? gFcDce.ConstIntGetZExtValue(val) : 0;
+        if (!gLLVMWalk.IsAConstantInt(val) && !gFcDce.IsNull(val)) return 0;
+        for (unsigned b = 0; b < bytes; b++) dst[off + b] = (uint8_t)((v >> (8 * b)) & 0xffu);
+        return 1;
+    }
+    if (tk == 13 /* FixedVector */) {
+        const unsigned n = gFcDce.GetVectorSize(ty);
+        void *et = gLLVMWalk.GetElementType(ty);
+        const unsigned eb = (unsigned)gFcDce.ABISizeOfType(dl, et);
+        if (n == 0 || n > 16 || eb == 0 || off < 0 || (size_t)off + (size_t)n * eb > dstSz) return 0;
+        for (unsigned j = 0; j < n; j++) {
+            void *ev = gFcDce.GetAggregateElement(val, j);
+            if (!ev || !nvmtl_fc_write_const(dl, ev, dst, dstSz, off + (long long)(j * eb))) return 0;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static void *nvmtl_fc_read_const(void *dl, void *ty, const uint8_t *src, size_t srcSz, long long off) {
+    const int tk = gLLVMWalk.GetTypeKind(ty);
+    if (tk == 8 /* Integer */) {
+        const unsigned bytes = (gLLVMWalk.GetIntTypeWidth(ty) + 7) / 8;
+        if (bytes == 0 || bytes > 8 || off < 0 || (size_t)off + bytes > srcSz) return NULL;
+        unsigned long long v = 0;
+        for (unsigned b = 0; b < bytes; b++) v |= ((unsigned long long)src[off + b]) << (8 * b);
+        return gLLVMWalk.ConstInt(ty, v, 0);
+    }
+    if (tk == 13 /* FixedVector */) {
+        const unsigned n = gFcDce.GetVectorSize(ty);
+        void *et = gLLVMWalk.GetElementType(ty);
+        const unsigned eb = (unsigned)gFcDce.ABISizeOfType(dl, et);
+        if (n == 0 || n > 16 || eb == 0 || off < 0 || (size_t)off + (size_t)n * eb > srcSz) return NULL;
+        void *elems[16];
+        for (unsigned j = 0; j < n; j++) {
+            elems[j] = nvmtl_fc_read_const(dl, et, src, srcSz, off + (long long)(j * eb));
+            if (!elems[j]) return NULL;
+        }
+        return gFcDce.ConstVector(elems, n);
+    }
+    return NULL;
+}
+
+static BOOL nvmtl_fc_global_readonly_outside(void *gv, void *ctor) {
+    if (gFcDce.GetPointerAddressSpace(gFcDce.TypeOf(gv)) != 2) return NO;
+    void *work[2048]; int nw = 0; work[nw++] = gv;
+    for (int wi = 0; wi < nw; wi++) {
+        for (void *u = gLLVMWalk.GetFirstUse(work[wi]); u; u = gLLVMWalk.GetNextUse(u)) {
+            void *usr = gLLVMWalk.GetUser(u);
+            if ((gLLVMWalk.IsAConstantExpr(usr) && gLLVMWalk.GetConstOpcode(usr) == 29) || gFcDce.IsAGetElementPtrInst(usr)) {
+                if (nw >= 2048) return NO;
+                work[nw++] = usr;
+            } else if (gFcDce.IsAStoreInst(usr)) {
+                void *bb = gFcDce.GetInstructionParent(usr);
+                if (!bb || gFcDce.GetBasicBlockParent(bb) != ctor) return NO;
+            }
+        }
+    }
+    return YES;
+}
+
+static NSString *nvmtl_fc_dce_air_unlocked(NSString *ll, const uint32_t *idx, const uint32_t *sizes,
+                                           const uint8_t *const *payloads, size_t n)
+{
+    const char *utf8 = ll.UTF8String;
+    if (!utf8 || !strstr(utf8, "air.static_init")) return nil;
+    const size_t utf8Len = strlen(utf8);
+
+    typedef struct { char name[160]; uint32_t fcIdx; uint32_t size; uint8_t val[16]; int defined; } FcDecl;
+    FcDecl decls[256]; int ndecl = 0;
+    const char *p = utf8;
+    while ((p = strstr(p, "MTL_FC_INIT_")) != NULL && ndecl < 256) {
+        const char *ls = p;
+        while (ls > utf8 && ls[-1] != '\n') ls--;
+        const char *le = strchr(p, '\n');
+        if (!le) le = utf8 + utf8Len;
+        if (ls[0] == '!') {
+            const char *at = memchr(ls, '@', (size_t)(le - ls));
+            const char *comma = at ? memchr(at, ',', (size_t)(le - at)) : NULL;
+            if (at && comma && at[1] != '"' && (size_t)(comma - at - 1) < sizeof(decls[0].name)) {
+                const char *i32p = comma;
+                while (i32p + 4 < le) {
+                    if (i32p[0] == 'i' && i32p[1] == '3' && i32p[2] == '2' && i32p[3] == ' ') break;
+                    i32p++;
+                }
+                if (i32p + 4 < le) {
+                    const uint32_t fcIdx = (uint32_t)strtoul(i32p + 4, NULL, 10);
+                    int dup = 0;
+                    for (int k = 0; k < ndecl; k++) if (decls[k].fcIdx == fcIdx) { dup = 1; break; }
+                    if (!dup) {
+                        FcDecl *d = &decls[ndecl++];
+                        memset(d, 0, sizeof *d);
+                        memcpy(d->name, at + 1, (size_t)(comma - at - 1));
+                        d->fcIdx = fcIdx;
+                        for (size_t k = 0; k < n; k++) {
+                            if (idx[k] == fcIdx && sizes[k] > 0 && sizes[k] <= 16 && payloads[k]) {
+                                d->defined = 1; d->size = sizes[k]; memcpy(d->val, payloads[k], sizes[k]);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        p += 12;
+    }
+    if (!ndecl) return nil;
+
+    void *ctx = nvLLVMContextCreate();
+    if (!ctx) return nil;
+    nvLLVMContextSetDiagnosticHandler(ctx, nvmtl_llvm_diagnostic, NULL);
+    gAirError = 0;
+    void *mbuf = gFcDce.CreateMemBufRange(utf8, utf8Len, "nvmtl-fc-dce", 1);
+    void *mod = NULL; char *perr = NULL;
+    if (!mbuf || gFcDce.ParseIRInContext(ctx, mbuf, &mod, &perr) != 0 || !mod || gAirError) {
+        if (perr) nvLLVMDisposeMessage(perr);
+        if (mod) nvLLVMDisposeModule(mod);
+        nvLLVMContextDispose(ctx);
+        return nil;
+    }
+
+    void *modCtor = NULL; int nctors = 0;
+    for (void *fn = gFcDce.GetFirstFunction(mod); fn; fn = gFcDce.GetNextFunction(fn)) {
+        const char *sec = gFcDce.GetSection(fn);
+        if (!gFcDce.IsDeclaration(fn) && sec && strcmp(sec, "air.static_init") == 0) { modCtor = fn; nctors++; }
+    }
+    if (nctors != 1 || !modCtor) { nvLLVMDisposeModule(mod); nvLLVMContextDispose(ctx); return nil; }
+
+    void *sim = gFcDce.CloneModule(mod);
+    if (!sim) { nvLLVMDisposeModule(mod); nvLLVMContextDispose(ctx); return nil; }
+    void *simCtor = NULL;
+    for (void *fn = gFcDce.GetFirstFunction(sim); fn; fn = gFcDce.GetNextFunction(fn)) {
+        const char *sec = gFcDce.GetSection(fn);
+        if (!gFcDce.IsDeclaration(fn) && sec && strcmp(sec, "air.static_init") == 0) { simCtor = fn; break; }
+    }
+    void *dlSim = gFcDce.GetModuleDataLayout(sim);
+    void *dlMod = gFcDce.GetModuleDataLayout(mod);
+
+    for (int i = 0; i < ndecl; i++) {
+        void *g = gFcDce.GetNamedGlobal(sim, decls[i].name);
+        if (!g) continue;
+        void *users[256]; int nu = 0;
+        for (void *u = gLLVMWalk.GetFirstUse(g); u && nu < 256; u = gLLVMWalk.GetNextUse(u)) users[nu++] = gLLVMWalk.GetUser(u);
+        for (int k = 0; k < nu; k++) {
+            void *ins = users[k];
+            if (decls[i].defined && gFcDce.IsALoadInst(ins)) {
+                void *cv = nvmtl_fc_read_const(dlSim, gFcDce.TypeOf(ins), decls[i].val, decls[i].size, 0);
+                if (cv) { gLLVMWalk.ReplaceAllUsesWith(ins, cv); gFcDce.InstructionEraseFromParent(ins); }
+            } else if (gFcDce.IsACallInst(ins)) {
+                void *callee = gFcDce.GetCalledValue(ins); size_t nl = 0;
+                const char *cn = callee ? gFcDce.GetValueName2(callee, &nl) : NULL;
+                if (cn && nl >= 32 && strncmp(cn, "air.is_function_constant_defined", 32) == 0) {
+                    gLLVMWalk.ReplaceAllUsesWith(ins, gLLVMWalk.ConstInt(gFcDce.Int1TypeInContext(ctx), decls[i].defined ? 1 : 0, 0));
+                    gFcDce.InstructionEraseFromParent(ins);
+                }
+            }
+        }
+    }
+
+    typedef struct { char name[160]; void *simGv; void *modGv; uint8_t *img; size_t sz; int bad; } GImg;
+    GImg imgs[128]; int nimg = 0;
+    void *pbo = nvLLVMCreatePassBuilderOptions();
+    if (simCtor && pbo) {
+        void *pe = gFcDce.RunPassesOnFunction(simCtor, "sccp,early-cse,simplifycfg", NULL, pbo);
+        if (pe) nvLLVMDisposeErrorMessage(pe);
+        for (int pass = 0; pass < 4; pass++) {
+            int anyLoad = 0;
+            for (void *bb = gFcDce.GetFirstBasicBlock(simCtor); bb; bb = gFcDce.GetNextBasicBlock(bb)) {
+                void *ins = gFcDce.GetFirstInstruction(bb);
+                while (ins) {
+                    void *next = gFcDce.GetNextInstruction(ins);
+                    if (gFcDce.IsALoadInst(ins)) {
+                        void *gv = NULL; long long off = 0;
+                        if (nvmtl_fc_resolve_off(dlSim, gLLVMWalk.GetOperand(ins, 0), &gv, &off)) {
+                            for (int k = 0; k < nimg; k++) if (imgs[k].simGv == gv && !imgs[k].bad) {
+                                void *cv = nvmtl_fc_read_const(dlSim, gFcDce.TypeOf(ins), imgs[k].img, imgs[k].sz, off);
+                                if (cv) { gLLVMWalk.ReplaceAllUsesWith(ins, cv); gFcDce.InstructionEraseFromParent(ins); anyLoad++; }
+                                break;
+                            }
+                        }
+                    } else if (gFcDce.IsAStoreInst(ins)) {
+                        void *val = gLLVMWalk.GetOperand(ins, 0), *ptr = gLLVMWalk.GetOperand(ins, 1);
+                        void *gv = NULL; long long off = 0;
+                        if (gFcDce.IsAConstant(val) && nvmtl_fc_resolve_off(dlSim, ptr, &gv, &off)) {
+                            int gi = -1;
+                            for (int k = 0; k < nimg; k++) if (imgs[k].simGv == gv) { gi = k; break; }
+                            if (gi < 0 && nimg < 128) {
+                                size_t nl = 0; const char *gn = gFcDce.GetValueName2(gv, &nl);
+                                const int lk = gFcDce.GetLinkage(gv);
+                                void *init = gFcDce.GetInitializer(gv);
+                                if (gn && nl < sizeof(imgs[0].name) && (lk == 8 || lk == 9) && init && (gFcDce.IsNull(init) || gFcDce.IsUndef(init))) {
+                                    gi = nimg++;
+                                    memcpy(imgs[gi].name, gn, nl); imgs[gi].name[nl] = 0;
+                                    imgs[gi].simGv = gv;
+                                    imgs[gi].modGv = gFcDce.GetNamedGlobal(mod, imgs[gi].name);
+                                    imgs[gi].sz = (size_t)gFcDce.ABISizeOfType(dlSim, gLLVMWalk.GlobalGetValueType(gv));
+                                    imgs[gi].bad = (!imgs[gi].modGv || imgs[gi].sz == 0 || imgs[gi].sz > 65536 ||
+                                                    !nvmtl_fc_global_readonly_outside(imgs[gi].modGv, modCtor));
+                                    imgs[gi].img = imgs[gi].bad ? NULL : calloc(1, imgs[gi].sz);
+                                    if (!imgs[gi].img) imgs[gi].bad = 1;
+                                }
+                            }
+                            if (gi >= 0 && !imgs[gi].bad)
+                                nvmtl_fc_write_const(dlSim, val, imgs[gi].img, imgs[gi].sz, off);
+                        }
+                    }
+                    ins = next;
+                }
+            }
+            if (!anyLoad && pass > 0) break;
+            void *pe2 = gFcDce.RunPassesOnFunction(simCtor, "sccp,early-cse,simplifycfg", NULL, pbo);
+            if (pe2) nvLLVMDisposeErrorMessage(pe2);
+        }
+        void *onlyBB = gFcDce.GetFirstBasicBlock(simCtor);
+        if (!onlyBB || gFcDce.GetNextBasicBlock(onlyBB)) {
+            for (int k = 0; k < nimg; k++) imgs[k].bad = 1;
+        } else {
+            for (int k = 0; k < nimg; k++) if (!imgs[k].bad && imgs[k].img) memset(imgs[k].img, 0, imgs[k].sz);
+            for (void *ins = gFcDce.GetFirstInstruction(onlyBB); ins; ins = gFcDce.GetNextInstruction(ins)) {
+                if (!gFcDce.IsAStoreInst(ins)) continue;
+                void *val = gLLVMWalk.GetOperand(ins, 0), *ptr = gLLVMWalk.GetOperand(ins, 1);
+                void *gv = NULL; long long off = 0;
+                if (!nvmtl_fc_resolve_off(dlSim, ptr, &gv, &off)) {
+                    for (int k = 0; k < nimg; k++) imgs[k].bad = 1;
+                    break;
+                }
+                for (int k = 0; k < nimg; k++) if (imgs[k].simGv == gv && !imgs[k].bad) {
+                    if (!gFcDce.IsAConstant(val) || !nvmtl_fc_write_const(dlSim, val, imgs[k].img, imgs[k].sz, off))
+                        imgs[k].bad = 1;
+                    break;
+                }
+            }
+        }
+    }
+    nvLLVMDisposeModule(sim);
+
+    int folded = 0;
+    for (int i = 0; i < ndecl; i++) {
+        void *g = gFcDce.GetNamedGlobal(mod, decls[i].name);
+        if (!g) continue;
+        void *users[256]; int nu = 0;
+        for (void *u = gLLVMWalk.GetFirstUse(g); u && nu < 256; u = gLLVMWalk.GetNextUse(u)) users[nu++] = gLLVMWalk.GetUser(u);
+        for (int k = 0; k < nu; k++) {
+            void *ins = users[k];
+            void *bb = (gFcDce.IsALoadInst(ins) || gFcDce.IsACallInst(ins)) ? gFcDce.GetInstructionParent(ins) : NULL;
+            if (!bb || gFcDce.GetBasicBlockParent(bb) == modCtor) continue;
+            if (decls[i].defined && gFcDce.IsALoadInst(ins)) {
+                void *cv = nvmtl_fc_read_const(dlMod, gFcDce.TypeOf(ins), decls[i].val, decls[i].size, 0);
+                if (cv) { gLLVMWalk.ReplaceAllUsesWith(ins, cv); gFcDce.InstructionEraseFromParent(ins); folded++; }
+            } else if (gFcDce.IsACallInst(ins)) {
+                void *callee = gFcDce.GetCalledValue(ins); size_t nl = 0;
+                const char *cn = callee ? gFcDce.GetValueName2(callee, &nl) : NULL;
+                if (cn && nl >= 32 && strncmp(cn, "air.is_function_constant_defined", 32) == 0) {
+                    gLLVMWalk.ReplaceAllUsesWith(ins, gLLVMWalk.ConstInt(gFcDce.Int1TypeInContext(ctx), decls[i].defined ? 1 : 0, 0));
+                    gFcDce.InstructionEraseFromParent(ins); folded++;
+                }
+            }
+        }
+    }
+
+    if (pbo) {
+        for (int round = 0; round < 3; round++) {
+            int rfold = 0;
+            for (int gi = 0; gi < nimg; gi++) {
+                if (imgs[gi].bad || !imgs[gi].modGv) continue;
+                void *work[2048]; int nw = 0; work[nw++] = imgs[gi].modGv;
+                for (int wi = 0; wi < nw; wi++) {
+                    void *users[512]; int nu = 0;
+                    for (void *u = gLLVMWalk.GetFirstUse(work[wi]); u && nu < 512; u = gLLVMWalk.GetNextUse(u)) users[nu++] = gLLVMWalk.GetUser(u);
+                    for (int k = 0; k < nu; k++) {
+                        void *usr = users[k];
+                        if ((gLLVMWalk.IsAConstantExpr(usr) && gLLVMWalk.GetConstOpcode(usr) == 29) || gFcDce.IsAGetElementPtrInst(usr)) {
+                            if (nw < 2048) work[nw++] = usr;
+                        } else if (gFcDce.IsALoadInst(usr)) {
+                            void *bb = gFcDce.GetInstructionParent(usr);
+                            if (!bb || gFcDce.GetBasicBlockParent(bb) == modCtor) continue;
+                            void *base = NULL; long long off = 0;
+                            if (nvmtl_fc_resolve_off(dlMod, gLLVMWalk.GetOperand(usr, 0), &base, &off) && base == imgs[gi].modGv) {
+                                void *cv = nvmtl_fc_read_const(dlMod, gFcDce.TypeOf(usr), imgs[gi].img, imgs[gi].sz, off);
+                                if (cv) { gLLVMWalk.ReplaceAllUsesWith(usr, cv); gFcDce.InstructionEraseFromParent(usr); rfold++; folded++; }
+                            }
+                        }
+                    }
+                }
+            }
+            if (round == 0 && folded == 0) break;
+            void *pe = nvLLVMRunPasses(mod, "ipsccp", NULL, pbo);
+            if (pe) nvLLVMDisposeErrorMessage(pe);
+            for (void *fn = gFcDce.GetFirstFunction(mod); fn; fn = gFcDce.GetNextFunction(fn)) {
+                if (!gFcDce.IsDeclaration(fn) && fn != modCtor) {
+                    void *pe2 = gFcDce.RunPassesOnFunction(fn, "sccp,simplifycfg,early-cse,simplifycfg,adce", NULL, pbo);
+                    if (pe2) nvLLVMDisposeErrorMessage(pe2);
+                }
+            }
+            if (!rfold && round > 0) break;
+        }
+        if (folded > 0) {
+            void *peInl = nvLLVMRunPasses(mod, "cgscc(inline)", NULL, pbo);
+            if (peInl) nvLLVMDisposeErrorMessage(peInl);
+            for (void *fn = gFcDce.GetFirstFunction(mod); fn; fn = gFcDce.GetNextFunction(fn)) {
+                if (!gFcDce.IsDeclaration(fn) && fn != modCtor) {
+                    void *pe2 = gFcDce.RunPassesOnFunction(fn, "sccp,simplifycfg,early-cse,simplifycfg,adce", NULL, pbo);
+                    if (pe2) nvLLVMDisposeErrorMessage(pe2);
+                }
+            }
+        }
+        nvLLVMDisposePassBuilderOptions(pbo);
+    }
+
+    int delFns = 0;
+    if (folded > 0) {
+        for (int iter = 0; iter < 10; iter++) {
+            int changed = 0;
+            void *fn = gFcDce.GetFirstFunction(mod);
+            while (fn) {
+                void *nfn = gFcDce.GetNextFunction(fn);
+                const int lk = gFcDce.GetLinkage(fn);
+                if (!gFcDce.IsDeclaration(fn) && fn != modCtor && (lk == 8 || lk == 9) && !gLLVMWalk.GetFirstUse(fn)) {
+                    gFcDce.DeleteFunction(fn); delFns++; changed = 1;
+                }
+                fn = nfn;
+            }
+            if (!changed) break;
+        }
+    }
+
+    NSString *outIR = nil;
+    if (folded > 0 && delFns > 0) {
+        char *text = nvLLVMPrintModuleToString(mod);
+        if (text) {
+            outIR = [NSString stringWithUTF8String:text];
+            nvLLVMDisposeMessage(text);
+            nvlog("fc dce: pruned %lu -> %lu B (%d loads folded, %d dead fns)",
+                  (unsigned long)utf8Len, (unsigned long)outIR.length, folded, delFns);
+        }
+    }
+    for (int gi = 0; gi < nimg; gi++) free(imgs[gi].img);
+    nvLLVMDisposeModule(mod);
+    nvLLVMContextDispose(ctx);
+    return outIR;
+}
+
+static NSString *nvmtl_fc_dce_air(NSString *ll, const uint32_t *idx, const uint32_t *sizes,
+                                  const uint8_t *const *payloads, size_t n)
+{
+    static int off = -1;
+    if (off < 0) off = getenv("NVMTL_NO_FC_DCE") != NULL;
+    if (off || !n || !ll || ll.length < 65536 || !nvmtl_fc_dce_ready()) return nil;
+    pthread_mutex_lock(&gAirLLVMLock);
+    NSString *outIR = nvmtl_fc_dce_air_unlocked(ll, idx, sizes, payloads, n);
+    pthread_mutex_unlock(&gAirLLVMLock);
+    return outIR;
+}
+
+static NSString *nvmtl_fc_dce_air_for_dict(NSString *ll, NSDictionary *fc) {
+    if (!fc.count || !ll || ll.length < 65536) return nil;
+    const NSUInteger cap = fc.count;
+    __attribute__((objc_precise_lifetime)) NSMutableData *packed = nvmtl_fc_storage(cap);
+    if (!packed) return nil;
+    uint32_t *idx = packed.mutableBytes, *sz = idx + cap;
+    const uint8_t **pay = (const uint8_t **)(sz + cap);
+    uint8_t (*bytes)[16] = (uint8_t (*)[16])(pay + cap);
+    size_t n = 0;
+    for (NSString *k in fc) {
+        NSArray *a = fc[k];
+        if (![k isKindOfClass:[NSString class]] || ![a isKindOfClass:[NSArray class]] || !a.count || a.count > 16) continue;
+        idx[n] = (uint32_t)k.integerValue; sz[n] = (uint32_t)a.count;
+        for (NSUInteger m = 0; m < a.count; m++) bytes[n][m] = (uint8_t)[a[m] unsignedCharValue];
+        pay[n] = bytes[n]; n++;
+    }
+    return n ? nvmtl_fc_dce_air(ll, idx, sz, pay, n) : nil;
+}
+
 NSData *nvmtl_translate_with_fc(NSString *ll, NSString *stage, const uint32_t *idx, const uint32_t *sizes,
                                 const uint8_t *const *payloads, size_t n, NSString **err)
 {
@@ -1368,7 +1864,16 @@ NSData *nvmtl_translate_with_fc(NSString *ll, NSString *stage, const uint32_t *i
     if (!xlate_fc) { if (err) *err = @"this translator has no nvmtl_translate_fc — rebuild nvmtl_translate"; return nil; }
     if (!ll || !stage.length) { if (err) *err = @"no AIR kept for this function"; return nil; }
     uint8_t *out = NULL; size_t out_len = 0; char e[512] = {0};
-    if (xlate_fc(ll.UTF8String, stage.UTF8String, idx, sizes, payloads, n, &out, &out_len, e, sizeof e) != 0) {
+    NSString *dceLL = nvmtl_fc_dce_air(ll, idx, sizes, payloads, n);
+    int rc = dceLL ? xlate_fc(dceLL.UTF8String, stage.UTF8String, idx, sizes, payloads, n, &out, &out_len, e, sizeof e) : -1;
+    if (dceLL && rc != 0) {
+        nvlog("fc dce: translator refused pruned IR (%s) - retrying with original IR", e[0] ? e : "error");
+        out = NULL; out_len = 0; e[0] = 0;
+        rc = xlate_fc(ll.UTF8String, stage.UTF8String, idx, sizes, payloads, n, &out, &out_len, e, sizeof e);
+    } else if (!dceLL) {
+        rc = xlate_fc(ll.UTF8String, stage.UTF8String, idx, sizes, payloads, n, &out, &out_len, e, sizeof e);
+    }
+    if (rc != 0) {
         if (g_fc_expect_link && nvmtl_needs_visible_link(ll, @(e)))
             nvlog("function constants: this function calls linked visible functions; it is specialized when its pipeline is created");
         else nvlog("function constants: re-translate FAILED: %s", e);
@@ -1406,7 +1911,7 @@ NSData *nvmtl_translate_with_fc_cached(NSString *ll, NSString *stage, NSString *
     NSData *json = [NSJSONSerialization dataWithJSONObject:config options:NSJSONWritingSortedKeys error:NULL];
     NVMTLAirDigest *airDigest = nvmtl_air_state(ll);
     if (!json || !airDigest) return nvmtl_translate_with_fc(ll, stage, idx, sizes, payloads, n, err);
-    NSString *path = nvmtl_spvcache_path_air(airDigest, json, @"fc1");
+    NSString *path = nvmtl_spvcache_path_air(airDigest, json, getenv("NVMTL_NO_FC_DCE") ? @"fc1" : @"fc2");
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     const BOOL fcCacheOn = path && !getenv("NVMTL_FCCACHE_OFF");   // no folder, no key: NSCache throws on a nil key
     NSData *hit = fcCacheOn ? [nvmtl_memo() objectForKey:path] : nil;
@@ -1892,7 +2397,11 @@ NSData *nvmtl_translate_variant_uncached(NVMTLFunction *fn, NSDictionary *states
     if (states.count) {
         NSData *json=[NSJSONSerialization dataWithJSONObject:@{@"samplers":states,@"constants":fn->_fc ?: @{}} options:NSJSONWritingSortedKeys error:NULL];
         NSString *s=[[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
-        if(xlate_sampler(fn->_air.UTF8String,fn->_stage.UTF8String,s.UTF8String,&out,&len,e,sizeof e)) { if(err)*err=@(e); }
+        NSString *dceLL = nvmtl_fc_dce_air_for_dict(fn->_air, fn->_fc);
+        int rc = dceLL ? xlate_sampler(dceLL.UTF8String,fn->_stage.UTF8String,s.UTF8String,&out,&len,e,sizeof e) : -1;
+        if (dceLL && rc != 0) { out=NULL; len=0; e[0]=0; rc = xlate_sampler(fn->_air.UTF8String,fn->_stage.UTF8String,s.UTF8String,&out,&len,e,sizeof e); }
+        else if (!dceLL) rc = xlate_sampler(fn->_air.UTF8String,fn->_stage.UTF8String,s.UTF8String,&out,&len,e,sizeof e);
+        if (rc) { if(err)*err=@(e); }
         else { data=[NSData dataWithBytes:out length:len]; xlate_free(out,len); }
     } else if (fn->_fc.count) {
         if (!xlate_fc) { if(err)*err=@"this translator has no nvmtl_translate_fc \u2014 rebuild nvmtl_translate"; if (high && xlate_tglen) xlate_tglen(NULL, 0); return nil; }
@@ -1961,7 +2470,11 @@ NSData *nvmtl_translate_samplers(NVMTLFunction *fn, NSDictionary *states, uint32
     NSData *json=[NSJSONSerialization dataWithJSONObject:@{@"samplers":states ?: @{},@"constants":fn->_fc ?: @{},@"a8_targets":@(a8)} options:NSJSONWritingSortedKeys error:NULL];
     NSString *s=[[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
     uint8_t *out=NULL;size_t len=0;char e[1024]={0};
-    if(xlate_sampler(fn->_air.UTF8String,fn->_stage.UTF8String,s.UTF8String,&out,&len,e,sizeof e)) {if(err)*err=@(e);return nil;}
+    NSString *dceLL = nvmtl_fc_dce_air_for_dict(fn->_air, fn->_fc);
+    int rc = dceLL ? xlate_sampler(dceLL.UTF8String,fn->_stage.UTF8String,s.UTF8String,&out,&len,e,sizeof e) : -1;
+    if (dceLL && rc != 0) { out=NULL; len=0; e[0]=0; rc = xlate_sampler(fn->_air.UTF8String,fn->_stage.UTF8String,s.UTF8String,&out,&len,e,sizeof e); }
+    else if (!dceLL) rc = xlate_sampler(fn->_air.UTF8String,fn->_stage.UTF8String,s.UTF8String,&out,&len,e,sizeof e);
+    if (rc) {if(err)*err=@(e);return nil;}
     NSData *data=[NSData dataWithBytes:out length:len];xlate_free(out,len);return data;
 }
 
@@ -2173,8 +2686,8 @@ static const void *NVMTL_VREFS_KEY = &NVMTL_VREFS_KEY;
 BOOL nvmtl_needs_visible_link(NSString *air, NSString *why)
 {
     if (air.length && nvmtl_xlate_ready() && xlate_vrefs) {
-        const BOOL cacheable = !nvmtl_pso_cache_off() && air.length >= 256 && ![air isKindOfClass:[NSMutableString class]];
-        if (cacheable) {
+        const BOOL longStr = !nvmtl_pso_cache_off() && air.length >= 64;
+        if (longStr) {
             NSNumber *cached = objc_getAssociatedObject(air, NVMTL_VREFS_KEY);
             if (cached) return cached.boolValue;
         }
@@ -2184,7 +2697,8 @@ BOOL nvmtl_needs_visible_link(NSString *air, NSString *why)
             xlate_free(out, len);
             if ([refs isKindOfClass:[NSArray class]]) {
                 const BOOL has = [(NSArray *)refs count] > 0;
-                if (cacheable) objc_setAssociatedObject(air, NVMTL_VREFS_KEY, @(has), OBJC_ASSOCIATION_RETAIN);
+                if (longStr && nvmtl_str_is_immutable(air))
+                    objc_setAssociatedObject(air, NVMTL_VREFS_KEY, @(has), OBJC_ASSOCIATION_RETAIN);
                 return has;
             }
         }

@@ -19,12 +19,12 @@
 
 | 模块 | 现役核心组件 / 版本 | 实机验收结果（无界 14 · macOS Tahoe `26.7.3`） |
 |---|---|---|
-| **Radeon 780M Metal 3 与 GPU 计算** | `PhxBringup` **Build 68** + `PhxAccel` + `NVMTLDriver`（SPIR-V 全局屏障 `UniformMemory` 修复、进程内 Compute PSO 复用、`VkPipelineCache`、多平面 `IOSurface` 宿主页 DMA、只读宿主页零拷贝、IH v6.0 硬件 MSI 中断与多波次 Hang 自愈） | `2880×1800 @ 120Hz` 桌面 **`114.4 FPS`**；**Geekbench 7.1.0 Metal `11/11` 零报错全过 — `24,780` 分**（[在线成绩](https://browser.geekbench.com/v7/gpu/532221)，`kills=0`、`ovf=0`）；硬件 MSI 命中 **`99.98%`**（`WindowServer` CPU `55% → 25.8%`）；系统设置「显示器」**`~14–30s → 1.27s` 秒进**；4K HEIC 缩略图提速 **`6–7.5×`** |
+| **Radeon 780M Metal 3 与 GPU 计算** | `PhxBringup` **Build 68** + `PhxAccel` + `NVMTLDriver`（SPIR-V 全局屏障 `UniformMemory` 修复、上游 perf pack `PR #67/#68/#73/#74/#75 P2`：RADV 去弱绑定、LLVM `air.static_init` DCE、`__NSCFString` 缓存修复、UMA `res2` 关闭、异步 CB 内 `IOSurface` 上传；进程内 Compute PSO 复用、`VkPipelineCache`、多平面 `IOSurface` 宿主页 DMA、IH v6.0 硬件 MSI 与多波次 Hang 自愈） | `2880×1800 @ 120Hz` 桌面 **`114.4 FPS`**；**Geekbench 7.1.0 Metal `11/11` 零报错全过 — `24,780` 分**（[在线成绩](https://browser.geekbench.com/v7/gpu/532221)，`kills=0`、`ovf=0`）；**RADV 冷启 `dlopen` `210.5 ms → 2.13 ms`（快 99×，剥离 `6,601` 条弱绑定）**；硬件 MSI 命中 **`99.98%`**（`WindowServer` CPU `55% → 25.8%`）；系统设置「显示器」**`~14–30s → 1.27s` 秒进**；4K HEIC 缩略图提速 **`6–7.5×`** |
 | **四屏 4K@60Hz HiDPI 与硬件零拷贝送显** | `PhxAccel.kext`（4 头 `DCN_VM_CONTEXT15` 硬件零拷贝 + 离主线程 VSYNC 锁存异步翻页 + `DSCL0` 硬件缩放 HiDPI + `120/60Hz` 切换 + 熄屏/亮屏零闪屏）+ `dmubboot` / `ddcbb` / `local.hdmid` | 内屏 `2880×1800@120Hz` + HDMI 2.0 + 双 USB-C DP 全通 **4K@60Hz Retina HiDPI**；零拷贝翻页耗时 **`1–6 µs/帧`**（对比 CPU SSE `766 µs` 快 **128–766×**），`zc_faults=0`；自动熄屏/亮屏与 `l10r` 切换零黑屏闪烁、零拖影 |
 | **VCN 4.0.2 全格式硬编解码（含系统级原生 AV1）** | `PhxVADriver.bundle` / `AMDRadeonVADriver2.bundle` + **`PhxAV1VideoDecoder.bundle`**（`NVMTLDriver` 自动注册 + `PhxAccel` `debug.phx_av1_cap`）+ `PhxAV1Decoder.appex` + `phx_av1` CLI | **H.264** 1080p/4K 硬编硬解（含奥林巴斯相机自定义 4×4/8×8 缩放矩阵 `.MOV` **120/120 帧比特级无损**）；**HEVC 8-bit & 10-bit P010** 硬编硬解（1080p `90–103 fps` / 4K `52.5 fps`）；**VP9 8-bit & 10-bit** MD5 精确（`309 / 227 fps`）；**AV1 8-bit & 10-bit** 官方 AOM **59/59 帧 MD5 精确** + **系统级原生 Safari (`com.apple.WebKit.GPU`)、Chrome、QuickTime & AVFoundation `'av01'` 硬解**（`powerEfficient: true`、VCN 实播提交全通） |
 | **真硬件 S0i3 深度睡眠（单屏 & 三屏）** | `PhxS0ix.kext` **v21.5.0** + `SSDT-DEEPIDLE.aml` + `PhxBringup` **Build 68** + `local.phxs0ixd` + `edp-on.sh` | 纯电池合盖 **`0.34–0.42 W`**（真硬件 S0i3 占比 **`99.945%`**）；三屏真 S0i3 连续 **`141.84 s`**（`WakeTime 0.54–0.74 s`）；纯黑幕布单次揭幕零闪屏；纯 ACPI `PM1_EN` 拦截后台 RTC DarkWake（不碰 HPET IRQ 8）；根治插电 `0xAC` 硬锁死（`dc_dirty` 保留 BIOS 原生 AC 状态 + 清零 `AppleRTC` CMOS 竞态）；醒后约 `8 s` 单信道自动重连 Wi-Fi |
 | **Zen 4 功耗管理、CPPC 与电池冷启防锁频** | `PhxS0ix.kext` **v21.5.0**（电池自适应 C2/CC6、插电原生 C1、`+2.5s` 电池 RSMU ALIB、AX200 ASPM L1.2）+ `PhxCPPC.kext` **1.0.3** + `GFXOFF/CG` + `local.phxcppcd` | 彻底根治不插电冷启动锁死 `400/545 MHz` PROCHOT/EDC 故障（`phxboot` `54–69s → 8s`，`throttler=0x0`，单核提速 **36×**）；纯电池整包待机下探 **`3.68–4.03 W`**；Geekbench 7 CPU 单核 **`2069`** / 多核 **`10027`** |
-| **原生 Wi-Fi / 隔空投送 / 个人热点 / 音频 / 外设** | `ForbiddenItlwm 0.7.0-beta.2` + `BTLEAdvFixup 0.9.11` + `BlueToolFixup` + `SimpleHDA` + SN6140 `AppleALC` + `XHCILagFix.kext` + `WujieBar.app` | 原生 `en0` + `awdl0` AirDrop 与 iPhone 个人热点直连（`bluetoothd` 零崩溃）；扬声器/麦克风 48 kHz 正常；`XHCILagFix` Ring 0 路由将 1K 回报率无线鼠标延迟降低 **1000–4000×**；自带原生菜单栏控制中心 `WujieBar.app` |
+| **原生 Wi-Fi / 隔空投送 / 个人热点 / 音频 / 外设** | `ForbiddenItlwm 0.7.0-beta.4` + `BTLEAdvFixup 0.9.13` + `BlueToolFixup` + `SimpleHDA` + SN6140 `AppleALC` + `XHCILagFix.kext` + `WujieBar.app` | 原生 `en0` + `awdl0` AirDrop 与 iPhone 个人热点直连（推荐 `beta.4` + `0.9.13`，修复 `beta.2` Intel LAR / 过期队列导致的 Wi-Fi 掉线，`bluetoothd` 零崩溃）；扬声器/麦克风 48 kHz 正常；`XHCILagFix` Ring 0 路由将 1K 回报率无线鼠标延迟降低 **1000–4000×**；自带原生菜单栏控制中心 `WujieBar.app` |
 
 ---
 
@@ -48,7 +48,7 @@
 ### 1. Radeon 780M Metal 3、动态页表池与 Geekbench 7 `11/11`（`24,780` 分）
 - **512 MiB UMA 适配与非连续 4K GPUVM 页表池**（[PhxBringup_wujie14.cpp](scripts/macmini/PhxBringup_wujie14.cpp) Build 68）：将 PSP / TMR / SMU 遥测表全部避让至 `2880×1800` GOP 帧缓冲之外；移除 64 KiB 连续物理内存限制，扩展至 4,096 张非连续 4K 页表（约 `8 GiB` VA）并支持空页表自动回收（`kVisTotal=2048 MiB`、`kGttCap=4096 MiB`）；补齐 OSSSYS IH v6.0 硬件 PCI MSI 围栏中断（`99.98%` 命中）+ 内核 IH 溢出自愈 + 循环脉冲 `SQ_CMD` 多波次 GPU Hang 软恢复 + 只读宿主页 `kIODirectionOut` 零拷贝（`kPteSysRoFlags`）。
 - **SPIR-V 无 LDS 全局内存屏障修复**（[nvmtl_vk_wujie14.c](scripts/macmini/nvmtl_vk_wujie14.c)）：定位到 `libnvmtl_translate.dylib` 对包装函数调用的 `@air.wg.barrier(i32 %0, i32 1)`（如 Geekbench 7 ORB 的 `sort_keypoints`、`face_descriptors`、`find_min_and_max`）一律降级为仅同步 LDS 的 `OpControlBarrier(..., 0x108)`，导致 RADV/ACO 在 RDNA3 上漏发 `s_waitcnt_vscnt(0)` / `vmcnt(0)` 而产生跨 wave 数据竞态。新增 `nvmtl_spirv_fix_wg_dev_barrier()` 仅为「无 `Workgroup` (LDS) 变量 + 含可写 SSBO」的计算着色器分配全新 SPIR-V ID 补齐 `UniformMemory (0x40)`（对含 LDS 的 GEMM/卷积着色器零触碰零开销），直接把 Geekbench 7.1.0 Metal 从 `10/11 (8,663)` 拉升至 **`11/11 (24,780)`**。
-- **进程内 Compute PSO 复用与多平面视频宿主页 DMA**（[NVMTLDevice_wujie14.m](scripts/macmini/NVMTLDevice_wujie14.m)、[NVMTLLibraryLoad_wujie14.m](scripts/macmini/NVMTLLibraryLoad_wujie14.m)）：新增有界 Compute PSO 缓存（`countLimit=96`）、SHA-256 二进制函数常量备忘、设备共享 `VkPipelineCache`、NV12/P010 多平面 `IOSurface` 按平面页导入与只读 `CoreAnimation` 宿主页 `mach_vm_read_overwrite` 防护，将 4K HEIC 缩略图提速 `6–7.5×`，系统设置「显示器」进页从 `~14–30s` 降至 **`1.27s`**。
+- **进程内 Compute PSO 复用、上游性能包与多平面视频宿主页 DMA**（[NVMTLDevice_wujie14.m](scripts/macmini/NVMTLDevice_wujie14.m)、[NVMTLLibraryLoad_wujie14.m](scripts/macmini/NVMTLLibraryLoad_wujie14.m)、[NVMTLObjects_wujie14.m](scripts/macmini/NVMTLObjects_wujie14.m)、[strip_radv_flat_binds.py](scripts/macos/strip_radv_flat_binds.py)）：新增有界 Compute PSO 缓存（`countLimit=96`）、SHA-256 二进制函数常量备忘、设备共享 `VkPipelineCache`、NV12/P010 多平面 `IOSurface` 按平面页导入与只读 `CoreAnimation` 宿主页 `mach_vm_read_overwrite` 防护；并合入上游 `luuumi-dev/nullarc` 性能包（`PR #67/#68/#73/#74/#75 P2`）：纯 Python 剥离 `libvulkan_radeon.dylib` 内 `6,601` 条 `flat-namespace` 弱绑定（`bind_size 292,776 → 712 B`，冷启 `dlopen` **`210.5 ms → 2.13 ms`，快 99×**）、进程内 `libLLVM.dylib` 对 `air.static_init` 函数常量预特化并 DCE（熔断开关 `NVMTL_NO_FC_DCE=1`）、修复不可变 `__NSCFString` 上 `nvmtl_air_state` / `visible-link` 缓存失效、集显 UMA 默认关闭 `res2` LRU 迁移抖动并将 VRAM headroom 归零、以及异步命令缓冲内 `IOSurface` 宿主页上传（`nvmtl_vk_cmd_image_host_upload()`）。将 4K HEIC 缩略图提速 `6–7.5×`，系统设置「显示器」进页从 `~14–30s` 降至 **`1.27s`**。
 
 ### 2. 四屏 4K@60Hz HiDPI、DCN 3.1.4 硬件零拷贝与零闪屏唤醒
 - `PhxAccel.kext`（[phxfb_wujie14.cpp](scripts/macmini/phxfb_wujie14.cpp)、[phxagdc_wujie14.cpp](scripts/macmini/phxagdc_wujie14.cpp)、[nvrm_accel_wujie14.cpp](scripts/macmini/nvrm_accel_wujie14.cpp)）实现了 4 头 `DCN_VM_CONTEXT15` 硬件零拷贝直扫零散 `IOSurface` 内存页（`1–6 µs/帧`）、离主线程 VSYNC 锁存异步翻页（`gIopAsyncFlipVblSeq`）、`DSCL0` 硬件缩放 HiDPI（`1280×800 / 1440×900 / 1680×1050 / 1920×1200`）、S0i3 四寄存器 BLON 防预闪门控，以及基于 `EARLIEST_INUSE` 的零闪屏亮屏同步（`+7 ms` 硬件锁存）。
@@ -96,6 +96,9 @@
         ├── build-out/                 # 最新已签名正式版 kext / VideoToolbox bundle / NVMTLDriver 产物
         ├── ext-display/               # 多屏与 S0i3 运行时守护（phxs0ixd / dmubboot / ddcbb / hdmid / edp-on）
         ├── runtime/                   # /Users/Shared/gpu 运行时脚本（phxboot / kinst / phx_av1 / LaunchDaemons）
+        ├── strip_radv_flat_binds.py   # Mesa RADV flat-namespace 弱绑定剥离工具（冷启 dlopen 快 99×）
+        ├── fix_restrictevents_cpuname.sh # 禁用 revpatch=cpuname 修复 Tahoe AppleSystemInfo SIGBUS
+        ├── install_upstream_perf_pack.sh # 上游 GPU 性能包免重启热部署（PR #67/#68/#73/#74/#75 P2）
         └── install_*.sh / rollback_*.sh # 现役 macOS 部署与一键回滚脚本
 ```
 
@@ -126,10 +129,13 @@ sudo bash scripts/macos/install_phxs0ix_v21_5.sh      # 升级 PhxS0ix v21.5.0 +
 sudo bash scripts/macos/install_av1_hw_vt.sh          # 免重启热更新 PhxAV1VideoDecoder + NVMTLDriver
 sudo bash scripts/macos/install_av1_phxaccel.sh       # 部署 PhxAccel debug.phx_av1_cap + phxcppcd（需重启一次）
 
-# 3) NVMTLDriver SPIR-V 无 LDS 全局屏障修复（Geekbench 7 Metal 11/11 -> 24,780 分，免重启）
-sudo bash scripts/macos/install_nvmtl_barrier_fix.sh
+# 3) 上游 GPU 性能包 + SPIR-V 无 LDS 全局屏障修复（PR #67/#68/#73/#74/#75 P2 + GB7 11/11 -> 24,780，免重启）
+sudo bash scripts/macos/install_upstream_perf_pack.sh
 
-# 4) 原生菜单栏控制中心 WujieBar.app + local.phxcppcd 守护进程
+# 4) 修复 Tahoe AppleSystemInfo SIGBUS（系统设置 / 关于本机 / system_profiler 闪退，Acidanthera #2575，需重启）
+sudo bash scripts/macos/fix_restrictevents_cpuname.sh
+
+# 5) 原生菜单栏控制中心 WujieBar.app + local.phxcppcd 守护进程
 sudo bash scripts/macos/install_wujiebar.sh
 ```
 
@@ -155,10 +161,11 @@ touch /Users/Shared/gpu/hdmi/off                  # 暂停外接显示守护进�
 
 - **零 SSV 系统卷修改**：所有用户态 Metal / VideoToolbox 插件均落盘在可写 Data 卷 firmlink `/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU/`，并软链至 `/Library/GPUBundles/` 与 `/Library/Video/Plug-Ins/`。
 - **macOS OTA 系统升级提醒**：系统升级前请务必在 OpenCore `config.plist` 中移除所有 `-btleadv*` 启动参数；在 `amfi=0x80` 下请勿在系统设置界面触碰 FileVault。
-- **硬件不变量（切勿回退）**：
+- **硬件与系统不变量（切勿回退）**：
   - 必须保持 `debug.phx_pm_dcn_s0i3=127`（降为 `123` 会去掉 `phy_ref_clk_off` 阻塞 SMU `DISPLAY` idlemask 导致无法进 S0i3）。
   - 严禁屏蔽或修改 `IOAPIC IRQ 8`（无界 14 上 IRQ 8 归属 `HPET`，而非 `AppleRTC`）。
   - 必须保持 `debug.phxs0ix_trace_awake=0` 与 `debug.phx_wake_cmos=0`（避免唤醒期多核写 Bank 0 CMOS `0x70/0x71` 与 `AppleRTC` 发生竞态）。
+  - macOS Tahoe 上必须保持 `revpatch=sbvmm` 且 `revcpu=0`（避免开启 `revpatch=cpuname` 导致长时运行 / S0i3 压力后 APFS `_apfs_vnop_verify` 触发 `AppleSystemInfo` `SIGBUS` 崩溃）。
 
 ---
 

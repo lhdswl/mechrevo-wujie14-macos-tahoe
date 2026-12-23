@@ -184,13 +184,22 @@ static PFN_vkCmdBuildAccelerationStructuresKHR pvkCmdBuildAccelerationStructures
 static PFN_vkGetAccelerationStructureDeviceAddressKHR pvkGetAccelerationStructureDeviceAddressKHR;
 static PFN_vkCmdCopyAccelerationStructureKHR pvkCmdCopyAccelerationStructureKHR;
 #define NVMTL_VRAM_NONIMAGE (2655ull << 20)
+static int g_integrated;
+int nvmtl_vk_is_integrated(void) { return g_integrated; }
 uint64_t nvmtl_vk_vram_bytes(void);
 #define NVMTL_VRAM_HEADROOM_DEFAULT (1024ull << 20)
+static int nvmtl_vk_headroom_overridden(void)
+{
+    static int ovr = -1;
+    if (ovr < 0) { const char *e = getenv("NVMTL_VRAM_HEADROOM_MB"); ovr = (e && *e) ? 1 : 0; }
+    return ovr;
+}
 static uint64_t nvmtl_vk_headroom(void)
 {
     static long long ovr = -2;
     if (ovr == -2) { const char *e = getenv("NVMTL_VRAM_HEADROOM_MB"); ovr = (e && *e) ? atoll(e) : -1; }
     if (ovr >= 0) return (uint64_t)ovr << 20;
+    if (g_integrated) return 0;
     const uint64_t card = nvmtl_vk_vram_bytes();
     if (card && card <= (3ull << 30)) {
         uint64_t h = card / 4;
@@ -828,6 +837,7 @@ static int nvmtl_vk_initialize(void)
         g_pdev = VK_NULL_HANDLE; return -1;
     }
     snprintf(g_name, sizeof g_name, "%s", pp.deviceName);
+    g_integrated = (pp.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
     g_lim = pp.limits;
     { VkPhysicalDeviceShaderSMBuiltinsPropertiesNV sm = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SM_BUILTINS_PROPERTIES_NV };
       VkPhysicalDeviceProperties2 p2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &sm };
@@ -1758,6 +1768,13 @@ static int nvmtl_vk_vram_wall(uint64_t want, uint64_t *freev_out, uint64_t *bud_
 }
 static int nvmtl_vk_vram_wall0(uint64_t want, uint64_t *freev_out, uint64_t *bud_out, uint64_t *used_out, int *measured_out)
 {
+    if (g_integrated && !nvmtl_vk_headroom_overridden()) {
+        if (freev_out) *freev_out = nvmtl_vk_vram_bytes();
+        if (bud_out) *bud_out = nvmtl_vk_vram_bytes();
+        if (used_out) *used_out = g_vram_bytes;
+        if (measured_out) *measured_out = 0;
+        return 0;
+    }
     uint64_t bud = 0, used = 0;
     int measured = nvmtl_vk_vram_budget(&bud, &used);
     uint64_t card = nvmtl_vk_vram_bytes();
@@ -1827,6 +1844,12 @@ static VkResult nvmtl_vk_alloc_image_mem(const VkMemoryRequirements *mr, VkDevic
                (unsigned long long)(freev >> 20), what, (unsigned long long)(mr->size >> 20),
                (unsigned long long)(NVMTL_VRAM_HEADROOM >> 20), (unsigned long long)(used >> 20),
                (unsigned long long)(bud >> 20), measured ? "measured" : "estimated");
+    if (!gate && r == VK_ERROR_OUT_OF_DEVICE_MEMORY && nvmtl_reclaim_hook && !t_in_reclaim) {
+        t_in_reclaim = 1;
+        uint64_t freed = nvmtl_reclaim_hook(mr->size);
+        t_in_reclaim = 0;
+        if (freed) r = pvkAllocateMemory(g_dev, &mai, NULL, mem);
+    }
     if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY && nvmtl_res2_evict_hook && !t_in_reclaim && !nvmtl_res2_evict_off()) {
         t_in_reclaim = 1;
         const uint64_t freed = nvmtl_res2_evict_hook(mr->size | (1ull << 63));
@@ -6644,6 +6667,32 @@ int nvmtl_vk_image_host_xfer(nvk_queue *q, nvk_image *img, nvk_buffer *hb, size_
         pvkCmdPipelineBarrier(c.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &toHost, 0, NULL, 0, NULL);
     }
     return nvmtl_vk_submit_wait(&c);
+}
+
+int nvmtl_vk_cmd_image_host_upload(nvk_cmdbuf *c, nvk_image *img, nvk_buffer *hb, size_t offset, size_t row_bytes)
+{
+    if (!c || !c->cb || c->in_rp || !img || !img->img || !hb || !hb->buf) return -1;
+    const size_t bpp = img->bpp ? img->bpp : 4;
+    if (img->bw > 1 || img->bh > 1 || row_bytes % bpp || row_bytes / bpp < img->w || offset % 4 || offset % bpp
+        || offset > hb->size || row_bytes * (img->h - 1) + (size_t)img->w * bpp > hb->size - offset) return -1;
+    nvmtl_vk_image_upload_barrier(img);
+    VkImageSubresourceRange range = { nvmtl_barrier_aspect(img), 0, 1, 0, 1 };
+    VkBufferImageCopy bic = { offset, (uint32_t)(row_bytes / bpp), 0, { nvmtl_copy_aspect(img), 0, 0, 1 }, { 0, 0, 0 }, { img->w, img->h, 1 } };
+    VkImageMemoryBarrier toDst = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
+        VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, range };
+    pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &toDst);
+    pvkCmdCopyBufferToImage(c->cb, (VkBuffer)hb->buf, (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+    VkImageMemoryBarrier toRead = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
+        VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, range };
+    pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+        0, 0, NULL, 0, NULL, 1, &toRead);
+    img->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    return 0;
 }
 
 static void img_to(nvk_cmdbuf *c, nvk_image *img, VkImageLayout to,

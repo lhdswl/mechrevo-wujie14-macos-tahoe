@@ -2549,11 +2549,11 @@
 			<key>4D1FDA02-38C7-4A6A-9CC6-4BCCA8B30102</key>
 			<dict>
 				<key>revcpu</key>
-				<integer>1</integer>
+				<integer>0</integer>
 				<key>revcpuname</key>
 				<string>AMD Ryzen 7 7840HS w/ Radeon 780M Graphics</string>
 				<key>revpatch</key>
-				<string>sbvmm,cpuname</string>
+				<string>sbvmm</string>
 				<key>rtc-blacklist</key>
 				<data>
 				</data>
@@ -2575,7 +2575,7 @@
 				AAAAAAAAAAAAAAAAAAA=
 				</data>
 				<key>boot-args</key>
-				<string>-v keepsyms=1 -lilubetaall revpatch=cpuname,sbvmm ipc_control_port_options=0 usb-no-rtd3=1 -amfipassbeta amfi=0x80 amfi_get_out_of_my_way=0x1 phxdebug=1 -btleadv phxfb2=1 phxfb3=1</string>
+				<string>-v keepsyms=1 -lilubetaall revpatch=sbvmm ipc_control_port_options=0 usb-no-rtd3=1 -amfipassbeta amfi=0x80 amfi_get_out_of_my_way=0x1 phxdebug=1 -btleadv phxfb2=1 phxfb3=1</string>
 				<key>csr-active-config</key>
 				<data>
 				fwgAAA==

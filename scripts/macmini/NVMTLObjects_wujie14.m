@@ -320,9 +320,11 @@ static int nvmtl_res2_on(void) {
         gRes2Hot = h && *h ? strtoull(h, NULL, 10) : 120;
         const uint64_t defMargin = (nvmtl_vk_vram_bytes() > 0 && nvmtl_vk_vram_bytes() <= (3ull << 30)) ? 128 : 256;
         gRes2Margin = (m && *m ? strtoull(m, NULL, 10) : defMargin) << 20;
-        gRes2On = !(e && e[0] == '1');
-        nvlog("residency (res2): LRU page-off/page-on %s (NVMTL_NO_RES2=%s) - cold %llu ticks, hot %llu ticks, margin %llu MB",
-              gRes2On ? "ON" : "OFF", e ? e : "unset", (unsigned long long)gRes2Cold, (unsigned long long)gRes2Hot, (unsigned long long)(gRes2Margin >> 20));
+        if (e && *e) gRes2On = (e[0] != '1');
+        else gRes2On = !nvmtl_vk_is_integrated();
+        nvlog("residency (res2): LRU page-off/page-on %s (NVMTL_NO_RES2=%s%s) - cold %llu ticks, hot %llu ticks, margin %llu MB",
+              gRes2On ? "ON" : "OFF", e ? e : "unset", (!e && nvmtl_vk_is_integrated()) ? ", integrated UMA default OFF" : "",
+              (unsigned long long)gRes2Cold, (unsigned long long)gRes2Hot, (unsigned long long)(gRes2Margin >> 20));
     }
     return gRes2On;
 }
@@ -1066,7 +1068,7 @@ static void nvmtl_surface_in_for_cb(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
     // A prior committed buffer defines this GPU backing's contents.
     // Importing the old CPU surface here would run ahead of that earlier GPU write. Queue order or the application's event supplies the dependency.
     if (nvmtl_surface_pending_write(cb, r)) return;
-    [t nvmtlSurfaceIn];
+    [t nvmtlSurfaceInForCB:cb];
 }
 static unsigned nvmtl_surf_id(NVMTLTexture *t) { NVMTLTexture *r = (t && t->_parent) ? t->_parent : t; return (r && r->_surf) ? (unsigned)IOSurfaceGetID(r->_surf) : 0u; }
 static int nvmtl_noseed(void) { static uint64_t next; static int on; uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
@@ -1267,7 +1269,8 @@ static uint64_t nvmtl_buftex_hash(NVMTLTexture *r, const uint8_t *p) {
     }
     return h;
 }
-- (void)nvmtlSurfaceIn {
+- (void)nvmtlSurfaceIn { [self nvmtlSurfaceInForCB:nil]; }
+- (void)nvmtlSurfaceInForCB:(NVMTLCommandBuffer *)cb {
     NVMTLTexture *r = _parent ? _parent : self;
     if (r->_bufCopy) {   // refilled when the buffer's bytes differ from what the image last matched (no seed to compare)
         @synchronized (r) {
@@ -1301,6 +1304,17 @@ static uint64_t nvmtl_buftex_hash(NVMTLTexture *r, const uint8_t *p) {
           r->_surfSeed = now; r->_surfSynced = YES; g_surfin_skip++;
           static unsigned ns; if (ns++ < 6 || ns % 2000 == 0) nvlog("item 7: surface-in SKIPPED (shared VRAM current at seed %u): %llu skipped, %llu copied", now, g_surfin_skip, g_surfin_copy);
           return; } }
+    if (cb && cb->_c.cb && !cb->_c.in_rp && r->_hostCopy) {
+        const size_t row = IOSurfaceGetBytesPerRowOfPlane(r->_surf, (uint32_t)r->_plane);
+        const uint32_t seed = IOSurfaceGetSeed(r->_surf);
+        if (row == r->_hostRow && !nvmtl_vk_cmd_image_host_upload(&cb->_c, &r->_i, &r->_hostBuf, r->_hostOff, row)) {
+            nvmtl_retain_resource(cb, r);
+            r->_surfSeed = seed; r->_surfSynced = YES; r->_surfGen = vgen;
+            g_surfin_copy++; if (r->_vramOn) nvmtl_vram_tag_set(r->_surf, r->_plane, seed);
+            static unsigned na; if (na++ < 6 || na % 2000 == 0) nvlog("G13 surface-in async #%u: %ux%u surface %p plane %lu off %zu seed %u (in-CB GPU copy)", na, r->_i.w, r->_i.h, (void *)r->_surf, (unsigned long)r->_plane, r->_hostOff, seed);
+            return;
+        }
+    }
     uint32_t seed = 0;
     if (IOSurfaceLock(r->_surf, kIOSurfaceLockReadOnly, &seed) != kIOReturnSuccess) { nvlog("G13 surface-in: IOSurfaceLock FAILED"); return; }
     void *base = IOSurfaceGetBaseAddressOfPlane(r->_surf, (uint32_t)r->_plane);
