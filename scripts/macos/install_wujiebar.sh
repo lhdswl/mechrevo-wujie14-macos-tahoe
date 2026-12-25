@@ -41,6 +41,11 @@ chmod 777 "$CTL"
 cp -p "$DAEMON_SRC" "${G}/phxcppcd.sh"
 chmod 755 "${G}/phxcppcd.sh"
 xattr -cr "${G}/phxcppcd.sh" 2>/dev/null || true
+if [[ -f "${SCRIPT_DIR}/verify_native_metal_release.sh" ]]; then
+  cp -p "${SCRIPT_DIR}/verify_native_metal_release.sh" "${G}/verify_native_metal_release.sh"
+  chmod 755 "${G}/verify_native_metal_release.sh"
+  xattr -cr "${G}/verify_native_metal_release.sh" 2>/dev/null || true
+fi
 
 if [[ -f "$DAEMON_PLIST" ]]; then
   launchctl bootout system/local.phxcppcd 2>/dev/null || true

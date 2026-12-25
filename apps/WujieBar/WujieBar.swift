@@ -86,15 +86,28 @@ struct Telemetry {
     // VCN 4.0.2 VideoToolbox HW Decode/Encode (PhxBringup build 47 + PhxVADriver)
     var vcnUp: Int = 0
     var vcnBundleInstalled: Bool = false
+    var vcnAv1BundleInstalled: Bool = false
     var vcnVaOff: Bool = false
     var vcnNoEnc: Bool = false
     var vcnHevcBoardId: Int = 0
+    var vcnAv1Cap: Int = 0
     var vcnSubmits: Int = 0
     var vcnStuck: Int = 0
     var vcnLostFences: Int = 0
     var vcnLongestPendingMs: Int = 0
     var mmvmFaultHex: String = "0x0"
     var mmvmHasFault: Bool = false
+
+    // Native Metal & GPU Health Diagnostics
+    var metalIsNative: Bool = false
+    var metalWsNative: Bool = false
+    var gcFaultHex: String = "0x0"
+    var gcHasFault: Bool = false
+    var vmNoMem: Int = 0
+    var vmNoRes: Int = 0
+    var dcnS0i3Mask: Int = 0
+    var wifiUp: Bool = false
+    var staleDriverProcs: [String] = []
 
     // Computed live VCN activity (populated by VcnRateTracker)
     var vcnRateFps: Double = 0.0
@@ -411,7 +424,155 @@ final class VcnMonitor {
     }
 }
 
-func collectTelemetry(vcnMonitor: VcnMonitor) -> Telemetry {
+final class StaleDriverScanner {
+    private var lastScanTime: Double = 0
+    private var cachedStale: [String] = []
+
+    func scan(force: Bool) -> [String] {
+        let now = Date().timeIntervalSinceReferenceDate
+        if !force && (now - lastScanTime) < 30.0 {
+            return cachedStale
+        }
+        lastScanTime = now
+        let targets = ["com.apple.WebKit.GPU", "VTDecoderXPCService", "VTEncoderXPCService", "iconservicesagent"]
+        var found: [String] = []
+        for name in targets {
+            let pg = Process()
+            pg.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+            pg.arguments = ["-x", name]
+            let pipe = Pipe()
+            pg.standardOutput = pipe
+            pg.standardError = FileHandle.nullDevice
+            guard (try? pg.run()) != nil else { continue }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            pg.waitUntilExit()
+            guard let out = String(data: data, encoding: .utf8) else { continue }
+            let pids = out.split(whereSeparator: { $0.isNewline }).map(String.init)
+            for pid in pids {
+                let ls = Process()
+                ls.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
+                ls.arguments = ["-F", "n", "-p", pid]
+                let lpipe = Pipe()
+                ls.standardOutput = lpipe
+                ls.standardError = FileHandle.nullDevice
+                guard (try? ls.run()) != nil else { continue }
+                let ldata = lpipe.fileHandleForReading.readDataToEndOfFile()
+                ls.waitUntilExit()
+                if let lout = String(data: ldata, encoding: .utf8),
+                   lout.contains("NVMTLDriver.bundle.old.") {
+                    let shortName = name == "com.apple.WebKit.GPU" ? "Safari解码" :
+                                    name == "iconservicesagent" ? "系统图标服务" : name
+                    if !found.contains(shortName) {
+                        found.append(shortName)
+                    }
+                }
+            }
+        }
+        cachedStale = found
+        return found
+    }
+}
+
+struct HealthCheckItem {
+    enum Level: Int { case ok = 0, warn = 1, error = 2 }
+    var level: Level
+    var text: String
+}
+
+struct HealthReport {
+    var items: [HealthCheckItem]
+    var worstLevel: HealthCheckItem.Level
+    var issueCount: Int
+    var summary: String
+}
+
+func evaluateHealth(_ t: Telemetry) -> HealthReport {
+    var items: [HealthCheckItem] = []
+
+    // 1. Metal driver + stale process consistency
+    let modeLabel = t.metalIsNative
+        ? (t.metalWsNative ? "PhxNativeMetal 全原生（零 Vulkan）" : "PhxNativeMetal（App 模式）")
+        : "RADV 备用驱动"
+    if !t.staleDriverProcs.isEmpty {
+        let who = t.staleDriverProcs.joined(separator: "、")
+        items.append(HealthCheckItem(level: .warn, text: "🟡 Metal 驱动：\(modeLabel) · \(who) 仍挂载旧版（点下方一键修复）"))
+    } else {
+        items.append(HealthCheckItem(level: .ok, text: "🟢 Metal 驱动：\(modeLabel) · 全部进程版本一致"))
+    }
+
+    // 2. VCN 4.0.2 VideoToolbox HW Decode/Encode
+    if t.vcnUp == 0 {
+        items.append(HealthCheckItem(level: .error, text: "🔴 视频硬解 (VCN)：硬件引擎未拉起（点下方一键修复）"))
+    } else if !t.vcnBundleInstalled || !t.vcnAv1BundleInstalled {
+        items.append(HealthCheckItem(level: .error, text: "🔴 视频硬解 (VCN)：插件包缺失（PhxVADriver/PhxAV1）"))
+    } else if t.vcnVaOff {
+        items.append(HealthCheckItem(level: .warn, text: "🟡 视频硬解 (VCN)：已手动暂停（当前为软解）"))
+    } else if t.vcnStuck > 0 || t.mmvmHasFault {
+        items.append(HealthCheckItem(level: .error, text: "🔴 视频硬解 (VCN)：异常卡死=\(t.vcnStuck) MMHUB=\(t.mmvmFaultHex)"))
+    } else if t.vcnHevcBoardId == 0 || t.vcnAv1Cap == 0 {
+        items.append(HealthCheckItem(level: .warn, text: "🟡 视频硬解 (VCN)：HEVC/AV1 能力开关未完全开启（点下方一键修复）"))
+    } else {
+        items.append(HealthCheckItem(level: .ok, text: "🟢 视频硬解 (VCN)：H.264 / HEVC / VP9 / AV1 全格式就绪"))
+    }
+
+    // 3. DCN 3.1.4 Hardware Zero-Copy
+    if !t.zcSupported {
+        items.append(HealthCheckItem(level: .warn, text: "🟡 零拷贝送显 (DCN)：内核未上报支持"))
+    } else if t.zcFaults > 0 {
+        items.append(HealthCheckItem(level: .error, text: "🔴 零拷贝送显 (DCN)：检测到 \(t.zcFaults) 次页表异常，已回退 SSE"))
+    } else if t.zcEnabled == 0 {
+        items.append(HealthCheckItem(level: .warn, text: "🟡 零拷贝送显 (DCN)：当前已关闭（可点一键修复重新开启）"))
+    } else {
+        items.append(HealthCheckItem(level: .ok, text: "🟢 零拷贝送显 (DCN)：VMID15 硬件直扫正常（\(t.zcFlipUs) µs · 0 故障）"))
+    }
+
+    // 4. GPU Kernel Stability
+    if t.hangKills > 0 || t.gcHasFault || t.vmNoMem > 0 || t.vmNoRes > 0 {
+        items.append(HealthCheckItem(level: .error, text: "🔴 GPU 内核稳定：卡死恢复 \(t.hangKills) · Fault \(t.gcFaultHex) · 显存不足 \(t.vmNoMem + t.vmNoRes)"))
+    } else {
+        items.append(HealthCheckItem(level: .ok, text: "🟢 GPU 内核稳定：0 卡死 · 0 VM Fault · 显存页表健康"))
+    }
+
+    // 5. Sleep (PhxS0ix)
+    let curSleepMode = ControlBridge.read("sleep-mode") ?? "s0i3"
+    if t.s0ixReady == 0 {
+        items.append(HealthCheckItem(level: .warn, text: "🟡 深度睡眠 (S0i3)：PhxS0ix 未就绪"))
+    } else if curSleepMode == "s0i3" && t.dcnS0i3Mask != 127 {
+        items.append(HealthCheckItem(level: .warn, text: "🟡 深度睡眠 (S0i3)：dcn_s0i3=\(t.dcnS0i3Mask)（应为 127）"))
+    } else {
+        items.append(HealthCheckItem(level: .ok, text: "🟢 深度睡眠 (S0i3)：就绪（累计 \(t.s0ixSleeps) 次）"))
+    }
+
+    // 6. Wi-Fi & AirDrop
+    let awdlMode = ControlBridge.read("awdl") ?? "on"
+    if !t.wifiUp {
+        items.append(HealthCheckItem(level: .warn, text: "🟡 网络与隔空投送：Wi-Fi (en0) 未开启"))
+    } else if !t.awdlUp && awdlMode != "off" {
+        items.append(HealthCheckItem(level: .warn, text: "🟡 网络与隔空投送：Wi-Fi 正常 · AirDrop (awdl0) 未激活"))
+    } else {
+        let airTag = t.awdlUp ? "AirDrop 就绪" : "AirDrop 已按设置关闭"
+        items.append(HealthCheckItem(level: .ok, text: "🟢 网络与隔空投送：Wi-Fi 正常 · \(airTag)"))
+    }
+
+    var worst = HealthCheckItem.Level.ok
+    var issues = 0
+    for it in items {
+        if it.level != .ok { issues += 1 }
+        if it.level.rawValue > worst.rawValue { worst = it.level }
+    }
+    let summary: String
+    switch worst {
+    case .ok:
+        summary = "🟢 系统驱动体检：全部正常（6/6 绿灯）"
+    case .warn:
+        summary = "🟡 系统驱动体检：发现 \(issues) 项提示（点此查看 / 一键修复）"
+    case .error:
+        summary = "🔴 系统驱动体检：发现 \(issues) 项异常（点此查看 / 一键修复）"
+    }
+    return HealthReport(items: items, worstLevel: worst, issueCount: issues, summary: summary)
+}
+
+func collectTelemetry(vcnMonitor: VcnMonitor, staleScanner: StaleDriverScanner, forceStaleScan: Bool) -> Telemetry {
     var t = Telemetry()
     t.pmState = sysctlInt("debug.phx_pm_state") ?? 0
     t.socketMw = sysctlInt("debug.phx_pm_socket_mw") ?? 0
@@ -426,7 +587,27 @@ func collectTelemetry(vcnMonitor: VcnMonitor) -> Telemetry {
     t.pmMode = sysctlInt("debug.phx_pm_mode") ?? 0
     t.pmGfxMax = sysctlInt("debug.phx_pm_gfx_max") ?? 0
     t.pmErrors = sysctlInt("debug.phx_pm_errors") ?? 0
-    t.hangKills = sysctlInt("debug.phx_hang_kills") ?? 0
+    if let hangStat = sysctlString("debug.phx_hang_stat"),
+       let k = extractIntAfter(hangStat, prefix: "kills=") {
+        t.hangKills = k
+    } else {
+        t.hangKills = sysctlInt("debug.phx_hang_kills") ?? 0
+    }
+    if let gcStat = sysctlString("debug.phx_gcfault_stat"),
+       let fHex = extractHexAfter(gcStat, prefix: "STATUS ") {
+        let stripped = fHex.lowercased().hasPrefix("0x") ? String(fHex.dropFirst(2)) : fHex
+        if let cleanVal = UInt64(stripped, radix: 16) {
+            t.gcHasFault = (cleanVal != 0)
+            t.gcFaultHex = cleanVal == 0 ? "0x0" : fHex
+        } else {
+            t.gcHasFault = true
+            t.gcFaultHex = fHex
+        }
+    }
+    if let vmDiag = sysctlString("debug.phx_vm_diag") {
+        t.vmNoMem = extractIntAfter(vmDiag, prefix: "bo_nomem=") ?? 0
+        t.vmNoRes = extractIntAfter(vmDiag, prefix: "bo_nores=") ?? 0
+    }
     t.gfxoffEnabled = sysctlInt("debug.phx_pm_gfxoff") ?? 0
     t.gfxoffState = sysctlInt("debug.phx_pm_gfxoff_state") ?? 0
     t.gfxAllows = sysctlInt("debug.phx_pm_gfx_allows") ?? 0
@@ -444,10 +625,18 @@ func collectTelemetry(vcnMonitor: VcnMonitor) -> Telemetry {
 
     t.vcnUp = sysctlInt("debug.phxvcn") ?? 0
     t.vcnHevcBoardId = sysctlInt("debug.phx_hevc_boardid") ?? 0
+    t.vcnAv1Cap = sysctlInt("debug.phx_av1_cap") ?? 0
     let fm = FileManager.default
     t.vcnBundleInstalled = fm.fileExists(atPath: "/Library/GPUBundles/PhxVADriver.bundle")
+    t.vcnAv1BundleInstalled = fm.fileExists(atPath: "/Library/Video/Plug-Ins/PhxAV1VideoDecoder.bundle")
     t.vcnVaOff = fm.fileExists(atPath: "/Library/GPUBundles/phxva-off")
     t.vcnNoEnc = fm.fileExists(atPath: "/Library/GPUBundles/phxva-no-enc")
+    if let dst = try? fm.destinationOfSymbolicLink(atPath: "/Library/GPUBundles/NVMTLDriver.bundle") {
+        t.metalIsNative = dst.contains("/PhxGPU/Native/NVMTLDriver.bundle")
+    }
+    t.metalWsNative = fm.fileExists(atPath: "/Users/Shared/gpu/phx-native-windowserver")
+    t.dcnS0i3Mask = sysctlInt("debug.phx_pm_dcn_s0i3") ?? 0
+    t.staleDriverProcs = staleScanner.scan(force: forceStaleScan)
 
     if let vcnStat = sysctlString("debug.phxvcn_stat") {
         t.vcnSubmits = extractIntAfter(vcnStat, prefix: "submits ") ?? 0
@@ -480,6 +669,7 @@ func collectTelemetry(vcnMonitor: VcnMonitor) -> Telemetry {
     t.cppcBoost = sysctlInt("debug.phx_cppc_boost") ?? 1
 
     readBattery(into: &t)
+    t.wifiUp = isInterfaceUp("en0")
     t.awdlUp = isInterfaceUp("awdl0")
     readDisplay(into: &t)
     return t
@@ -931,8 +1121,10 @@ final class TelemetryCardView: NSView {
         } else {
             zcBadge = "SSE拷贝"
         }
-        let totalErrs = t.pmErrors + t.hangKills + t.zcFaults + t.vcnStuck + t.vcnLostFences
-        subtitleLabel.stringValue = String(format: "Metal 3 · GFXOFF=%@ · %@ · 错 %d",
+        let totalErrs = t.pmErrors + t.hangKills + t.zcFaults + t.vcnStuck + t.vcnLostFences + (t.gcHasFault ? 1 : 0) + (t.mmvmHasFault ? 1 : 0)
+        let mtlTag = t.metalIsNative ? "原生 Metal 3" : "RADV Metal"
+        subtitleLabel.stringValue = String(format: "%@ · GFXOFF=%@ · %@ · 错 %d",
+                                           mtlTag,
                                            t.gfxoffEnabled == 1 ? (t.gfxoffState == 1 ? "休眠" : "启") : "关",
                                            zcBadge,
                                            totalErrs)
@@ -1051,6 +1243,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let menu = NSMenu()
     private let cardView = TelemetryCardView(frame: NSRect(x: 0, y: 0, width: 332, height: 172))
     private let vcnMonitor = VcnMonitor()
+    private let staleScanner = StaleDriverScanner()
     private let telemetryQueue = DispatchQueue(label: "com.wujie14.wujiebar.telemetry", qos: .utility)
     private var telemetryInFlight = false
     private lazy var vcnHud = VcnHudController()
@@ -1058,6 +1251,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var currentInterval: TimeInterval = 2.0
     private var menuIsOpen = false
     private var latest = Telemetry()
+
+    // Health monitor & one-click repair items
+    private var healthParentItem: NSMenuItem!
+    private var healthCheckItems: [NSMenuItem] = []
+    private var repairStatusItem: NSMenuItem!
 
     // Dynamic menu items for live checkmarks
     private var presetEcoItem: NSMenuItem!
@@ -1145,6 +1343,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let cardItem = NSMenuItem()
         cardItem.view = cardView
         menu.addItem(cardItem)
+        menu.addItem(.separator())
+
+        // 1b. System Driver Health Monitor & One-Click Repair (Zero Silent Fallback!)
+        let healthSub = NSMenu()
+        healthCheckItems = []
+        for _ in 0..<6 {
+            let item = NSMenuItem(title: "检测中…", action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            healthSub.addItem(item)
+            healthCheckItems.append(item)
+        }
+        repairStatusItem = NSMenuItem(title: "上次修复：无", action: nil, keyEquivalent: "")
+        repairStatusItem.isEnabled = false
+        healthSub.addItem(repairStatusItem)
+        healthSub.addItem(.separator())
+
+        let repairAllItem = NSMenuItem(title: "🔧 一键修复所有异常（免输密码）", action: #selector(repairAll), keyEquivalent: "")
+        repairAllItem.target = self
+        healthSub.addItem(repairAllItem)
+
+        let repairVcnItem = NSMenuItem(title: "🔄 刷新 Safari 硬解与视频解码进程（不关网页）", action: #selector(repairVideoHelpers), keyEquivalent: "")
+        repairVcnItem.target = self
+        healthSub.addItem(repairVcnItem)
+
+        let repairIconsItem = NSMenuItem(title: "🎨 重建程序坞与系统图标缓存", action: #selector(repairIcons), keyEquivalent: "")
+        repairIconsItem.target = self
+        healthSub.addItem(repairIconsItem)
+
+        let repairWifiItem = NSMenuItem(title: "📶 恢复 Wi-Fi 与 AirDrop", action: #selector(repairWifi), keyEquivalent: "")
+        repairWifiItem.target = self
+        healthSub.addItem(repairWifiItem)
+
+        healthSub.addItem(.separator())
+        let fullCheckItem = NSMenuItem(title: "🧪 在终端运行完整硬件自检报告", action: #selector(openReleaseGateCheck), keyEquivalent: "")
+        fullCheckItem.target = self
+        healthSub.addItem(fullCheckItem)
+
+        healthParentItem = NSMenuItem(title: "🟢 系统驱动体检：检测中…", action: nil, keyEquivalent: "")
+        healthParentItem.submenu = healthSub
+        menu.addItem(healthParentItem)
         menu.addItem(.separator())
 
         // 2. Quick Presets
@@ -1347,8 +1585,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard !telemetryInFlight else { return }
         telemetryInFlight = true
         let mon = self.vcnMonitor
+        let scanner = self.staleScanner
         telemetryQueue.async { [weak self] in
-            let snap = collectTelemetry(vcnMonitor: mon)
+            let snap = collectTelemetry(vcnMonitor: mon, staleScanner: scanner, forceStaleScan: forceMenuUpdate)
             let hist = mon.history
             DispatchQueue.main.async {
                 guard let self = self else { return }
@@ -1373,35 +1612,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let tempC = Int(round(latest.gfxTempC > 0 ? latest.gfxTempC : latest.socTempC))
         let chgTag = latest.battCharging ? "⚡" : ""
         let vcnBadge = (showVcnBadge && latest.vcnActive) ? " 🎬" : ""
+        let health = evaluateHealth(latest)
+        let warnBadge = (health.worstLevel == .ok) ? "" : " ⚠️"
 
         switch titleStyle {
         case .powerAndBattery:
             btn.imagePosition = .imageLeading
-            btn.title = String(format: " %.1fW %@%d%%%@", liveW, chgTag, latest.battPct, vcnBadge)
+            btn.title = String(format: " %.1fW %@%d%%%@%@", liveW, chgTag, latest.battPct, vcnBadge, warnBadge)
         case .powerAndVcn:
             btn.imagePosition = .imageLeading
             if latest.vcnActive {
                 let cTag = latest.vcnMeta.codec.isEmpty ? "" : "\(latest.vcnMeta.codec) "
-                btn.title = String(format: " %.1fW 🎬%@%.0ff", liveW, cTag, latest.vcnRateFps)
+                btn.title = String(format: " %.1fW 🎬%@%.0ff%@", liveW, cTag, latest.vcnRateFps, warnBadge)
             } else {
-                btn.title = String(format: " %.1fW VCN待机", liveW)
+                btn.title = String(format: " %.1fW VCN待机%@", liveW, warnBadge)
             }
         case .powerAndTemp:
             btn.imagePosition = .imageLeading
-            btn.title = String(format: " %.1fW %d°%@", liveW, tempC, vcnBadge)
+            btn.title = String(format: " %.1fW %d°%@%@", liveW, tempC, vcnBadge, warnBadge)
         case .powerAndGpu:
             btn.imagePosition = .imageLeading
-            btn.title = String(format: " %.1fW %dM%@", liveW, latest.gfxClk, vcnBadge)
+            btn.title = String(format: " %.1fW %dM%@%@", liveW, latest.gfxClk, vcnBadge, warnBadge)
         case .powerOnly:
             btn.imagePosition = .imageLeading
-            btn.title = String(format: " %.1fW%@", liveW, vcnBadge)
+            btn.title = String(format: " %.1fW%@%@", liveW, vcnBadge, warnBadge)
         case .iconOnly:
-            btn.imagePosition = .imageOnly
-            btn.title = ""
+            btn.imagePosition = warnBadge.isEmpty ? .imageOnly : .imageLeading
+            btn.title = warnBadge
         }
     }
 
     private func updateCheckmarks() {
+        let health = evaluateHealth(latest)
+        healthParentItem.title = health.summary
+        for (idx, item) in healthCheckItems.enumerated() {
+            if idx < health.items.count {
+                item.title = health.items[idx].text
+                item.isHidden = false
+            } else {
+                item.isHidden = true
+            }
+        }
+        if let rs = ControlBridge.read("repair-status"), !rs.isEmpty {
+            repairStatusItem.title = "上次修复：\(rs)"
+            repairStatusItem.isHidden = false
+        } else {
+            repairStatusItem.isHidden = true
+        }
         let curCppcMode = ControlBridge.read("cppc-mode") ?? "auto"
         for (k, item) in cppcItems {
             item.state = (k == curCppcMode) ? .on : .off
@@ -1602,6 +1859,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         showVcnBadge.toggle()
         updateStatusBarTitle()
         updateCheckmarks()
+    }
+
+    @objc private func repairAll() {
+        ControlBridge.write("repair", "repair-all \(Int(Date().timeIntervalSince1970))")
+        DispatchQueue.global(qos: .userInitiated).async {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/killall")
+            p.arguments = ["com.apple.WebKit.GPU", "VTDecoderXPCService", "VTEncoderXPCService"]
+            p.standardError = FileHandle.nullDevice
+            try? p.run()
+            p.waitUntilExit()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.8) { [weak self] in
+            self?.refreshNow(forceMenuUpdate: true)
+        }
+    }
+
+    @objc private func repairVideoHelpers() {
+        ControlBridge.write("repair", "repair-vcn \(Int(Date().timeIntervalSince1970))")
+        DispatchQueue.global(qos: .userInitiated).async {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/killall")
+            p.arguments = ["com.apple.WebKit.GPU", "VTDecoderXPCService", "VTEncoderXPCService"]
+            p.standardError = FileHandle.nullDevice
+            try? p.run()
+            p.waitUntilExit()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+            self?.refreshNow(forceMenuUpdate: true)
+        }
+    }
+
+    @objc private func repairIcons() {
+        ControlBridge.write("repair", "repair-icons \(Int(Date().timeIntervalSince1970))")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+            self?.refreshNow(forceMenuUpdate: true)
+        }
+    }
+
+    @objc private func repairWifi() {
+        ControlBridge.write("repair", "repair-wifi \(Int(Date().timeIntervalSince1970))")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+            self?.refreshNow(forceMenuUpdate: true)
+        }
+    }
+
+    @objc private func openReleaseGateCheck() {
+        let home = NSHomeDirectory()
+        let candidates = [
+            "/Users/Shared/gpu/verify_native_metal_release.sh",
+            "\(home)/Projects/nullarc-wujie14/scripts/macos/verify_native_metal_release.sh",
+            "\(home)/mechrevo-wujie14-macos-tahoe/scripts/macos/verify_native_metal_release.sh",
+        ]
+        let found = candidates.first { FileManager.default.fileExists(atPath: $0) }
+            ?? "/Users/Shared/gpu/verify_native_metal_release.sh"
+        let cmd = "bash \"\(found)\" --quick"
+        let script = """
+        tell application "Terminal"
+            activate
+            do script "\(cmd.replacingOccurrences(of: "\"", with: "\\\""))"
+        end tell
+        """
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        p.arguments = ["-e", script]
+        try? p.run()
     }
 
     @objc private func openPmWatch() {

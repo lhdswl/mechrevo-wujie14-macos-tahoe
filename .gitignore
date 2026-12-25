@@ -4,7 +4,11 @@
 *.orig
 *.tmp
 *.log
+*.o
+*.d
+*.dSYM/
 build-cache/
+native-metal/build/
 reference/
 efi-overlay/
 dist/

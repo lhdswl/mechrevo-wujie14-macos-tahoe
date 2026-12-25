@@ -16,14 +16,18 @@ This repository stands on the shoulders of the following open-source projects an
    - License: PolyForm Noncommercial 1.0.0 (`LICENSES/PolyForm-Noncommercial-1.0.0.txt`).
    - Note: `libnvmtl_translate.dylib` (based on `metal2vulkan`, Copyright (C) Anees Iqbal, https://github.com/steelbrain/metal2vulkan, LGPL-3.0-or-later) and Mesa RADV (MIT) are **not** bundled inside this repository; obtain them from upstream `luuumi-dev/nullarc` / `nullmoth/nvidia-macos-driver` releases.
 
-4. **Mesa / RADV & AMD Linux Kernel Headers (`amdgpu`)**
+4. **Mesa / ACO / NIR / Addrlib & AMD Linux Kernel Headers (`amdgpu`)**
+   - `PhxNativeMetal` links static Mesa NIR, ACO (GFX11.0.3 ISA backend), and Addrlib libraries (`MIT`, Copyright (c) Valve Corporation / Advanced Micro Devices, Inc. / Mesa contributors) with zero Vulkan/RADV/LLVM dependencies.
    - Register definitions, VCN 4.0.2 command structures, AV1 default CDF tables, and DCN 3.1.4 / GC 11.0.1 programming sequences follow public Linux `amdgpu` and Mesa open-source documentation/headers (MIT, Copyright (c) Advanced Micro Devices, Inc.).
 
-5. **AMD GPU Microcode (`linux-firmware`)**
-   - Unmodified binary microcode images (`gc_11_0_1_*.bin`, `psp_13_0_*.bin`, `sdma_6_0_1.bin`, `dcn_3_1_4_dmcub.bin`) redistributed from the Linux `linux-firmware` repository under `LICENSES/LICENSE.amdgpu.txt`.
+5. **UniXNU `air-to-nir` Frontend** (`native-metal/third_party/air-to-nir/`)
+   - Apple AIR bitcode / `MTLB` parser and AIR-to-NIR translator (`BSD-2-Clause-Patent`, `Copyright (c) 2026, UniXNU contributors`).
 
-6. **retropineaple/ForbiddenItlwm** (https://github.com/retropineaple/ForbiddenItlwm)
+6. **AMD GPU & VCN Microcode (`linux-firmware`)**
+   - Unmodified binary microcode images (`gc_11_0_1_*.bin`, `psp_13_0_*.bin`, `sdma_6_0_1.bin`, `dcn_3_1_4_dmcub.bin`, `vcn_4_0_2.bin`) redistributed from the Linux `linux-firmware` repository under `LICENSES/LICENSE.amdgpu.txt`.
+
+7. **retropineaple/ForbiddenItlwm** (https://github.com/retropineaple/ForbiddenItlwm)
    - Native Intel AX200 macOS Tahoe Wi-Fi, AWDL AirDrop, and Instant Hotspot (`ForbiddenItlwm` & `BTLEAdvFixup`). Not bundled here — see `scripts/macos/custom-efi/REQUIRED_KEXTS.md`.
 
-7. **Acidanthera** (https://github.com/acidanthera)
+8. **Acidanthera** (https://github.com/acidanthera)
    - OpenCore, Lilu, VirtualSMC, AppleALC, BlueToolFixup, NVMeFix, BrightnessKeys, and MacKernelSDK (BSD-3-Clause). Not bundled here — see `scripts/macos/custom-efi/REQUIRED_KEXTS.md`.

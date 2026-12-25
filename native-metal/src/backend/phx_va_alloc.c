@@ -1,0 +1,239 @@
+/*
+ * phx_va_alloc.c — Thread-safe sorted-interval free-list GPUVM VA allocator.
+ */
+#include "phx_metal/phx_va_alloc.h"
+
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "phx_metal/phx_native_abi.h"
+
+static bool is_valid_align(uint64_t align) {
+    return align >= PHX_VA_MIN_ALIGN &&
+           align <= PHX_VA_MAX_ALIGN &&
+           (align & (align - 1ull)) == 0ull;
+}
+
+static bool is_page_aligned(uint64_t v) {
+    return (v & (PHX_VA_PAGE_SIZE - 1ull)) == 0ull;
+}
+
+int phx_va_alloc_init(phx_va_alloc_t *alloc, uint64_t base, uint64_t size) {
+    if (!alloc || size == 0ull || !is_page_aligned(base) || !is_page_aligned(size)) {
+        return EINVAL;
+    }
+    if (size > UINT64_MAX - base) {
+        return EINVAL;
+    }
+
+    memset(alloc, 0, sizeof(*alloc));
+
+    phx_va_extent_t *ext = (phx_va_extent_t *)malloc(sizeof(*ext));
+    if (!ext) {
+        return ENOMEM;
+    }
+
+    int rc = pthread_mutex_init(&alloc->lock, NULL);
+    if (rc != 0) {
+        free(ext);
+        return rc;
+    }
+
+    ext->start = base;
+    ext->size = size;
+    ext->next = NULL;
+
+    alloc->base = base;
+    alloc->size = size;
+    alloc->end = base + size;
+    alloc->free_bytes = size;
+    alloc->num_extents = 1;
+    alloc->head = ext;
+    alloc->initialized = true;
+    return 0;
+}
+
+void phx_va_alloc_destroy(phx_va_alloc_t *alloc) {
+    if (!alloc || !alloc->initialized) {
+        return;
+    }
+
+    pthread_mutex_lock(&alloc->lock);
+    phx_va_extent_t *cur = alloc->head;
+    while (cur) {
+        phx_va_extent_t *next = cur->next;
+        free(cur);
+        cur = next;
+    }
+    alloc->head = NULL;
+    alloc->num_extents = 0;
+    alloc->free_bytes = 0;
+    alloc->initialized = false;
+    pthread_mutex_unlock(&alloc->lock);
+
+    pthread_mutex_destroy(&alloc->lock);
+}
+
+int phx_va_alloc_range(phx_va_alloc_t *alloc, uint64_t size, uint64_t align, uint64_t *out_va) {
+    if (!alloc || !out_va || size == 0ull || !is_page_aligned(size) || !is_valid_align(align)) {
+        return EINVAL;
+    }
+
+    pthread_mutex_lock(&alloc->lock);
+    if (!alloc->initialized) {
+        pthread_mutex_unlock(&alloc->lock);
+        return EINVAL;
+    }
+    if (size > alloc->free_bytes) {
+        pthread_mutex_unlock(&alloc->lock);
+        return ENOMEM;
+    }
+
+    phx_va_extent_t *prev = NULL;
+    phx_va_extent_t *cur = alloc->head;
+    while (cur) {
+        uint64_t rem = cur->start & (align - 1ull);
+        uint64_t pad = rem ? (align - rem) : 0ull;
+
+        if (pad <= cur->size && size <= cur->size - pad) {
+            uint64_t aligned = cur->start + pad;
+            uint64_t suffix = cur->size - pad - size;
+
+            if (pad == 0ull && suffix == 0ull) {
+                /* Exact match: remove extent node */
+                if (prev) {
+                    prev->next = cur->next;
+                } else {
+                    alloc->head = cur->next;
+                }
+                free(cur);
+                alloc->num_extents--;
+            } else if (pad == 0ull) {
+                /* Front slice: shrink from start */
+                cur->start = aligned + size;
+                cur->size = suffix;
+            } else if (suffix == 0ull) {
+                /* Back slice: shrink from end */
+                cur->size = pad;
+            } else {
+                /* Middle split: allocate right extent before mutating list */
+                phx_va_extent_t *right = (phx_va_extent_t *)malloc(sizeof(*right));
+                if (!right) {
+                    pthread_mutex_unlock(&alloc->lock);
+                    return ENOMEM;
+                }
+                right->start = aligned + size;
+                right->size = suffix;
+                right->next = cur->next;
+                cur->size = pad;
+                cur->next = right;
+                alloc->num_extents++;
+            }
+
+            alloc->free_bytes -= size;
+            *out_va = aligned;
+            pthread_mutex_unlock(&alloc->lock);
+            return 0;
+        }
+
+        prev = cur;
+        cur = cur->next;
+    }
+
+    pthread_mutex_unlock(&alloc->lock);
+    return ENOMEM;
+}
+
+int phx_va_free_range(phx_va_alloc_t *alloc, uint64_t va, uint64_t size) {
+    if (!alloc || size == 0ull || !is_page_aligned(va) || !is_page_aligned(size)) {
+        return EINVAL;
+    }
+
+    pthread_mutex_lock(&alloc->lock);
+    if (!alloc->initialized) {
+        pthread_mutex_unlock(&alloc->lock);
+        return EINVAL;
+    }
+
+    if (va < alloc->base || va > alloc->end || size > alloc->end - va) {
+        pthread_mutex_unlock(&alloc->lock);
+        return EINVAL;
+    }
+
+    uint64_t va_end = va + size;
+    phx_va_extent_t *prev = NULL;
+    phx_va_extent_t *cur = alloc->head;
+    while (cur && cur->start < va) {
+        prev = cur;
+        cur = cur->next;
+    }
+
+    /* Check overlap / double-free against neighboring free extents */
+    if (prev && prev->start + prev->size > va) {
+        pthread_mutex_unlock(&alloc->lock);
+        return EINVAL;
+    }
+    if (cur && va_end > cur->start) {
+        pthread_mutex_unlock(&alloc->lock);
+        return EINVAL;
+    }
+
+    bool merge_prev = (prev != NULL && prev->start + prev->size == va);
+    bool merge_next = (cur != NULL && va_end == cur->start);
+
+    if (merge_prev && merge_next) {
+        prev->size += size + cur->size;
+        prev->next = cur->next;
+        free(cur);
+        alloc->num_extents--;
+    } else if (merge_prev) {
+        prev->size += size;
+    } else if (merge_next) {
+        cur->start = va;
+        cur->size += size;
+    } else {
+        phx_va_extent_t *node = (phx_va_extent_t *)malloc(sizeof(*node));
+        if (!node) {
+            pthread_mutex_unlock(&alloc->lock);
+            return ENOMEM;
+        }
+        node->start = va;
+        node->size = size;
+        node->next = cur;
+        if (prev) {
+            prev->next = node;
+        } else {
+            alloc->head = node;
+        }
+        alloc->num_extents++;
+    }
+
+    alloc->free_bytes += size;
+    pthread_mutex_unlock(&alloc->lock);
+    return 0;
+}
+
+int phx_va_stats(phx_va_alloc_t *alloc, uint64_t *used_bytes, uint64_t *free_bytes,
+                 size_t *num_extents) {
+    if (!alloc) {
+        return EINVAL;
+    }
+
+    pthread_mutex_lock(&alloc->lock);
+    if (!alloc->initialized) {
+        pthread_mutex_unlock(&alloc->lock);
+        return EINVAL;
+    }
+    if (used_bytes) {
+        *used_bytes = alloc->size - alloc->free_bytes;
+    }
+    if (free_bytes) {
+        *free_bytes = alloc->free_bytes;
+    }
+    if (num_extents) {
+        *num_extents = alloc->num_extents;
+    }
+    pthread_mutex_unlock(&alloc->lock);
+    return 0;
+}

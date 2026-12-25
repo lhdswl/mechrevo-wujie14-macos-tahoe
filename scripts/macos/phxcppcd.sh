@@ -477,6 +477,76 @@ while :; do
     fi
   fi
 
+  # ---- 13. One-Click Health Repair Bridge (ctl/repair, triggered by WujieBar.app) ----
+  # Strict allowlist; never follow symlinks inside user-owned ctl/.
+  if [[ -f "${CTL}/repair" && ! -L "${CTL}/repair" ]]; then
+    repair_cmd=""
+    read -r repair_cmd _ < "${CTL}/repair" || true
+    rm -f "${CTL}/repair" 2>/dev/null || true
+    case "$repair_cmd" in
+      repair-all)
+        # 1) Restore VCN 4.0.2 if offline and not intentionally paused
+        cur_vcn_now="$(sysctl -n debug.phxvcn 2>/dev/null || echo 0)"
+        if [[ "$cur_vcn_now" != "1" && ! -e "${G}/vcnup/off" && -x "${G}/vcnup/vcn_up.sh" ]]; then
+          sysctl -w debug.phx_pm_gfxoff=0 >/dev/null 2>&1 || true
+          "${G}/vcnup/vcn_up.sh" --run >/dev/null 2>&1 || true
+          [[ ! -e "${G}/gfxoff-off" ]] && sysctl -w debug.phx_pm_gfxoff=1 >/dev/null 2>&1 || true
+        fi
+        # 2) Restore HEVC/AV1 capability sysctls (respecting kill-switches)
+        if [[ ! -e /Library/GPUBundles/phxva-off ]]; then
+          sysctl -w debug.phx_hevc_boardid=1 >/dev/null 2>&1 || true
+          if [[ "$av1_boot_off" -eq 0 && ! -e "${G}/av1-hw-off" && ! -e /Library/GPUBundles/phxav1-off ]]; then
+            sysctl -w debug.phx_av1_cap=1 >/dev/null 2>&1 || true
+          fi
+        fi
+        # 3) Restore DCN zero-copy if zero hardware faults and not disabled
+        zc_f_now="$(sysctl -n debug.phxfb_zc_faults 2>/dev/null || echo 0)"
+        if [[ "$zc_f_now" == "0" && ! -e "${G}/zerocopy-off" ]]; then
+          sysctl -w debug.phxfb_zerocopy=1 >/dev/null 2>&1 || true
+        fi
+        # 4) Recycle stale video/Safari GPU XPC helpers (never touches WindowServer or Safari tabs)
+        killall com.apple.WebKit.GPU VTDecoderXPCService VTEncoderXPCService 2>/dev/null || true
+        # 5) If iconservicesagent is still mapping a stale .old Metal bundle, refresh it cleanly
+        for ipid in $(pgrep -x iconservicesagent 2>/dev/null || true); do
+          if lsof -p "$ipid" 2>/dev/null | grep -q "NVMTLDriver\.bundle\.old\."; then
+            rm -rf /Library/Caches/com.apple.iconservices.store 2>/dev/null || true
+            killall -9 iconservicesagent iconservicesd com.apple.dock.extra Dock 2>/dev/null || true
+            break
+          fi
+        done
+        write_atomic "${CTL}/repair-status" "ok $(date '+%H:%M:%S') repair-all" 644
+        ;;
+      repair-vcn)
+        cur_vcn_now="$(sysctl -n debug.phxvcn 2>/dev/null || echo 0)"
+        if [[ "$cur_vcn_now" != "1" && ! -e "${G}/vcnup/off" && -x "${G}/vcnup/vcn_up.sh" ]]; then
+          sysctl -w debug.phx_pm_gfxoff=0 >/dev/null 2>&1 || true
+          "${G}/vcnup/vcn_up.sh" --run >/dev/null 2>&1 || true
+          [[ ! -e "${G}/gfxoff-off" ]] && sysctl -w debug.phx_pm_gfxoff=1 >/dev/null 2>&1 || true
+        fi
+        if [[ ! -e /Library/GPUBundles/phxva-off ]]; then
+          sysctl -w debug.phx_hevc_boardid=1 >/dev/null 2>&1 || true
+          if [[ "$av1_boot_off" -eq 0 && ! -e "${G}/av1-hw-off" && ! -e /Library/GPUBundles/phxav1-off ]]; then
+            sysctl -w debug.phx_av1_cap=1 >/dev/null 2>&1 || true
+          fi
+        fi
+        killall com.apple.WebKit.GPU VTDecoderXPCService VTEncoderXPCService 2>/dev/null || true
+        write_atomic "${CTL}/repair-status" "ok $(date '+%H:%M:%S') repair-vcn" 644
+        ;;
+      repair-icons)
+        rm -rf /Library/Caches/com.apple.iconservices.store 2>/dev/null || true
+        find /var/folders -maxdepth 4 \( -name "com.apple.iconservices" -o -name "com.apple.dock.iconcache" \) \
+          -exec rm -rf {} + 2>/dev/null || true
+        killall -9 iconservicesagent iconservicesd com.apple.dock.extra Dock 2>/dev/null || true
+        write_atomic "${CTL}/repair-status" "ok $(date '+%H:%M:%S') repair-icons" 644
+        ;;
+      repair-wifi)
+        /usr/sbin/networksetup -setairportpower en0 on >/dev/null 2>&1 || true
+        ifconfig awdl0 up >/dev/null 2>&1 || true
+        write_atomic "${CTL}/repair-status" "ok $(date '+%H:%M:%S') repair-wifi" 644
+        ;;
+    esac
+  fi
+
   if [[ $((tick % 3)) -eq 0 || "$woke" -eq 1 ]]; then
     cur_boost="$(sysctl -n debug.phx_cppc_boost 2>/dev/null || echo 1)"
     cur_gfxoff="$(sysctl -n debug.phx_pm_gfxoff 2>/dev/null || echo 0)"
