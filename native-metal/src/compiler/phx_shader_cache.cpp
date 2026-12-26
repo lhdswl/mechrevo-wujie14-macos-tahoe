@@ -768,7 +768,7 @@ int read_verified_cache_blob(const char *cache_dir,
     return 0;
 }
 
-constexpr uint32_t kVsFixedWords = 28u; /* 112 bytes */
+constexpr uint32_t kVsFixedWords = 30u; /* 120 bytes */
 constexpr uint32_t kVsFlagBaseVertex   = (1u << 0);
 constexpr uint32_t kVsFlagBaseInstance = (1u << 1);
 constexpr uint32_t kVsFlagPointSize    = (1u << 2);
@@ -828,6 +828,8 @@ extern "C" int phx_shader_cache_load_vs(const char *cache_dir,
         const uint32_t num_inline_samplers        = get_le32(p + 100);
         const uint32_t bool_flags                 = get_le32(p + 104);
         const uint32_t disasm_len                 = get_le32(p + 108);
+        const uint32_t patch_type                 = get_le32(p + 112);
+        const uint32_t patch_control_points       = get_le32(p + 116);
 
         if (code_dw == 0u ||
             num_param_exports > PHX_GFX_MAX_VARYINGS ||
@@ -928,6 +930,8 @@ extern "C" int phx_shader_cache_load_vs(const char *cache_dir,
         out->uses_base_instance         = (bool_flags & kVsFlagBaseInstance) != 0u;
         out->uses_point_size            = (bool_flags & kVsFlagPointSize) != 0u;
         out->uses_images                = (bool_flags & kVsFlagUsesImages) != 0u;
+        out->patch_type                 = patch_type;
+        out->patch_control_points       = patch_control_points;
         out->from_cache                 = true;
         out->disasm                     = disasm_copy;
         return 0;
@@ -1002,6 +1006,8 @@ extern "C" int phx_shader_cache_store_vs(const char *cache_dir,
         put_le32(p + 100, vs->num_inline_samplers);
         put_le32(p + 104, bool_flags);
         put_le32(p + 108, static_cast<uint32_t>(disasm_len));
+        put_le32(p + 112, vs->patch_type);
+        put_le32(p + 116, vs->patch_control_points);
 
         size_t off = fixed_bytes;
         for (uint32_t i = 0u; i < vs->num_param_exports; ++i) {

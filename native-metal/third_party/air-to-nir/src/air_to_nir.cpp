@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "air_to_nir_internal.hpp"
+#include "phx_metal/phx_icb_abi.h"
 
 #include <algorithm>
 #include <cmath>
@@ -39,6 +40,7 @@ enum class PtrKind : uint8_t {
     PredicatedOff,
     GlobalAddr, // 64-bit GPU virtual address or Tier-2 bindless gpuResourceID loaded from memory
     BufferArray, // Metal array<device T*, N> / array_ref<T> [[buffer(loc)]] spanning loc..loc+N-1
+    PatchControlPoints, // M9C [[patch]] patch_control_point<T> input
 };
 
 static const char *ptr_kind_name(PtrKind k) {
@@ -61,6 +63,7 @@ static const char *ptr_kind_name(PtrKind k) {
         case PtrKind::PredicatedOff: return "PredicatedOff";
         case PtrKind::GlobalAddr: return "GlobalAddr";
         case PtrKind::BufferArray: return "BufferArray";
+        case PtrKind::PatchControlPoints: return "PatchControlPoints";
     }
     return "Unknown";
 }
@@ -108,6 +111,9 @@ struct PointerRef {
     bool has_folded_dyn_off = false;    // True iff spvDynamicOffsets byte GEP on this promoted ptr is baked into the UBO VA
     bool is_direct_st6_ubo = false;     // True iff lowered to non-bindless hardware ST6_UBO[desc_slot] (0..13)
     bool is_mutable_global = false;     // True iff addrspace(0) non-const global (writable thread-private storage)
+    std::string cp_func_name;           // M9C patch_control_point getter symbol
+    std::vector<uint32_t> cp_locations;
+    std::vector<std::string> cp_type_names;
 };
 
 static uint64_t mask_for_bits(unsigned bs) {
@@ -525,6 +531,7 @@ public:
         mesa_shader_stage stage = MESA_SHADER_COMPUTE;
         if (entry_.stage == AirStage::Vertex) stage = MESA_SHADER_VERTEX;
         else if (entry_.stage == AirStage::Fragment) stage = MESA_SHADER_FRAGMENT;
+        else if (entry_.stage == AirStage::Mesh) stage = MESA_SHADER_MESH;
 
 #ifdef PHX_AIR_TARGET_AMD_ACO
         b_ = nir_builder_init_simple_shader(stage, nir_opts_,
@@ -538,6 +545,52 @@ public:
         b_.shader->info.num_ubos = 0;
         b_.shader->info.num_ssbos = 0;
         b_.shader->info.shared_size = 0;
+
+        if (stage == MESA_SHADER_MESH) {
+            const uint32_t maxV = entry_.mesh_max_vertices ? entry_.mesh_max_vertices : 64u;
+            const uint32_t maxP = entry_.mesh_max_primitives ? entry_.mesh_max_primitives : 64u;
+            if (maxV > 256u || maxP > 256u) {
+                ralloc_free(b_.shader);
+                b_.shader = nullptr;
+                out.status = NM_AIR_ERR_UNSUPPORTED_STAGE;
+                out.error_detail = "mesh max_vertices/max_primitives exceeds 256";
+                return out;
+            }
+            const uint32_t topo = entry_.mesh_topology ? entry_.mesh_topology : 3u;
+            b_.shader->info.mesh.max_vertices_out = static_cast<uint16_t>(maxV);
+            b_.shader->info.mesh.max_primitives_out = static_cast<uint16_t>(maxP);
+            b_.shader->info.mesh.primitive_type =
+                (topo == 1u) ? MESA_PRIM_POINTS : ((topo == 2u) ? MESA_PRIM_LINES : MESA_PRIM_TRIANGLES);
+            b_.shader->info.mesh.ms_cross_invocation_output_access = ~0ULL;
+            meta_.mesh_max_vertices = maxV;
+            meta_.mesh_max_primitives = maxP;
+            meta_.mesh_topology = topo;
+            /* Reserve 16-byte aligned LDS [0..15] for thread-agnostic set_primitive_count_mesh
+             * so subsequent threadgroup allocations preserve 16-byte ds_read_b64/b128 alignment. */
+            mesh_prim_count_lds_off_ = 0u;
+            b_.shader->info.shared_size = 16u;
+            meta_.mesh_prim_count_lds_off = 0u;
+            uint64_t wg_prod = 1u;
+            for (int i = 0; i < 3; ++i) {
+                uint32_t ls = opts_.local_size_override[i];
+                if (ls == 0) ls = entry_.reqd_workgroup_size[i];
+                if (ls == 0) ls = (i == 0) ? 32u : 1u;
+                if (ls > 256u || (wg_prod * ls) > 256u) {
+                    ralloc_free(b_.shader);
+                    b_.shader = nullptr;
+                    out.status = NM_AIR_ERR_UNSUPPORTED_STAGE;
+                    out.error_detail = "mesh workgroup size exceeds 256";
+                    return out;
+                }
+                wg_prod *= ls;
+                b_.shader->info.workgroup_size[i] = static_cast<uint16_t>(ls);
+                meta_.local_size[i] = ls;
+            }
+            b_.shader->info.workgroup_size_variable = false;
+        }
+        if (entry_.payload_size > 0u) {
+            meta_.payload_size = entry_.payload_size;
+        }
 
         if (stage == MESA_SHADER_COMPUTE) {
             const bool has_fixed_ls =
@@ -704,6 +757,24 @@ public:
             return out;
         }
 
+        if (stage == MESA_SHADER_MESH) {
+            /* Zero-initialize shared primitive count before user body executes. */
+            nir_def *li = nir_load_local_invocation_index(&b_);
+            nir_if *zif = nir_push_if(&b_, nir_ieq_imm(&b_, li, 0));
+            struct _nir_store_shared_indices ssi{};
+            ssi.base = static_cast<int>(mesh_prim_count_lds_off_);
+            ssi.write_mask = 1u;
+            ssi.align_mul = 4u;
+            _nir_build_store_shared(&b_, nir_imm_int(&b_, 0), nir_imm_int(&b_, 0), ssi);
+            nir_pop_if(&b_, zif);
+            struct _nir_barrier_indices bi{};
+            bi.execution_scope = SCOPE_WORKGROUP;
+            bi.memory_scope = SCOPE_WORKGROUP;
+            bi.memory_semantics = NIR_MEMORY_ACQ_REL;
+            bi.memory_modes = nir_var_mem_shared;
+            _nir_build_barrier(&b_, bi);
+        }
+
         // Lower entry function body (with return emission -> NIR outputs).
         AirVal ret_dummy;
         if (!lower_function(*entry_fn, root_vals, true, ret_dummy) || status_ != NM_AIR_OK) {
@@ -825,6 +896,38 @@ private:
     std::unordered_map<uint64_t, uint32_t> promoted_argbuf_tp_slots_;
     std::unordered_map<uint32_t, size_t> promoted_argbuf_tp_binding_idx_;
     std::unordered_map<nir_def *, nir_def *> promoted_u8_txf_u32_;
+    // M9D Mesh/Object shader lowering state
+    uint32_t mesh_prim_count_lds_off_ = 0u;
+    std::unordered_map<uint32_t, uint32_t> mesh_vtx_data_slots_;
+    std::unordered_map<uint32_t, uint32_t> mesh_prim_data_slots_;
+
+    nir_def *load_stage_aux_u32(uint32_t off) {
+        struct _nir_load_push_constant_indices pc{};
+        pc.base = 128u + off;
+        pc.range = 4u;
+        return _nir_build_load_push_constant(&b_, 1u, 32u, nir_imm_int(&b_, 0), pc);
+    }
+
+    nir_def *load_stage_aux_u64(uint32_t off) {
+        struct _nir_load_push_constant_indices pc{};
+        pc.base = 128u + off;
+        pc.range = 8u;
+        nir_def *v = _nir_build_load_push_constant(&b_, 2u, 32u, nir_imm_int(&b_, 0), pc);
+        nir_def *lo = nir_u2u64(&b_, nir_channel(&b_, v, 0u));
+        nir_def *hi = nir_ishl_imm(&b_, nir_u2u64(&b_, nir_channel(&b_, v, 1u)), 32);
+        return nir_ior(&b_, lo, hi);
+    }
+
+    nir_def *compute_flat_object_tg_id() {
+        nir_def *wg = nir_load_workgroup_id(&b_);
+        nir_def *nwg = nir_load_num_workgroups(&b_);
+        nir_def *wx = nir_channel(&b_, wg, 0u);
+        nir_def *wy = nir_channel(&b_, wg, 1u);
+        nir_def *wz = nir_channel(&b_, wg, 2u);
+        nir_def *nx = nir_channel(&b_, nwg, 0u);
+        nir_def *ny = nir_channel(&b_, nwg, 1u);
+        return nir_iadd(&b_, wx, nir_imul(&b_, nx, nir_iadd(&b_, wy, nir_imul(&b_, ny, wz))));
+    }
 
     void eliminate_redundant_u8_txf_casts() {
         if (promoted_u8_txf_u32_.empty() || !b_.shader) return;
@@ -3950,6 +4053,96 @@ private:
                 av.ssa = cast_sysval_to_type(grid_sz, tid);
                 break;
             }
+            case AirArgKind::Mesh: {
+                av.is_ptr = true;
+                av.ptr = PointerRef{};
+                av.ptr.kind = PtrKind::Invalid;
+                uint32_t next_var = 0u;
+                for (const auto &mf : arg.mesh_vertex_fields) {
+                    if (mf.kind == "air.mesh_vertex_data") {
+                        const uint32_t slot = VARYING_SLOT_VAR0 + next_var++;
+                        if (slot >= 64u) {
+                            return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                                        "mesh vertex outputs exceed 32 varying slots");
+                        }
+                        mesh_vtx_data_slots_[mf.data_idx] = slot;
+                        if (!mf.stage_io_tag.empty()) {
+                            meta_.output_name_by_slot[slot] = mf.stage_io_tag;
+                        }
+                    }
+                }
+                for (const auto &mf : arg.mesh_primitive_fields) {
+                    if (mf.kind == "air.mesh_primitive_data") {
+                        const uint32_t slot = VARYING_SLOT_VAR0 + next_var++;
+                        if (slot >= 64u) {
+                            return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                                        "mesh primitive outputs exceed 32 varying slots");
+                        }
+                        mesh_prim_data_slots_[mf.data_idx] = slot;
+                        if (!mf.stage_io_tag.empty()) {
+                            meta_.output_name_by_slot[slot] = mf.stage_io_tag;
+                        }
+                    }
+                }
+                break;
+            }
+            case AirArgKind::MeshGridProperties: {
+                av.is_ptr = true;
+                av.ptr = PointerRef{};
+                av.ptr.kind = PtrKind::Invalid;
+                break;
+            }
+            case AirArgKind::Payload: {
+                nir_def *base_va = load_stage_aux_u64(0u);
+                if (entry_.stage == AirStage::Object) {
+                    nir_def *stride = load_stage_aux_u32(16u);
+                    nir_def *oid = compute_flat_object_tg_id();
+                    base_va = nir_iadd(&b_, base_va, nir_imul(&b_, nir_u2u64(&b_, oid), nir_u2u64(&b_, stride)));
+                }
+                av.is_ptr = true;
+                av.ptr = PointerRef{};
+                av.ptr.kind = PtrKind::GlobalAddr;
+                av.ptr.global_va = base_va;
+                av.ptr.byte_offset = nir_imm_int(&b_, 0);
+                if (arg.type_size > 0u) meta_.payload_size = arg.type_size;
+                break;
+            }
+            case AirArgKind::ObjectThreadgroupPosInGrid: {
+                nir_def *ox = load_stage_aux_u32(20u);
+                nir_def *oy = load_stage_aux_u32(24u);
+                nir_def *oz = load_stage_aux_u32(28u);
+                av.ssa = cast_sysval_to_type(nir_vec3(&b_, ox, oy, oz), tid);
+                break;
+            }
+            case AirArgKind::PositionInPatch: {
+                uint32_t nc = 2, bs = 32;
+                bool fp = true;
+                get_vec_info(tid, nc, bs, fp);
+                nir_def *tc = nir_load_tess_coord(&b_);
+                nir_def *v = resize_vec(tc, nc);
+                av.ssa = (bs == 16) ? nir_f2f16(&b_, v) : v;
+                meta_.patch_type = entry_.patch_type;
+                meta_.patch_control_points = entry_.patch_control_points;
+                break;
+            }
+            case AirArgKind::PatchId: {
+                av.ssa = cast_sysval_to_type(nir_load_primitive_id(&b_), tid);
+                meta_.patch_type = entry_.patch_type;
+                meta_.patch_control_points = entry_.patch_control_points;
+                break;
+            }
+            case AirArgKind::PatchControlPointInput: {
+                av.is_ptr = true;
+                av.ptr = PointerRef{};
+                av.ptr.kind = PtrKind::PatchControlPoints;
+                av.ptr.cp_func_name = arg.cp_func_name;
+                av.ptr.cp_locations = arg.cp_locations;
+                av.ptr.cp_type_names = arg.cp_type_names;
+                meta_.patch_type = entry_.patch_type;
+                meta_.patch_control_points = entry_.patch_control_points;
+                break;
+            }
+            case AirArgKind::PatchInput:
             case AirArgKind::VertexInput: {
                 uint32_t nc = 1, bs = 32;
                 bool fp = false;
@@ -7080,6 +7273,345 @@ private:
         return true;
     }
 
+    nir_def *eval_icb_arg_va(const AirVal &av, int depth = 0) {
+        if (depth > 16) return nir_imm_int64(&b_, 0);
+        if (!av.is_ptr) {
+            if (av.ssa) {
+                return (av.ssa->bit_size == 64) ? av.ssa : nir_u2u64(&b_, av.ssa);
+            }
+            return nir_imm_int64(&b_, 0);
+        }
+        const PointerRef &p = av.ptr;
+        if (p.kind == PtrKind::GlobalAddr) {
+            return effective_global_va(p);
+        }
+        if (can_materialize_buffer_va(p)) {
+            return materialize_buffer_va(p);
+        }
+        if (p.kind == PtrKind::Selected && p.sel_cond && p.sel_true && p.sel_false) {
+            AirVal tv{}, fv{};
+            tv.is_ptr = true; tv.ptr = *p.sel_true;
+            fv.is_ptr = true; fv.ptr = *p.sel_false;
+            return nir_bcsel(&b_, p.sel_cond,
+                             eval_icb_arg_va(tv, depth + 1),
+                             eval_icb_arg_va(fv, depth + 1));
+        }
+        return nir_imm_int64(&b_, 0);
+    }
+
+    void emit_icb_store_u32(nir_def *slot_va, uint32_t off, nir_def *v32) {
+        struct _nir_store_global_indices gidx{};
+        gidx.write_mask = 0x1u;
+        gidx.align_mul = 4u;
+        gidx.align_offset = 0u;
+        _nir_build_store_global(&b_, as_u32(v32), nir_iadd_imm(&b_, slot_va, off), gidx);
+    }
+
+    void emit_icb_store_u64(nir_def *slot_va, uint32_t off, nir_def *v64) {
+        nir_def *d64 = (v64->bit_size == 64) ? v64 : nir_u2u64(&b_, v64);
+        nir_def *pair = nir_unpack_64_2x32(&b_, d64);
+        struct _nir_store_global_indices gidx{};
+        gidx.write_mask = 0x3u;
+        gidx.align_mul = 8u;
+        gidx.align_offset = 0u;
+        _nir_build_store_global(&b_, pair, nir_iadd_imm(&b_, slot_va, off), gidx);
+    }
+
+    void emit_icb_atomic_mask(nir_def *slot_va, uint32_t off, nir_atomic_op op, nir_def *mask32) {
+        struct _nir_global_atomic_indices gidx{};
+        gidx.atomic_op = op;
+        (void)_nir_build_global_atomic(&b_, 32u, nir_iadd_imm(&b_, slot_va, off), as_u32(mask32), gidx);
+    }
+
+    bool lower_icb_call(const std::string &name,
+                        const AirInst &inst,
+                        const std::vector<AirVal> &args,
+                        AirVal &out) {
+        (void)inst;
+        (void)out;
+        const bool is_render = contains(name, "_render_command");
+        const bool is_compute = contains(name, "_compute_command");
+        if (!is_render && !is_compute) return false;
+        if (args.size() < 2 || !args[1].ssa) {
+            return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing icb/index operands");
+        }
+        /* Validate supported ICB intrinsic upfront so unrecognized commands fail closed. */
+        const bool icb_supported =
+            starts_with(name, "air.reset_render_command") ||
+            starts_with(name, "air.reset_compute_command") ||
+            (starts_with(name, "air.set_pipeline_state_render_command") && args.size() >= 3) ||
+            (starts_with(name, "air.set_pipeline_state_compute_command") && args.size() >= 3) ||
+            (starts_with(name, "air.set_vertex_buffer_render_command") && args.size() >= 4) ||
+            (starts_with(name, "air.set_kernel_buffer_compute_command") && args.size() >= 4) ||
+            (starts_with(name, "air.set_fragment_buffer_render_command") && args.size() >= 4 && args.back().ssa) ||
+            (starts_with(name, "air.draw_primitives_render_command") && args.size() >= 7 &&
+             args[2].ssa && args[3].ssa && args[4].ssa && args[5].ssa && args[6].ssa) ||
+            (starts_with(name, "air.draw_indexed_primitives_render_command") && args.size() >= 8 &&
+             args[2].ssa && args[3].ssa && args[5].ssa && args[6].ssa && args[7].ssa) ||
+            ((starts_with(name, "air.concurrent_dispatch_threadgroups_compute_command") ||
+              starts_with(name, "air.concurrent_dispatch_threads_compute_command")) &&
+             args.size() >= 4 && args[2].ssa && args[3].ssa) ||
+            (starts_with(name, "air.set_threadgroup_memory_length_compute_command") &&
+             args.size() >= 4 && args[2].ssa && args[3].ssa) ||
+            (starts_with(name, "air.set_stage_in_region_compute_command") &&
+             args.size() >= 4 && args[2].ssa && args[3].ssa) ||
+            starts_with(name, "air.set_barrier_render_command") ||
+            starts_with(name, "air.set_barrier_compute_command") ||
+            starts_with(name, "air.clear_barrier_render_command") ||
+            starts_with(name, "air.clear_barrier_compute_command") ||
+            (starts_with(name, "air.set_depth_bias_render_command") &&
+             args.size() >= 5 && args[2].ssa && args[3].ssa && args[4].ssa) ||
+            (starts_with(name, "air.set_cull_mode_render_command") && args.size() >= 3 && args[2].ssa) ||
+            (starts_with(name, "air.set_front_facing_winding_render_command") && args.size() >= 3 && args[2].ssa) ||
+            (starts_with(name, "air.set_triangle_fill_mode_render_command") && args.size() >= 3 && args[2].ssa) ||
+            (starts_with(name, "air.set_depth_clip_mode_render_command") && args.size() >= 3 && args[2].ssa) ||
+            (starts_with(name, "air.set_depth_stencil_state_render_command") && args.size() >= 3);
+        if (!icb_supported) {
+            return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported GPU ICB intrinsic: " + name);
+        }
+
+        nir_def *icb_va = eval_icb_arg_va(args[0]);
+        nir_def *cmd_idx = as_u32(args[1].ssa);
+        nir_def *non_null = nir_ine_imm(&b_, icb_va, 0);
+        nir_if *nif_valid = nir_push_if(&b_, non_null);
+        {
+            struct _nir_load_global_indices lidx{};
+            lidx.access = static_cast<gl_access_qualifier>(ACCESS_NON_WRITEABLE);
+            lidx.align_mul = 4u;
+            lidx.align_offset = 0u;
+            nir_def *max_cmds = _nir_build_load_global(&b_, 1u, 32u, icb_va, lidx);
+            nir_if *nif_oob = nir_push_if(&b_, nir_ult(&b_, cmd_idx, max_cmds));
+            {
+                nir_def *slot_off = nir_iadd_imm(
+                    &b_,
+                    nir_ishl_imm(&b_, nir_u2u64(&b_, cmd_idx), PHX_ICB_SLOT_SHIFT),
+                    PHX_ICB_HEADER_BYTES);
+                nir_def *slot_va = nir_iadd(&b_, icb_va, slot_off);
+
+                if (starts_with(name, "air.reset_render_command") ||
+                    starts_with(name, "air.reset_compute_command")) {
+                    emit_icb_store_u32(slot_va, PHX_ICB_OFF_CMD_TYPE, nir_imm_int(&b_, PHX_ICB_CMD_EMPTY));
+                    emit_icb_store_u32(slot_va, PHX_ICB_OFF_FLAGS, nir_imm_int(&b_, 0));
+                    emit_icb_store_u64(slot_va, PHX_ICB_OFF_PSO_ID, nir_imm_int64(&b_, 0));
+                    emit_icb_store_u32(slot_va, PHX_ICB_OFF_BUF_MASK, nir_imm_int(&b_, 0));
+                    emit_icb_store_u32(slot_va, PHX_ICB_OFF_FS_OR_TG_MASK, nir_imm_int(&b_, 0));
+                    emit_icb_store_u32(slot_va, PHX_ICB_OFF_STRIDE_MASK, nir_imm_int(&b_, 0));
+                } else if ((starts_with(name, "air.set_pipeline_state_render_command") ||
+                            starts_with(name, "air.set_pipeline_state_compute_command")) &&
+                           args.size() >= 3) {
+                    nir_def *pso_id = eval_icb_arg_va(args[2]);
+                    emit_icb_store_u64(slot_va, PHX_ICB_OFF_PSO_ID, pso_id);
+                    emit_icb_atomic_mask(slot_va, PHX_ICB_OFF_FLAGS, nir_atomic_op_ior,
+                                         nir_imm_int(&b_, PHX_ICB_FLAG_HAS_PSO));
+                } else if ((starts_with(name, "air.set_vertex_buffer_render_command") ||
+                            starts_with(name, "air.set_kernel_buffer_compute_command")) &&
+                           args.size() >= 4) {
+                    nir_def *buf_va = eval_icb_arg_va(args[2]);
+                    const bool has_stride = (args.size() >= 5 && args[3].ssa && args[4].ssa);
+                    nir_def *slot_u32 = as_u32(has_stride ? args[4].ssa : args[3].ssa);
+                    nir_if *nif_sl = nir_push_if(&b_, nir_ult_imm(&b_, slot_u32, PHX_ICB_MAX_BUFS));
+                    {
+                        nir_def *va_addr = nir_iadd(
+                            &b_, nir_iadd_imm(&b_, slot_va, PHX_ICB_OFF_BUF_VA),
+                            nir_ishl_imm(&b_, nir_u2u64(&b_, slot_u32), 3));
+                        struct _nir_store_global_indices g64{};
+                        g64.write_mask = 0x3u;
+                        g64.align_mul = 8u;
+                        _nir_build_store_global(&b_, nir_unpack_64_2x32(&b_, buf_va), va_addr, g64);
+
+                        nir_def *sz_addr = nir_iadd(
+                            &b_, nir_iadd_imm(&b_, slot_va, PHX_ICB_OFF_BUF_SIZE),
+                            nir_ishl_imm(&b_, nir_u2u64(&b_, slot_u32), 2));
+                        struct _nir_store_global_indices g32{};
+                        g32.write_mask = 0x1u;
+                        g32.align_mul = 4u;
+                        _nir_build_store_global(&b_, nir_imm_int(&b_, 0), sz_addr, g32);
+
+                        nir_def *bit = nir_ishl(&b_, nir_imm_int(&b_, 1), slot_u32);
+                        emit_icb_atomic_mask(slot_va, PHX_ICB_OFF_BUF_MASK, nir_atomic_op_ior, bit);
+
+                        if (has_stride) {
+                            nir_def *st64 = (args[3].ssa->bit_size == 64)
+                                                ? args[3].ssa
+                                                : nir_u2u64(&b_, args[3].ssa);
+                            nir_def *is_dyn = nir_ine_imm(&b_, st64, -1);
+                            nir_if *nif_st = nir_push_if(&b_, is_dyn);
+                            {
+                                nir_def *st_addr = nir_iadd(
+                                    &b_, nir_iadd_imm(&b_, slot_va, PHX_ICB_OFF_BUF_STRIDE),
+                                    nir_ishl_imm(&b_, nir_u2u64(&b_, slot_u32), 2));
+                                _nir_build_store_global(&b_, nir_u2u32(&b_, st64), st_addr, g32);
+                                emit_icb_atomic_mask(slot_va, PHX_ICB_OFF_STRIDE_MASK,
+                                                     nir_atomic_op_ior, bit);
+                            }
+                            nir_push_else(&b_, nif_st);
+                            {
+                                emit_icb_atomic_mask(slot_va, PHX_ICB_OFF_STRIDE_MASK,
+                                                     nir_atomic_op_iand, nir_inot(&b_, bit));
+                            }
+                            nir_pop_if(&b_, nif_st);
+                        }
+                    }
+                    nir_pop_if(&b_, nif_sl);
+                } else if (starts_with(name, "air.set_fragment_buffer_render_command") &&
+                           args.size() >= 4 && args.back().ssa) {
+                    nir_def *buf_va = eval_icb_arg_va(args[2]);
+                    nir_def *slot_u32 = as_u32(args.back().ssa);
+                    nir_if *nif_sl = nir_push_if(&b_, nir_ult_imm(&b_, slot_u32, PHX_ICB_MAX_BUFS));
+                    {
+                        nir_def *va_addr = nir_iadd(
+                            &b_, nir_iadd_imm(&b_, slot_va, PHX_ICB_OFF_FS_BUF_VA),
+                            nir_ishl_imm(&b_, nir_u2u64(&b_, slot_u32), 3));
+                        struct _nir_store_global_indices g64{};
+                        g64.write_mask = 0x3u;
+                        g64.align_mul = 8u;
+                        _nir_build_store_global(&b_, nir_unpack_64_2x32(&b_, buf_va), va_addr, g64);
+
+                        nir_def *sz_addr = nir_iadd(
+                            &b_, nir_iadd_imm(&b_, slot_va, PHX_ICB_OFF_FS_BUF_SIZE),
+                            nir_ishl_imm(&b_, nir_u2u64(&b_, slot_u32), 2));
+                        struct _nir_store_global_indices g32{};
+                        g32.write_mask = 0x1u;
+                        g32.align_mul = 4u;
+                        _nir_build_store_global(&b_, nir_imm_int(&b_, 0), sz_addr, g32);
+
+                        nir_def *bit = nir_ishl(&b_, nir_imm_int(&b_, 1), slot_u32);
+                        emit_icb_atomic_mask(slot_va, PHX_ICB_OFF_FS_OR_TG_MASK, nir_atomic_op_ior, bit);
+                    }
+                    nir_pop_if(&b_, nif_sl);
+                } else if (starts_with(name, "air.draw_primitives_render_command") &&
+                           args.size() >= 7 &&
+                           args[2].ssa && args[3].ssa && args[4].ssa && args[5].ssa && args[6].ssa) {
+                    emit_icb_store_u32(slot_va, PHX_ICB_OFF_PRIM_TYPE, args[2].ssa);
+                    emit_icb_store_u32(slot_va, PHX_ICB_OFF_START_OR_GY, args[3].ssa);
+                    emit_icb_store_u32(slot_va, PHX_ICB_OFF_COUNT_OR_GX, args[4].ssa);
+                    emit_icb_store_u32(slot_va, PHX_ICB_OFF_INST_OR_GZ, args[5].ssa);
+                    emit_icb_store_u32(slot_va, PHX_ICB_OFF_BASE_INST_OR_TX, args[6].ssa);
+                    emit_icb_store_u64(slot_va, PHX_ICB_OFF_INDEX_BUF_VA, nir_imm_int64(&b_, 0));
+                    emit_icb_store_u32(slot_va, PHX_ICB_OFF_INDEX_MAX_COUNT, nir_imm_int(&b_, 0));
+                    emit_icb_atomic_mask(slot_va, PHX_ICB_OFF_FLAGS, nir_atomic_op_iand,
+                                         nir_imm_int(&b_, ~PHX_ICB_FLAG_INDEX_U32));
+                    emit_icb_store_u32(slot_va, PHX_ICB_OFF_CMD_TYPE, nir_imm_int(&b_, PHX_ICB_CMD_DRAW));
+                } else if (starts_with(name, "air.draw_indexed_primitives_render_command") &&
+                           args.size() >= 8 &&
+                           args[2].ssa && args[3].ssa && args[5].ssa && args[6].ssa && args[7].ssa) {
+                    nir_def *idx_va = eval_icb_arg_va(args[4]);
+                    const bool is_u32 = contains(name, "i32");
+                    emit_icb_store_u32(slot_va, PHX_ICB_OFF_PRIM_TYPE, args[2].ssa);
+                    emit_icb_store_u32(slot_va, PHX_ICB_OFF_COUNT_OR_GX, args[3].ssa);
+                    emit_icb_store_u64(slot_va, PHX_ICB_OFF_INDEX_BUF_VA, idx_va);
+                    emit_icb_store_u32(slot_va, PHX_ICB_OFF_INDEX_MAX_COUNT, nir_imm_int(&b_, 0));
+                    emit_icb_store_u32(slot_va, PHX_ICB_OFF_INST_OR_GZ, args[5].ssa);
+                    emit_icb_store_u32(slot_va, PHX_ICB_OFF_START_OR_GY, args[6].ssa);
+                    emit_icb_store_u32(slot_va, PHX_ICB_OFF_BASE_INST_OR_TX, args[7].ssa);
+                    if (is_u32) {
+                        emit_icb_atomic_mask(slot_va, PHX_ICB_OFF_FLAGS, nir_atomic_op_ior,
+                                             nir_imm_int(&b_, PHX_ICB_FLAG_INDEX_U32));
+                    } else {
+                        emit_icb_atomic_mask(slot_va, PHX_ICB_OFF_FLAGS, nir_atomic_op_iand,
+                                             nir_imm_int(&b_, ~PHX_ICB_FLAG_INDEX_U32));
+                    }
+                    emit_icb_store_u32(slot_va, PHX_ICB_OFF_CMD_TYPE,
+                                       nir_imm_int(&b_, PHX_ICB_CMD_DRAW_INDEXED));
+                } else if ((starts_with(name, "air.concurrent_dispatch_threadgroups_compute_command") ||
+                            starts_with(name, "air.concurrent_dispatch_threads_compute_command")) &&
+                           args.size() >= 4 && args[2].ssa && args[3].ssa) {
+                    const bool is_threads =
+                        starts_with(name, "air.concurrent_dispatch_threads_compute_command");
+                    nir_def *g = args[2].ssa;
+                    nir_def *t = args[3].ssa;
+                    nir_def *gx = (g->num_components >= 1) ? nir_channel(&b_, g, 0) : g;
+                    nir_def *gy = (g->num_components >= 2) ? nir_channel(&b_, g, 1) : nir_imm_int(&b_, 1);
+                    nir_def *gz = (g->num_components >= 3) ? nir_channel(&b_, g, 2) : nir_imm_int(&b_, 1);
+                    nir_def *tx = (t->num_components >= 1) ? nir_channel(&b_, t, 0) : t;
+                    nir_def *ty = (t->num_components >= 2) ? nir_channel(&b_, t, 1) : nir_imm_int(&b_, 1);
+                    nir_def *tz = (t->num_components >= 3) ? nir_channel(&b_, t, 2) : nir_imm_int(&b_, 1);
+                    emit_icb_store_u32(slot_va, PHX_ICB_OFF_COUNT_OR_GX, gx);
+                    emit_icb_store_u32(slot_va, PHX_ICB_OFF_START_OR_GY, gy);
+                    emit_icb_store_u32(slot_va, PHX_ICB_OFF_INST_OR_GZ, gz);
+                    emit_icb_store_u32(slot_va, PHX_ICB_OFF_BASE_INST_OR_TX, tx);
+                    emit_icb_store_u32(slot_va, PHX_ICB_OFF_TY, ty);
+                    emit_icb_store_u32(slot_va, PHX_ICB_OFF_TZ, tz);
+                    emit_icb_store_u32(slot_va, PHX_ICB_OFF_CMD_TYPE,
+                                       nir_imm_int(&b_, is_threads ? PHX_ICB_CMD_DISPATCH_THREADS
+                                                                   : PHX_ICB_CMD_DISPATCH_TG));
+                } else if (starts_with(name, "air.set_threadgroup_memory_length_compute_command") &&
+                           args.size() >= 4 && args[2].ssa && args[3].ssa) {
+                    nir_def *len = as_u32(args[2].ssa);
+                    nir_def *slot_u32 = as_u32(args[3].ssa);
+                    nir_if *nif_sl = nir_push_if(&b_, nir_ult_imm(&b_, slot_u32, PHX_ICB_MAX_TG_MEM));
+                    {
+                        nir_def *addr = nir_iadd(
+                            &b_, nir_iadd_imm(&b_, slot_va, PHX_ICB_OFF_TG_MEM_LEN),
+                            nir_ishl_imm(&b_, nir_u2u64(&b_, slot_u32), 2));
+                        struct _nir_store_global_indices g32{};
+                        g32.write_mask = 0x1u;
+                        g32.align_mul = 4u;
+                        _nir_build_store_global(&b_, len, addr, g32);
+                        nir_def *bit = nir_ishl(&b_, nir_imm_int(&b_, 1), slot_u32);
+                        emit_icb_atomic_mask(slot_va, PHX_ICB_OFF_FS_OR_TG_MASK, nir_atomic_op_ior, bit);
+                    }
+                    nir_pop_if(&b_, nif_sl);
+                } else if (starts_with(name, "air.set_stage_in_region_compute_command") &&
+                           args.size() >= 4 && args[2].ssa && args[3].ssa) {
+                    nir_def *orig = args[2].ssa;
+                    nir_def *sz = args[3].ssa;
+                    for (uint32_t c = 0u; c < 3u; ++c) {
+                        nir_def *oc = (c < orig->num_components) ? nir_channel(&b_, orig, c) : nir_imm_int(&b_, 0);
+                        nir_def *sc = (c < sz->num_components) ? nir_channel(&b_, sz, c) : nir_imm_int(&b_, 1);
+                        emit_icb_store_u32(slot_va, PHX_ICB_OFF_STAGE_IN_ORIGIN + c * 4u, oc);
+                        emit_icb_store_u32(slot_va, PHX_ICB_OFF_STAGE_IN_SIZE + c * 4u, sc);
+                    }
+                    emit_icb_atomic_mask(slot_va, PHX_ICB_OFF_FLAGS, nir_atomic_op_ior,
+                                         nir_imm_int(&b_, PHX_ICB_FLAG_HAS_STAGE_IN));
+                } else if (starts_with(name, "air.set_barrier_render_command") ||
+                           starts_with(name, "air.set_barrier_compute_command")) {
+                    emit_icb_atomic_mask(slot_va, PHX_ICB_OFF_FLAGS, nir_atomic_op_ior,
+                                         nir_imm_int(&b_, PHX_ICB_FLAG_BARRIER));
+                } else if (starts_with(name, "air.clear_barrier_render_command") ||
+                           starts_with(name, "air.clear_barrier_compute_command")) {
+                    emit_icb_atomic_mask(slot_va, PHX_ICB_OFF_FLAGS, nir_atomic_op_iand,
+                                         nir_imm_int(&b_, ~PHX_ICB_FLAG_BARRIER));
+                } else if (starts_with(name, "air.set_depth_bias_render_command") &&
+                           args.size() >= 5 && args[2].ssa && args[3].ssa && args[4].ssa) {
+                    emit_icb_store_u32(slot_va, PHX_ICB_OFF_DEPTH_BIAS, args[2].ssa);
+                    emit_icb_store_u32(slot_va, PHX_ICB_OFF_DEPTH_SLOPE, args[3].ssa);
+                    emit_icb_store_u32(slot_va, PHX_ICB_OFF_DEPTH_CLAMP, args[4].ssa);
+                    emit_icb_atomic_mask(slot_va, PHX_ICB_OFF_FLAGS, nir_atomic_op_ior,
+                                         nir_imm_int(&b_, PHX_ICB_FLAG_HAS_DEPTH_BIAS));
+                } else if (starts_with(name, "air.set_cull_mode_render_command") &&
+                           args.size() >= 3 && args[2].ssa) {
+                    emit_icb_store_u32(slot_va, PHX_ICB_OFF_CULL_MODE, args[2].ssa);
+                    emit_icb_atomic_mask(slot_va, PHX_ICB_OFF_FLAGS, nir_atomic_op_ior,
+                                         nir_imm_int(&b_, PHX_ICB_FLAG_HAS_CULL));
+                } else if (starts_with(name, "air.set_front_facing_winding_render_command") &&
+                           args.size() >= 3 && args[2].ssa) {
+                    emit_icb_store_u32(slot_va, PHX_ICB_OFF_FRONT_WINDING, args[2].ssa);
+                    emit_icb_atomic_mask(slot_va, PHX_ICB_OFF_FLAGS, nir_atomic_op_ior,
+                                         nir_imm_int(&b_, PHX_ICB_FLAG_HAS_WINDING));
+                } else if (starts_with(name, "air.set_triangle_fill_mode_render_command") &&
+                           args.size() >= 3 && args[2].ssa) {
+                    emit_icb_store_u32(slot_va, PHX_ICB_OFF_FILL_MODE, args[2].ssa);
+                    emit_icb_atomic_mask(slot_va, PHX_ICB_OFF_FLAGS, nir_atomic_op_ior,
+                                         nir_imm_int(&b_, PHX_ICB_FLAG_HAS_FILL));
+                } else if (starts_with(name, "air.set_depth_clip_mode_render_command") &&
+                           args.size() >= 3 && args[2].ssa) {
+                    emit_icb_store_u32(slot_va, PHX_ICB_OFF_DEPTH_CLIP_MODE, args[2].ssa);
+                    emit_icb_atomic_mask(slot_va, PHX_ICB_OFF_FLAGS, nir_atomic_op_ior,
+                                         nir_imm_int(&b_, PHX_ICB_FLAG_HAS_DEPTH_CLIP));
+                } else if (starts_with(name, "air.set_depth_stencil_state_render_command") &&
+                           args.size() >= 3) {
+                    emit_icb_store_u64(slot_va, PHX_ICB_OFF_DSS_ID, eval_icb_arg_va(args[2]));
+                    emit_icb_atomic_mask(slot_va, PHX_ICB_OFF_FLAGS, nir_atomic_op_ior,
+                                         nir_imm_int(&b_, PHX_ICB_FLAG_HAS_DSS));
+                }
+            }
+            nir_pop_if(&b_, nif_oob);
+        }
+        nir_pop_if(&b_, nif_valid);
+        return true;
+    }
+
     bool lower_texture_call(const std::string &name,
                             const AirInst &inst,
                             const std::vector<AirVal> &args,
@@ -7928,12 +8460,19 @@ private:
     uint32_t cur_fn_total_bbs_ = 0;
 
 #include "air_imageblock.inc"
+#include "air_raytracing.inc"
 
     bool lower_intrinsic_call(const std::string &name,
                               const AirInst &inst,
                               const std::vector<AirVal> &args,
                               AirVal &out) {
         out.type_id = inst.type_id;
+
+        if (name == "air.get_null_intersection_function_table" ||
+            name == "air.is_null_intersection_function_table" ||
+            name == "air.intersect" || starts_with(name, "air.intersect.")) {
+            return lower_raytracing_call(name, inst, args, out);
+        }
 
         if (bf16_lowering_enabled()) {
             bool any_bf16 = is_bf16_type(inst.type_id);
@@ -8348,6 +8887,267 @@ private:
             out.ptr.vft_index = vidx;
             out.ptr.byte_offset = vidx;
             return true;
+        }
+
+        // M9C: Post-tessellation patch_control_point<T> getter call (@*.MTL_CONTROL_POINT_FN)
+        if (contains(name, ".MTL_CONTROL_POINT_FN") && args.size() >= 2 &&
+            args[0].ssa && args[1].is_ptr && args[1].ptr.kind == PtrKind::PatchControlPoints) {
+            nir_def *cp_idx = as_u32(args[0].ssa);
+            const auto &locs = args[1].ptr.cp_locations;
+            const auto &tnames = args[1].ptr.cp_type_names;
+            auto emit_cp_field = [&](uint32_t field_tid, size_t fi) -> AirVal {
+                AirVal fv{};
+                fv.type_id = field_tid;
+                uint32_t nc = 1, bs = 32;
+                bool fp = true;
+                get_vec_info(field_tid, nc, bs, fp);
+                const uint32_t loc = (fi < locs.size()) ? locs[fi] : static_cast<uint32_t>(fi);
+                const std::string &tn = (fi < tnames.size()) ? tnames[fi] : std::string{};
+                const uint32_t load_bs = (bs < 32u) ? 32u : bs;
+                const bool is_signed_int = !fp && (starts_with(tn, "char") ||
+                                                   starts_with(tn, "short") ||
+                                                   starts_with(tn, "int"));
+                struct _nir_load_per_vertex_input_indices idx{};
+                idx.base = static_cast<int>(loc);
+                idx.range = 1;
+                idx.component = 0;
+                idx.dest_type = fp ? static_cast<nir_alu_type>(nir_type_float | load_bs)
+                                   : static_cast<nir_alu_type>((is_signed_int ? nir_type_int : nir_type_uint) | load_bs);
+                idx.io_semantics.location = VERT_ATTRIB_GENERIC0 + loc;
+                idx.io_semantics.num_slots = 1;
+                nir_def *raw = _nir_build_load_per_vertex_input(&b_, nc, load_bs, cp_idx, nir_imm_int(&b_, 0), idx);
+                if (bs < 32u) {
+                    if (fp) fv.ssa = nir_f2f16(&b_, raw);
+                    else if (bs == 1u) fv.ssa = nir_ine_imm(&b_, raw, 0);
+                    else fv.ssa = is_signed_int ? nir_i2iN(&b_, raw, bs) : nir_u2uN(&b_, raw, bs);
+                } else {
+                    fv.ssa = raw;
+                }
+                b_.shader->num_inputs = std::max(b_.shader->num_inputs, loc + 1u);
+                return fv;
+            };
+            out.type_id = inst.type_id;
+            if (inst.type_id < cur_mod_->types.size() &&
+                cur_mod_->types[inst.type_id].kind == TypeKind::Struct) {
+                const auto &st = cur_mod_->types[inst.type_id];
+                out.is_agg = true;
+                out.agg.reserve(st.fields.size());
+                for (size_t fi = 0; fi < st.fields.size(); ++fi) {
+                    out.agg.push_back(emit_cp_field(st.fields[fi], fi));
+                }
+            } else {
+                out = emit_cp_field(inst.type_id, 0u);
+            }
+            return true;
+        }
+
+        // M9D: Object & Mesh shader intrinsics
+        if (name == "air.set_threadgroups_per_grid_mesh_properties" && args.size() >= 2 && args[1].ssa) {
+            nir_def *grid = resize_vec(as_u32(args[1].ssa), 3u);
+            nir_def *gva = load_stage_aux_u64(8u);
+            nir_if *gif = nir_push_if(&b_, nir_ine_imm(&b_, gva, 0));
+            nir_def *oid = compute_flat_object_tg_id();
+            nir_def *addr = nir_iadd(&b_, gva, nir_ishl_imm(&b_, nir_u2u64(&b_, oid), 4));
+            struct _nir_store_global_indices sgi{};
+            sgi.write_mask = 0x7u;
+            sgi.align_mul = 4u;
+            _nir_build_store_global(&b_, grid, addr, sgi);
+            nir_pop_if(&b_, gif);
+            return true;
+        }
+        if (name == "air.set_primitive_count_mesh" && args.size() >= 2 && args[1].ssa) {
+            const uint32_t maxP = b_.shader->info.mesh.max_primitives_out
+                                      ? static_cast<uint32_t>(b_.shader->info.mesh.max_primitives_out)
+                                      : 64u;
+            nir_def *cnt = nir_umin(&b_, as_u32(args[1].ssa), nir_imm_int(&b_, static_cast<int>(maxP)));
+            struct _nir_store_shared_indices ssi{};
+            ssi.base = static_cast<int>(mesh_prim_count_lds_off_);
+            ssi.write_mask = 1u;
+            ssi.align_mul = 4u;
+            _nir_build_store_shared(&b_, cnt, nir_imm_int(&b_, 0), ssi);
+            return true;
+        }
+        if (name == "air.set_position_mesh" && args.size() >= 3 && args[1].ssa && args[2].ssa) {
+            nir_def *vidx = as_u32(args[1].ssa);
+            nir_def *pos = resize_vec(args[2].ssa, 4u);
+            if (pos->bit_size == 16u) pos = nir_f2f32(&b_, pos);
+            struct _nir_store_per_vertex_output_indices idx{};
+            idx.base = 0;
+            idx.range = 1;
+            idx.write_mask = 0xFu;
+            idx.component = 0;
+            idx.src_type = nir_type_float32;
+            idx.io_semantics.location = VARYING_SLOT_POS;
+            idx.io_semantics.num_slots = 1;
+            _nir_build_store_per_vertex_output(&b_, pos, vidx, nir_imm_int(&b_, 0), idx);
+            b_.shader->info.outputs_written |= VARYING_BIT_POS;
+            return true;
+        }
+        if (name == "air.set_point_size_mesh" && args.size() >= 3 && args[1].ssa && args[2].ssa) {
+            nir_def *vidx = as_u32(args[1].ssa);
+            nir_def *ps = args[2].ssa;
+            if (ps->bit_size == 16u) ps = nir_f2f32(&b_, ps);
+            struct _nir_store_per_vertex_output_indices idx{};
+            idx.base = 0;
+            idx.range = 1;
+            idx.write_mask = 0x1u;
+            idx.component = 0;
+            idx.src_type = nir_type_float32;
+            idx.io_semantics.location = VARYING_SLOT_PSIZ;
+            idx.io_semantics.num_slots = 1;
+            _nir_build_store_per_vertex_output(&b_, ps, vidx, nir_imm_int(&b_, 0), idx);
+            b_.shader->info.outputs_written |= VARYING_BIT_PSIZ;
+            return true;
+        }
+        if (starts_with(name, "air.set_vertex_data_mesh") && args.size() >= 4 &&
+            args[1].ssa && args[2].ssa && args[3].ssa) {
+            const uint32_t data_idx = nir_src_is_const(nir_src_for_ssa(args[1].ssa))
+                                          ? static_cast<uint32_t>(nir_src_as_uint(nir_src_for_ssa(args[1].ssa)))
+                                          : 0u;
+            auto it = mesh_vtx_data_slots_.find(data_idx);
+            const uint32_t slot = (it != mesh_vtx_data_slots_.end()) ? it->second : (VARYING_SLOT_VAR0 + data_idx);
+            if (slot >= 64u) {
+                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "mesh vertex output slot >= 64");
+            }
+            nir_def *vidx = as_u32(args[2].ssa);
+            nir_def *val = args[3].ssa;
+            if (val->bit_size > 32u) {
+                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "mesh vertex output >32-bit unsupported");
+            }
+            const bool is_fp = contains(name, "f32") || contains(name, "f16");
+            if (val->bit_size == 1u) {
+                val = nir_b2i32(&b_, val);
+            } else if (val->bit_size < 32u) {
+                val = is_fp ? nir_f2f32(&b_, val) : nir_u2u32(&b_, val);
+            }
+            struct _nir_store_per_vertex_output_indices idx{};
+            idx.base = static_cast<int>(slot - VARYING_SLOT_VAR0);
+            idx.range = 1;
+            idx.write_mask = (1u << val->num_components) - 1u;
+            idx.component = 0;
+            idx.src_type = is_fp ? nir_type_float32 : nir_type_uint32;
+            idx.io_semantics.location = slot;
+            idx.io_semantics.num_slots = 1;
+            _nir_build_store_per_vertex_output(&b_, val, vidx, nir_imm_int(&b_, 0), idx);
+            b_.shader->info.outputs_written |= (1ULL << slot);
+            return true;
+        }
+        if (starts_with(name, "air.set_primitive_data_mesh") && args.size() >= 4 &&
+            args[1].ssa && args[2].ssa && args[3].ssa) {
+            const uint32_t data_idx = nir_src_is_const(nir_src_for_ssa(args[1].ssa))
+                                          ? static_cast<uint32_t>(nir_src_as_uint(nir_src_for_ssa(args[1].ssa)))
+                                          : 0u;
+            auto it = mesh_prim_data_slots_.find(data_idx);
+            const uint32_t slot = (it != mesh_prim_data_slots_.end()) ? it->second : (VARYING_SLOT_VAR0 + 16u + data_idx);
+            if (slot >= 64u) {
+                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "mesh primitive output slot >= 64");
+            }
+            nir_def *pidx = as_u32(args[2].ssa);
+            nir_def *val = args[3].ssa;
+            if (val->bit_size > 32u) {
+                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "mesh primitive output >32-bit unsupported");
+            }
+            const bool is_fp = contains(name, "f32") || contains(name, "f16");
+            if (val->bit_size == 1u) {
+                val = nir_b2i32(&b_, val);
+            } else if (val->bit_size < 32u) {
+                val = is_fp ? nir_f2f32(&b_, val) : nir_u2u32(&b_, val);
+            }
+            struct _nir_store_per_primitive_output_indices idx{};
+            idx.base = static_cast<int>(slot - VARYING_SLOT_VAR0);
+            idx.range = 1;
+            idx.write_mask = (1u << val->num_components) - 1u;
+            idx.component = 0;
+            idx.src_type = is_fp ? nir_type_float32 : nir_type_uint32;
+            idx.io_semantics.location = slot;
+            idx.io_semantics.num_slots = 1;
+            _nir_build_store_per_primitive_output(&b_, val, pidx, nir_imm_int(&b_, 0), idx);
+            b_.shader->info.outputs_written |= (1ULL << slot);
+            b_.shader->info.per_primitive_outputs |= (1ULL << slot);
+            return true;
+        }
+        if (starts_with(name, "air.set_render_target_array_index_mesh") && args.size() >= 3 &&
+            args[1].ssa && args[2].ssa) {
+            nir_def *pidx = as_u32(args[1].ssa);
+            nir_def *layer = as_u32(args[2].ssa);
+            struct _nir_store_per_primitive_output_indices idx{};
+            idx.base = 0;
+            idx.range = 1;
+            idx.write_mask = 0x1u;
+            idx.component = 0;
+            idx.src_type = nir_type_uint32;
+            idx.io_semantics.location = VARYING_SLOT_LAYER;
+            idx.io_semantics.num_slots = 1;
+            _nir_build_store_per_primitive_output(&b_, layer, pidx, nir_imm_int(&b_, 0), idx);
+            b_.shader->info.outputs_written |= VARYING_BIT_LAYER;
+            b_.shader->info.per_primitive_outputs |= VARYING_BIT_LAYER;
+            return true;
+        }
+        if (starts_with(name, "air.set_viewport_array_index_mesh") && args.size() >= 3 &&
+            args[1].ssa && args[2].ssa) {
+            nir_def *pidx = as_u32(args[1].ssa);
+            nir_def *vp = as_u32(args[2].ssa);
+            struct _nir_store_per_primitive_output_indices idx{};
+            idx.base = 0;
+            idx.range = 1;
+            idx.write_mask = 0x1u;
+            idx.component = 0;
+            idx.src_type = nir_type_uint32;
+            idx.io_semantics.location = VARYING_SLOT_VIEWPORT;
+            idx.io_semantics.num_slots = 1;
+            _nir_build_store_per_primitive_output(&b_, vp, pidx, nir_imm_int(&b_, 0), idx);
+            b_.shader->info.outputs_written |= VARYING_BIT_VIEWPORT;
+            b_.shader->info.per_primitive_outputs |= VARYING_BIT_VIEWPORT;
+            return true;
+        }
+        if (starts_with(name, "air.set_index_mesh") && args.size() >= 3 &&
+            args[1].ssa && args[2].ssa) {
+            nir_def *flat_idx = as_u32(args[1].ssa);
+            nir_def *vtx = as_u32(args[2].ssa);
+            const uint32_t vpp = (b_.shader->info.mesh.primitive_type == MESA_PRIM_POINTS) ? 1u
+                               : ((b_.shader->info.mesh.primitive_type == MESA_PRIM_LINES) ? 2u : 3u);
+            auto emit_idx_store = [&](nir_def *prim_idx, unsigned comp) {
+                struct _nir_store_per_primitive_output_indices idx{};
+                idx.base = 0;
+                idx.range = 1;
+                idx.write_mask = 0x1u;
+                idx.component = comp;
+                idx.src_type = nir_type_uint32;
+                idx.io_semantics.location = VARYING_SLOT_PRIMITIVE_INDICES;
+                idx.io_semantics.num_slots = 1;
+                _nir_build_store_per_primitive_output(&b_, vtx, prim_idx, nir_imm_int(&b_, 0), idx);
+            };
+            if (vpp == 1u) {
+                emit_idx_store(flat_idx, 0u);
+            } else if (vpp == 2u) {
+                nir_def *pidx = nir_ushr_imm(&b_, flat_idx, 1);
+                nir_def *c = nir_iand_imm(&b_, flat_idx, 1);
+                nir_if *cif = nir_push_if(&b_, nir_ieq_imm(&b_, c, 0));
+                emit_idx_store(pidx, 0u);
+                nir_push_else(&b_, cif);
+                emit_idx_store(pidx, 1u);
+                nir_pop_if(&b_, cif);
+            } else {
+                nir_def *pidx = nir_udiv_imm(&b_, flat_idx, 3u);
+                nir_def *c = nir_umod_imm(&b_, flat_idx, 3u);
+                nir_if *c0 = nir_push_if(&b_, nir_ieq_imm(&b_, c, 0));
+                emit_idx_store(pidx, 0u);
+                nir_push_else(&b_, c0);
+                nir_if *c1 = nir_push_if(&b_, nir_ieq_imm(&b_, c, 1));
+                emit_idx_store(pidx, 1u);
+                nir_push_else(&b_, c1);
+                emit_idx_store(pidx, 2u);
+                nir_pop_if(&b_, c1);
+                nir_pop_if(&b_, c0);
+            }
+            b_.shader->info.outputs_written |= VARYING_BIT_PRIMITIVE_INDICES;
+            return true;
+        }
+
+        // M9A: GPU-encoded Indirect Command Buffer intrinsics
+        if (starts_with(name, "air.") &&
+            (contains(name, "_render_command") || contains(name, "_compute_command"))) {
+            return lower_icb_call(name, inst, args, out);
         }
 
         // Null texture helpers: air.get_null_texture_* / air.is_null_texture_*
@@ -10989,7 +11789,8 @@ private:
                         if (inst.value_id != 0) vals[inst.value_id] = std::move(sub_ret);
                         return true;
                     }
-                    if (starts_with(callee->name, "air.") || starts_with(callee->name, "llvm.")) {
+                    if (starts_with(callee->name, "air.") || starts_with(callee->name, "llvm.") ||
+                        contains(callee->name, ".MTL_CONTROL_POINT_FN")) {
                         if (!lower_intrinsic_call(callee->name, inst, cargs, res)) return false;
                         if (inst.value_id != 0) vals[inst.value_id] = std::move(res);
                         return true;

@@ -167,6 +167,48 @@ int phx_compute_gfx11_bc_nbc_view(uint32_t bpe,
                                   uint32_t gb_addr_config,
                                   phx_bc_nbc_view_t *out);
 
+/* M9B: GFX11.0.3 Sparse (PRT 64 KiB tile) texture layout query backed by Mesa addrlib. */
+#define PHX_SPARSE_TILE_BYTES 65536ull
+
+typedef struct {
+    phx_color_layout_v2_t color;
+    uint32_t tile_width_texels;  /* Metal tile size in texels (prt_tile_width * blk_w) */
+    uint32_t tile_height_texels; /* Metal tile size in texels (prt_tile_height * blk_h) */
+    uint32_t tile_depth_texels;  /* Metal tile size in texels (prt_tile_depth) */
+    uint32_t tile_width_blks;    /* Hardware blockWidth (in elements or 4x4 BC blocks) */
+    uint32_t tile_height_blks;   /* Hardware blockHeight */
+    uint32_t tile_depth_blks;    /* Hardware blockSlices */
+    uint32_t first_mip_in_tail;  /* First mip level packed in mip tail (== num_levels if none) */
+    uint64_t tail_size_bytes;    /* Mip tail byte size per slice (multiple of 64 KiB, or 0) */
+    uint64_t total_va_bytes;     /* Total 64 KiB-aligned VA reservation size */
+    uint64_t prt_level_offset[PHX_COLOR_MAX_MIP_LEVELS]; /* Byte offset of level within slice */
+    uint32_t prt_level_pitch[PHX_COLOR_MAX_MIP_LEVELS];  /* Pitch in elements/blocks */
+} phx_sparse_layout_t;
+
+int phx_compute_gfx11_sparse_layout(uint32_t bpe,
+                                    uint32_t blk_w,
+                                    uint32_t blk_h,
+                                    phx_tex_dim_t dim,
+                                    uint32_t width,
+                                    uint32_t height,
+                                    uint32_t depth,
+                                    uint32_t array_layers,
+                                    uint32_t num_levels,
+                                    uint32_t samples,
+                                    bool is_render_target,
+                                    uint32_t gb_addr_config,
+                                    phx_sparse_layout_t *out);
+
+int phx_compute_gfx11_sparse_tile_size(uint32_t bpe,
+                                       uint32_t blk_w,
+                                       uint32_t blk_h,
+                                       phx_tex_dim_t dim,
+                                       uint32_t samples,
+                                       uint32_t gb_addr_config,
+                                       uint32_t *out_w,
+                                       uint32_t *out_h,
+                                       uint32_t *out_d);
+
 #ifdef __cplusplus
 }
 #endif

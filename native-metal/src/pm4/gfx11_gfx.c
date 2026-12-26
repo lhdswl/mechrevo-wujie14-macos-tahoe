@@ -1301,13 +1301,16 @@ int pm4_emit_gfx11_ngg_state(pm4_cmdbuf_t *cb, const gfx11_ngg_state_t *gs)
      *   RSRC3_GS(3) + RSRC4_GS(3) + (optional USER_DATA: 2+N)
      * Context:
      *   STAGES_EN(3) + MAX_VERT_OUT(3) + INSTANCE_CNT(3) + PRIMID_EN(3) +
-     *   PA_CL_VS_OUT_CNTL(3) + SPI_VS_OUT_CONFIG(3) +
+     *   DRAW_PAYLOAD_CNTL(3) + PA_CL_VS_OUT_CNTL(3) + SPI_VS_OUT_CONFIG(3) +
      *   SPI_SHADER_IDX_FORMAT/POS_FORMAT(4) + GE_MAX_OUTPUT(3) +
-     *   GE_NGG_SUBGRP_CNTL(3) = 28
+     *   GE_NGG_SUBGRP_CNTL(3) = 31
      * UCONFIG:
      *   GE_CNTL(3) + GE_PC_ALLOC(3) + VGT_GS_OUT_PRIM_TYPE(3) = 9
      */
-    uint32_t need_dw = 14u + 28u + 9u;
+    uint32_t need_dw = 14u + 31u + 9u;
+    if (gs->is_mesh) {
+        need_dw += 4u; /* SPI_SHADER_GS_MESHLET_DIM + EXP_ALLOC */
+    }
     if (gs->num_user_data > 0u) {
         need_dw += 2u + gs->num_user_data;
     }
@@ -1329,25 +1332,38 @@ int pm4_emit_gfx11_ngg_state(pm4_cmdbuf_t *cb, const gfx11_ngg_state_t *gs)
                                ? gs->pgm_rsrc3
                                : (GFX11_RSRC3_GS_CU_EN(0xFFFFu) |
                                   GFX11_RSRC3_GS_WAVE_LIMIT(0x3Fu));
-    const uint32_t stages =
-        GFX11_VGT_STAGES_ES_EN(GFX11_VGT_ES_STAGE_REAL) |
-        GFX11_VGT_STAGES_PRIMGEN_EN |
-        GFX11_VGT_STAGES_MAX_PRIMGRP_IN_WAVE(2u) |
-        (gs->wave32 ? GFX11_VGT_STAGES_GS_W32_EN : 0u) |
-        (gs->passthrough ? GFX11_VGT_STAGES_PRIMGEN_PASSTHRU_EN : 0u) |
-        (gs->passthrough_no_msg ? GFX11_VGT_STAGES_PRIMGEN_PASSTHRU_NOMSG : 0u);
+    const uint32_t stages = gs->is_mesh
+        ? (GFX11_VGT_STAGES_GS_EN |
+           GFX11_VGT_STAGES_GS_FAST_LAUNCH(2u) |
+           GFX11_VGT_STAGES_PRIMGEN_EN |
+           GFX11_VGT_STAGES_MAX_PRIMGRP_IN_WAVE(2u) |
+           (gs->wave32 ? GFX11_VGT_STAGES_GS_W32_EN : 0u))
+        : (GFX11_VGT_STAGES_ES_EN(GFX11_VGT_ES_STAGE_REAL) |
+           GFX11_VGT_STAGES_PRIMGEN_EN |
+           GFX11_VGT_STAGES_MAX_PRIMGRP_IN_WAVE(2u) |
+           (gs->wave32 ? GFX11_VGT_STAGES_GS_W32_EN : 0u) |
+           (gs->passthrough ? GFX11_VGT_STAGES_PRIMGEN_PASSTHRU_EN : 0u) |
+           (gs->passthrough_no_msg ? GFX11_VGT_STAGES_PRIMGEN_PASSTHRU_NOMSG : 0u));
     const uint32_t idx_pos_fmt[2] = {
-        GFX11_SPI_IDX0_1COMP,
+        (gs->spi_shader_idx_format != 0u) ? gs->spi_shader_idx_format
+                                          : GFX11_SPI_IDX0_1COMP,
         (gs->spi_shader_pos_format != 0u) ? gs->spi_shader_pos_format
                                           : GFX11_SPI_POS0_4COMP,
     };
 
-    /* On GFX10/GFX11 merged ES/GS (NGG), shader PC lives at SPI_SHADER_PGM_LO/HI_ES
-     * (0xB320/0xB324), NOT 0xB220/0xB224 (radv_shader.c:2065-2081). */
+    /* On GFX10/GFX11 merged ES/GS (NGG) & Mesh (Fast-Launch-2), shader PC lives at
+     * SPI_SHADER_PGM_LO/HI_ES (0xB320/0xB324), NOT 0xB220/0xB224 (radv_shader.c:2065). */
     (void)pm4_emit_set_sh_reg(cb, GFX11_REG_SPI_SHADER_PGM_LO_ES, es_pgm, 2u);
     (void)pm4_emit_set_sh_reg(cb, GFX11_REG_SPI_SHADER_PGM_RSRC1_GS, gs_rsrc12, 2u);
     (void)pm4_emit_set_sh_reg_1(cb, GFX11_REG_SPI_SHADER_PGM_RSRC3_GS, rsrc3);
     (void)pm4_emit_set_sh_reg_1(cb, GFX11_REG_SPI_SHADER_PGM_RSRC4_GS, gs->pgm_rsrc4);
+    if (gs->is_mesh) {
+        const uint32_t meshlet_regs[2] = {
+            gs->spi_shader_gs_meshlet_dim,
+            gs->spi_shader_gs_meshlet_exp_alloc,
+        };
+        (void)pm4_emit_set_sh_reg(cb, GFX11_REG_SPI_SHADER_GS_MESHLET_DIM, meshlet_regs, 2u);
+    }
     if (gs->num_user_data > 0u) {
         (void)pm4_emit_set_sh_reg(cb, GFX11_REG_SPI_SHADER_USER_DATA_GS_0,
                                   gs->user_data, gs->num_user_data);
@@ -1356,8 +1372,13 @@ int pm4_emit_gfx11_ngg_state(pm4_cmdbuf_t *cb, const gfx11_ngg_state_t *gs)
     (void)pm4_emit_set_context_reg_1(cb, GFX11_REG_VGT_SHADER_STAGES_EN, stages);
     (void)pm4_emit_set_context_reg_1(cb, GFX11_REG_VGT_GS_MAX_VERT_OUT,
                                      GFX11_VGT_GS_MAX_VERT_OUT(gs->max_vert_out));
-    (void)pm4_emit_set_context_reg_1(cb, GFX11_REG_VGT_GS_INSTANCE_CNT, 0u);
+    (void)pm4_emit_set_context_reg_1(cb, GFX11_REG_VGT_GS_INSTANCE_CNT,
+                                     gs->is_mesh ? GFX11_VGT_GS_INSTANCE_CNT_CNT(1u) : 0u);
     (void)pm4_emit_set_context_reg_1(cb, GFX11_REG_VGT_PRIMITIVEID_EN, gs->vgt_primitiveid_en);
+    (void)pm4_emit_set_context_reg_1(cb, GFX11_REG_VGT_DRAW_PAYLOAD_CNTL,
+                                     (gs->is_mesh && idx_pos_fmt[0] == GFX11_SPI_IDX0_2COMP)
+                                         ? GFX11_VGT_DRAW_PAYLOAD_EN_PRIM
+                                         : 0u);
     (void)pm4_emit_set_context_reg_1(cb, GFX11_REG_PA_CL_VS_OUT_CNTL, gs->pa_cl_vs_out_cntl);
     (void)pm4_emit_set_context_reg_1(cb, GFX11_REG_SPI_VS_OUT_CONFIG, gs->spi_vs_out_config);
     (void)pm4_emit_set_context_reg(cb, GFX11_REG_SPI_SHADER_IDX_FORMAT, idx_pos_fmt, 2u);
@@ -1678,6 +1699,69 @@ int pm4_emit_gfx11_draw_indexed_indirect_ex(pm4_cmdbuf_t *cb, uint32_t prim_type
     gfx_put(cb, vtx_off);
     gfx_put(cb, inst_off);
     gfx_put(cb, GFX11_DI_SRC_SEL_DMA);
+    return 0;
+}
+
+int pm4_emit_gfx11_dispatch_mesh_direct(pm4_cmdbuf_t *cb,
+                                        uint32_t grid_x,
+                                        uint32_t grid_y,
+                                        uint32_t grid_z)
+{
+    int rc = gfx_check_cb(cb);
+    if (rc != 0) {
+        return rc;
+    }
+    if (grid_x == 0u || grid_y == 0u || grid_z == 0u) {
+        return 0;
+    }
+    /* VGT_PRIMITIVE_TYPE(3) + PKT3_DISPATCH_MESH_DIRECT(5) = 8 dw */
+    rc = gfx_reserve(cb, 8u);
+    if (rc != 0) {
+        return rc;
+    }
+    (void)pm4_emit_set_uconfig_reg_1(cb, GFX11_REG_VGT_PRIMITIVE_TYPE, GFX11_PRIM_POINTLIST);
+    gfx_put(cb, GFX11_PKT3(GFX11_PKT3_DISPATCH_MESH_DIRECT, 3u, 0u));
+    gfx_put(cb, grid_x);
+    gfx_put(cb, grid_y);
+    gfx_put(cb, grid_z);
+    gfx_put(cb, GFX11_DI_SRC_SEL_AUTO_INDEX);
+    return 0;
+}
+
+int pm4_emit_gfx11_dispatch_mesh_indirect(pm4_cmdbuf_t *cb,
+                                          uint64_t indirect_va,
+                                          uint32_t xyz_dim_sgpr_reg)
+{
+    int rc = gfx_check_cb(cb);
+    if (rc != 0) {
+        return rc;
+    }
+    uint32_t xyz_off = 0u;
+    if (!gfx_va_range_ok(indirect_va, 12u) || (indirect_va & 3u) != 0u ||
+        !gfx_validate_base_sgpr_reg(xyz_dim_sgpr_reg, &xyz_off)) {
+        return gfx_fail(cb, EINVAL);
+    }
+    /* VGT_PRIMITIVE_TYPE(3) + PKT3_SET_BASE(4) + PKT3_DISPATCH_MESH_INDIRECT_MULTI(9) = 16 dw */
+    rc = gfx_reserve(cb, 16u);
+    if (rc != 0) {
+        return rc;
+    }
+    const uint64_t ind_cva = gfx11_canonical_va(indirect_va);
+    const uint32_t xyz_en = (xyz_dim_sgpr_reg != 0u) ? 1u : 0u;
+    (void)pm4_emit_set_uconfig_reg_1(cb, GFX11_REG_VGT_PRIMITIVE_TYPE, GFX11_PRIM_POINTLIST);
+    gfx_put(cb, GFX11_PKT3(GFX11_PKT3_SET_BASE, 2u, 0u));
+    gfx_put(cb, 1u);
+    gfx_put(cb, (uint32_t)ind_cva);
+    gfx_put(cb, (uint32_t)(ind_cva >> 32));
+    gfx_put(cb, GFX11_PKT3(GFX11_PKT3_DISPATCH_MESH_INDIRECT_MULTI, 7u, 0u) | (1u << 2));
+    gfx_put(cb, 0u); /* data_offset */
+    gfx_put(cb, xyz_off & 0xFFFFu); /* XYZ_DIM_REG */
+    gfx_put(cb, (xyz_en << 28)); /* XYZ_DIM_ENABLE, MODE1_ENABLE=0 (GFX11 fast_launch=2) */
+    gfx_put(cb, 1u); /* draw_count */
+    gfx_put(cb, 0u); /* count_va lo */
+    gfx_put(cb, 0u); /* count_va hi */
+    gfx_put(cb, 12u); /* stride */
+    gfx_put(cb, GFX11_DI_SRC_SEL_AUTO_INDEX);
     return 0;
 }
 

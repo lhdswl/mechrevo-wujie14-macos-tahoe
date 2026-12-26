@@ -98,6 +98,32 @@ wake_vcn() {
     fi
 }
 
+log_wake_health() {
+    local tag="$1"
+    local wf st fnc grbm l2 gb db gcr hang gcf irq vmd vcn dark iop
+    wf="$(sysctl -n debug.phx_wake_flags 2>/dev/null || echo '?')"
+    st="$(sysctl -n debug.phx_wake_stage 2>/dev/null || echo '?')"
+    fnc="$(sysctl -n debug.phx_wake_fence_ok 2>/dev/null || echo '?')"
+    grbm="$(sysctl -n debug.phx_wake_grbm 2>/dev/null || echo '?')"
+    l2="$(sysctl -n debug.phx_wake_l2 2>/dev/null || echo '?')"
+    gb="$(sysctl -n debug.phx_wake_gbaddr 2>/dev/null || echo '?')"
+    db="$(sysctl -n debug.phx_wake_db 2>/dev/null || echo '?')"
+    gcr="$(sysctl -n debug.phx_pm_gc_s0i3_restores 2>/dev/null || echo '?')"
+    hang="$(sysctl -n debug.phx_hang_stat 2>/dev/null || echo '?')"
+    gcf="$(sysctl -n debug.phx_gcfault_stat 2>/dev/null || echo '?')"
+    irq="$(sysctl -n debug.phx_irq_stat 2>/dev/null || echo '?')"
+    vmd="$(sysctl -n debug.phx_vm_diag 2>/dev/null || echo '?')"
+    vcn="$(sysctl -n debug.phxvcn 2>/dev/null || echo '?')"
+    dark="$(sysctl -n debug.phxfb_bl_dark 2>/dev/null || echo '?')"
+    iop="$(sysctl -n debug.nvaccel_iop_ok 2>/dev/null || echo '?')"
+    {
+        echo "edp-on: HEALTH[$tag] wf=$wf stage=$st fence_ok=$fnc grbm=$grbm l2=$l2 gb=$gb db=$db gc_restores=$gcr vcn=$vcn dark=$dark iop_ok=$iop"
+        echo "edp-on: HEALTH[$tag] hang: $hang"
+        echo "edp-on: HEALTH[$tag] gcfault: $gcf"
+        echo "edp-on: HEALTH[$tag] irq: $irq | vm: $vmd"
+    } >> "$L" 2>&1 || true
+}
+
 DUTY="${1:-0xc0008ca0}"
 # Strictly validate hex before arithmetic expansion to prevent Bash $(( ... )) command injection under sudoers
 if [[ ! "$DUTY" =~ ^0[xX][0-9a-fA-F]{1,8}$ ]]; then
@@ -184,11 +210,14 @@ unlock_dmub
 
 # 8. Restore VCN 4.0.2 + MMHUB 3.0.1 + GCVM fault-default page
 wake_vcn
+log_wake_health "pre-ws"
 
 # 9. Re-enable PhxAMDFB + NVAccel::resumeDisplay(nvaccelfb=9) and wake WindowServer on VMID=0 FIRST
 # so real desktop pixels are blitted into physical VRAM +0x0 BEFORE lighting BLON & latching OPP0->HUBP0!
 IOP0=$(sysctl -n debug.nvaccel_iop_ok 2>/dev/null || echo 0)
+DARK0=$(sysctl -n debug.phxfb_bl_dark 2>/dev/null || echo "?")
 sysctl -w debug.phxfb_wake=1 >> "$L" 2>&1 || true
+DARK1=$(sysctl -n debug.phxfb_bl_dark 2>/dev/null || echo "?")
 sysctl -w debug.nvaccelfb=9 >> "$L" 2>&1 || true
 if [ -x ./phx_userwake ]; then
     ./phx_userwake 45 >> "$L" 2>&1 &
@@ -198,13 +227,29 @@ for i in $(seq 1 100); do
     if [ $(( IOP1 - IOP0 )) -ge 2 ]; then
         break
     fi
-    # After long overnight S0i3, re-nudge NVAccel display resume once at 0.8s if WindowServer hasn't flipped yet
+    # After long overnight S0i3 or aborted DarkWake, re-nudge both PhxAMDFB and NVAccel at 0.8s if still 0 frames
     if [ "$i" -eq 40 ] && [ "$IOP1" -eq "$IOP0" ]; then
-        sysctl -w debug.nvaccelfb=9 >> "$L" 2>&1 || true
+        sysctl -w debug.phxfb_wake=1 debug.nvaccelfb=9 >> "$L" 2>&1 || true
     fi
     sleep 0.02
 done
-echo "edp-on: WindowServer pre-BLON frames iop_ok=$IOP0->${IOP1:-$IOP0}" >> "$L"
+if [ "${IOP1:-$IOP0}" -eq "$IOP0" ]; then
+    echo "edp-on: WARN iop_ok stalled at $IOP0 after 2.0s (dark=$DARK0->$DARK1); retrying forceWake + resumeDisplay" >> "$L"
+    sysctl -w debug.phxfb_wake=1 debug.nvaccelfb=9 >> "$L" 2>&1 || true
+    if [ -x ./phx_userwake ]; then
+        ./phx_userwake 45 >> "$L" 2>&1 &
+    fi
+    for _ in $(seq 1 30); do
+        IOP1=$(sysctl -n debug.nvaccel_iop_ok 2>/dev/null || echo 0)
+        [ $(( IOP1 - IOP0 )) -ge 1 ] && break
+        sleep 0.02
+    done
+fi
+DARK2=$(sysctl -n debug.phxfb_bl_dark 2>/dev/null || echo "?")
+echo "edp-on: WindowServer pre-BLON frames iop_ok=$IOP0->${IOP1:-$IOP0} dark=$DARK0->$DARK1->$DARK2" >> "$L"
+if [ "${IOP1:-$IOP0}" -eq "$IOP0" ]; then
+    log_wake_health "ws-stalled"
+fi
 
 # 10. Latch WindowServer frames via edpkick and unveil once in edpbl (preserving live PhxAMDFB PWM duty)
 lock_dmub
@@ -246,5 +291,6 @@ if [ "${EDPON_TRY_ZC:-1}" = "1" ] && [ "$ZC_WANT" = "1" ] && [ ! -e /Users/Share
     fi
 fi
 
+log_wake_health "post-wake"
 chmod 644 "$L" 2>/dev/null || true
 exit 0

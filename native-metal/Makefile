@@ -104,6 +104,16 @@ $(BUILD_DIR)/test_m7c_windowserver: tests/test_m7c_windowserver.mm | $(BUILD_DIR
 
 test-m7c-ws: $(BUILD_DIR)/test_m7c_windowserver
 
+$(BUILD_DIR)/test_m9_features: tests/test_m9_features.mm | $(BUILD_DIR)
+	$(CXX) $(OBJCXXFLAGS) $< $(APPS_FW) -o $@
+
+test-m9: $(BUILD_DIR)/test_m9_features
+
+$(BUILD_DIR)/test_coreimage_kernels: tests/test_coreimage_kernels.mm | $(BUILD_DIR)
+	$(CXX) $(OBJCXXFLAGS) $< $(APPS_FW) -framework CoreImage -framework CoreGraphics -o $@
+
+test-coreimage: $(BUILD_DIR)/test_coreimage_kernels
+
 $(BUILD_DIR)/bench_radv_vs_native: tests/bench_radv_vs_native.mm | $(BUILD_DIR)
 	$(CXX) $(OBJCXXFLAGS) $< $(APPS_FW) -o $@
 

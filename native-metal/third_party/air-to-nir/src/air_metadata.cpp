@@ -147,6 +147,12 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
         ++i;
         if (key == "air.buffer") {
             arg.kind = AirArgKind::Buffer;
+        } else if (key == "air.primitive_acceleration_structure" ||
+                   key == "air.instance_acceleration_structure" ||
+                   key == "air.intersection_function_table") {
+            arg.kind = AirArgKind::Buffer;
+            arg.address_space = 1u;
+            arg.access |= 1u;
         } else if (key == "air.constant") {
             arg.kind = AirArgKind::Buffer;
             arg.address_space = 2u;
@@ -266,6 +272,114 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
             arg.kind = AirArgKind::ViewportIndex;
         } else if (key == "air.primitive_id") {
             arg.kind = AirArgKind::PrimitiveId;
+        } else if (key == "air.mesh") {
+            arg.kind = AirArgKind::Mesh;
+            if (i < node.operands.size()) {
+                const AirMetadata *mti = get_md(mod, node.operands[i]);
+                if (mti && mti->kind == MdKind::Node && mti->operands.size() >= 6) {
+                    std::string tag;
+                    if (md_is_string(mod, mti->operands[0], tag) && tag == "air.mesh_type_info") {
+                        auto parse_fields = [&](uint32_t list_id, std::vector<AirArgMeta::MeshField> &dst) {
+                            const AirMetadata *fl = get_md(mod, list_id);
+                            if (!fl || fl->kind != MdKind::Node) return;
+                            for (uint32_t fid : fl->operands) {
+                                const AirMetadata *fm = get_md(mod, fid);
+                                if (!fm || fm->kind != MdKind::Node || fm->operands.empty()) continue;
+                                AirArgMeta::MeshField mf{};
+                                if (!md_is_string(mod, fm->operands[0], mf.kind)) continue;
+                                size_t fi = 1;
+                                if (mf.kind == "air.mesh_vertex_data" || mf.kind == "air.mesh_primitive_data") {
+                                    uint64_t didx = 0;
+                                    if (fi < fm->operands.size() && md_is_uint(mod, fm->operands[fi], didx)) {
+                                        mf.data_idx = static_cast<uint32_t>(didx);
+                                        ++fi;
+                                    }
+                                    if (fi < fm->operands.size()) {
+                                        std::string iotag;
+                                        if (md_is_string(mod, fm->operands[fi], iotag)) {
+                                            mf.stage_io_tag = iotag;
+                                            ++fi;
+                                        }
+                                    }
+                                }
+                                while (fi + 1 < fm->operands.size()) {
+                                    std::string fk, fv;
+                                    if (md_is_string(mod, fm->operands[fi], fk)) {
+                                        if (fk == "air.arg_type_name" && md_is_string(mod, fm->operands[fi + 1], fv)) {
+                                            mf.type_name = fv;
+                                            fi += 2;
+                                            continue;
+                                        } else if (fk == "air.arg_name" && md_is_string(mod, fm->operands[fi + 1], fv)) {
+                                            mf.arg_name = fv;
+                                            fi += 2;
+                                            continue;
+                                        }
+                                    }
+                                    ++fi;
+                                }
+                                dst.push_back(std::move(mf));
+                            }
+                        };
+                        parse_fields(mti->operands[1], arg.mesh_vertex_fields);
+                        parse_fields(mti->operands[2], arg.mesh_primitive_fields);
+                        uint64_t mv = 0, mp = 0;
+                        if (md_is_uint(mod, mti->operands[3], mv)) arg.mesh_max_vertices = static_cast<uint32_t>(mv);
+                        if (md_is_uint(mod, mti->operands[4], mp)) arg.mesh_max_primitives = static_cast<uint32_t>(mp);
+                        std::string topo;
+                        if (md_is_string(mod, mti->operands[5], topo)) {
+                            if (topo == "air.point") arg.mesh_topology = 1u;
+                            else if (topo == "air.line") arg.mesh_topology = 2u;
+                            else arg.mesh_topology = 3u;
+                        }
+                        ++i;
+                    }
+                }
+            }
+        } else if (key == "air.payload") {
+            arg.kind = AirArgKind::Payload;
+        } else if (key == "air.mesh_grid_properties") {
+            arg.kind = AirArgKind::MeshGridProperties;
+        } else if (key == "air.object_threadgroup_position_in_grid") {
+            arg.kind = AirArgKind::ObjectThreadgroupPosInGrid;
+        } else if (key == "air.position_in_patch") {
+            arg.kind = AirArgKind::PositionInPatch;
+        } else if (key == "air.patch_id") {
+            arg.kind = AirArgKind::PatchId;
+        } else if (key == "air.patch_input") {
+            arg.kind = AirArgKind::PatchInput;
+        } else if (key == "air.patch_control_point_input") {
+            arg.kind = AirArgKind::PatchControlPointInput;
+            while (i < node.operands.size()) {
+                const AirMetadata *sub = get_md(mod, node.operands[i]);
+                if (!sub || sub->kind != MdKind::Node || sub->operands.empty()) break;
+                std::string subtag;
+                if (!md_is_string(mod, sub->operands[0], subtag)) break;
+                if (subtag == "air.patch_control_point_function" && sub->operands.size() >= 2) {
+                    const AirMetadata *fmd = get_md(mod, sub->operands[1]);
+                    if (fmd && fmd->kind == MdKind::Value) {
+                        const AirFunction *cfn = mod.lookup_function(fmd->val_id);
+                        if (cfn) arg.cp_func_name = cfn->name;
+                    }
+                    ++i;
+                } else if (subtag == "air.location_index") {
+                    uint64_t locv = 0;
+                    std::string tn;
+                    if (sub->operands.size() >= 2 && md_is_uint(mod, sub->operands[1], locv)) {
+                        for (size_t si = 2; si + 1 < sub->operands.size(); ++si) {
+                            std::string sk;
+                            if (md_is_string(mod, sub->operands[si], sk) && sk == "air.arg_type_name") {
+                                md_is_string(mod, sub->operands[si + 1], tn);
+                                break;
+                            }
+                        }
+                        arg.cp_locations.push_back(static_cast<uint32_t>(locv));
+                        arg.cp_type_names.push_back(tn);
+                    }
+                    ++i;
+                } else {
+                    break;
+                }
+            }
         } else if (key == "air.render_target") {
             arg.kind = AirArgKind::RenderTargetInput;
             uint32_t gvid = UINT32_MAX;
@@ -489,7 +603,15 @@ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage sta
                 for (uint32_t iid : ins_md->operands) {
                     const AirMetadata *im = get_md(mod, iid);
                     if (im && im->kind == MdKind::Node) {
-                        ep.inputs.push_back(parse_arg_node(mod, *im));
+                        AirArgMeta am = parse_arg_node(mod, *im);
+                        if (am.kind == AirArgKind::Mesh) {
+                            ep.mesh_max_vertices = am.mesh_max_vertices;
+                            ep.mesh_max_primitives = am.mesh_max_primitives;
+                            ep.mesh_topology = am.mesh_topology;
+                        } else if (am.kind == AirArgKind::Payload && am.type_size > 0) {
+                            ep.payload_size = am.type_size;
+                        }
+                        ep.inputs.push_back(std::move(am));
                     }
                 }
             }
@@ -513,6 +635,22 @@ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage sta
                     uint64_t max_t = 0;
                     if (md_is_uint(mod, extra->operands[1], max_t) && max_t > 0 && max_t <= 1024) {
                         ep.max_total_threads_per_threadgroup = static_cast<uint32_t>(max_t);
+                    }
+                } else if (tag == "air.patch" && extra->operands.size() >= 2) {
+                    std::string pkind;
+                    if (md_is_string(mod, extra->operands[1], pkind)) {
+                        if (pkind == "quad") ep.patch_type = 1u;
+                        else if (pkind == "triangle") ep.patch_type = 2u;
+                    }
+                    for (size_t pi = 2; pi + 1 < extra->operands.size(); ++pi) {
+                        std::string pk;
+                        uint64_t ncp = 0;
+                        if (md_is_string(mod, extra->operands[pi], pk) &&
+                            pk == "air.patch_control_point" &&
+                            md_is_uint(mod, extra->operands[pi + 1], ncp)) {
+                            ep.patch_control_points = static_cast<uint32_t>(ncp);
+                            break;
+                        }
                     }
                 }
             }
@@ -642,6 +780,8 @@ bool parse_air_metadata(AirModule &mod, std::string &err) {
     parse_entry_list(mod, "air.fragment", AirStage::Fragment);
     parse_entry_list(mod, "air.kernel", AirStage::Compute);
     parse_entry_list(mod, "air.visible", AirStage::Visible);
+    parse_entry_list(mod, "air.object", AirStage::Object);
+    parse_entry_list(mod, "air.mesh", AirStage::Mesh);
 
     return true;
 }

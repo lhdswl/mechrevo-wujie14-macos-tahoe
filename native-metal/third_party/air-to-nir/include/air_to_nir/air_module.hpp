@@ -199,6 +199,8 @@ enum class AirStage : uint8_t {
     Fragment,
     Compute,
     Visible,
+    Object,
+    Mesh,
 };
 
 enum class AirArgKind : uint8_t {
@@ -241,6 +243,14 @@ enum class AirArgKind : uint8_t {
     ArgumentBuffer,
     VisibleFunctionTable,
     Imageblock,
+    PositionInPatch,
+    PatchId,
+    PatchInput,
+    PatchControlPointInput,
+    Mesh,
+    Payload,
+    MeshGridProperties,
+    ObjectThreadgroupPosInGrid,
 };
 
 enum class AirInterpMode : uint8_t {
@@ -297,6 +307,23 @@ struct AirArgMeta {
     uint32_t struct_type_info_md_id = 0;
     uint32_t array_type_info_md_id = 0;
     std::vector<AirArgBufField> argbuf_fields;
+    // M9C Tessellation control point function & attribute locations
+    std::string cp_func_name;
+    std::vector<uint32_t> cp_locations;
+    std::vector<std::string> cp_type_names;
+    // M9D Mesh Shader metadata (parsed from air.mesh_type_info)
+    struct MeshField {
+        uint32_t data_idx = 0;
+        std::string kind;         // "air.position", "air.mesh_vertex_data", "air.mesh_primitive_data", etc.
+        std::string stage_io_tag; // "generated(...)" / "user(...)"
+        std::string type_name;
+        std::string arg_name;
+    };
+    uint32_t mesh_max_vertices = 0;
+    uint32_t mesh_max_primitives = 0;
+    uint32_t mesh_topology = 3; // 1=point, 2=line, 3=triangle
+    std::vector<MeshField> mesh_vertex_fields;
+    std::vector<MeshField> mesh_primitive_fields;
 };
 
 enum class AirOutputKind : uint8_t {
@@ -349,6 +376,13 @@ struct AirEntryPointMeta {
     std::vector<AirArgMeta> inputs;
     uint32_t reqd_workgroup_size[3] = {0, 0, 0};
     uint32_t max_total_threads_per_threadgroup = 0;
+    uint32_t patch_type = 0;           /* 0=none, 1=quad, 2=triangle */
+    uint32_t patch_control_points = 0; /* 0..32 */
+    /* M9D Mesh/Object shader entry metadata */
+    uint32_t mesh_max_vertices = 0;
+    uint32_t mesh_max_primitives = 0;
+    uint32_t mesh_topology = 3;        /* 1=point, 2=line, 3=triangle */
+    uint32_t payload_size = 0;
 };
 
 struct AirModule {

@@ -67,6 +67,7 @@ static int  gPromoteTicks = 0;
 static int  gZcWas = 1;
 static int  gMmvmWas = 1;
 static char gSavedDuty[32] = "0xc0008ca0";
+static uint32_t gSavedLevel = 0;
 static int  gDutyTicks = 0;
 static int  gDutyValid = 0;
 static int  gPmMsWas = 0;
@@ -83,6 +84,24 @@ static int run_cmd(char *const argv[]);
 static int sysctl_get_int(const char *name, int fallback);
 static int sysctl_set_int(const char *name, int val);
 static void log_msg(const char *fmt, ...);
+
+static int gpu_is_sleeping(void) {
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PhxBringup"));
+    if (svc == MACH_PORT_NULL) return 0;
+    io_registry_entry_t parent = MACH_PORT_NULL;
+    kern_return_t kr = IORegistryEntryGetParentEntry(svc, kIOServicePlane, &parent);
+    IOObjectRelease(svc);
+    if (kr != KERN_SUCCESS || parent == MACH_PORT_NULL) return 0;
+    CFTypeRef prop = IORegistryEntryCreateCFProperty(parent, CFSTR("phx-gpu-sleeping"), kCFAllocatorDefault, 0);
+    IOObjectRelease(parent);
+    int sleeping = 0;
+    if (prop) {
+        if (CFGetTypeID(prop) == CFBooleanGetTypeID() && prop == kCFBooleanTrue)
+            sleeping = 1;
+        CFRelease(prop);
+    }
+    return sleeping;
+}
 
 static int wifi_is_on(void) {
     FILE *fp = popen(NETWORKSETUP_BIN " -getairportpower " WIFI_IFACE " 2>/dev/null", "r");
@@ -357,8 +376,8 @@ static uint32_t level_to_duty(uint32_t level) {
     if (level && frac < 0x10000ull / 100ull)
         frac = 0x10000ull / 100ull;
     uint64_t prod = frac * 0x0fa0ull;
-    uint32_t cnt = (uint32_t)((prod >> 12) & 0xFFFFu) + (uint32_t)((prod >> 11) & 1u);
-    if (cnt > 0xFFFFu) cnt = 0xFFFFu;
+    uint64_t cnt64 = (prod >> 12) + ((prod >> 11) & 1ull);
+    uint32_t cnt = (cnt64 > 0xFFFFull) ? 0xFFFFu : (uint32_t)cnt64;
     return 0xC0000000u | cnt;
 }
 
@@ -414,6 +433,7 @@ static int read_nvram_backlight_level(uint32_t *out_level) {
 static void sync_live_duty(int allow_mmio) {
     uint32_t lvl = 0;
     if (read_iokit_brightness_level(&lvl) == 0) {
+        gSavedLevel = lvl;
         snprintf(gSavedDuty, sizeof(gSavedDuty), "0x%08x", level_to_duty(lvl));
         gDutyValid = 1;
         return;
@@ -425,6 +445,7 @@ static void sync_live_duty(int allow_mmio) {
             unsigned long pv = strtoul(pwr, NULL, 16);
             unsigned long dv = strtoul(duty, NULL, 16);
             if ((pv & 1ul) != 0 && (dv & 0x80000000ul) != 0 && (dv & 0xFFFFul) >= 0x0100ul) {
+                gSavedLevel = (uint32_t)(((uint64_t)(dv & 0xFFFFul) * 1024ull) / 0xFA00ull);
                 snprintf(gSavedDuty, sizeof(gSavedDuty), "0x%08lx", dv);
                 gDutyValid = 1;
                 return;
@@ -432,6 +453,7 @@ static void sync_live_duty(int allow_mmio) {
         }
     }
     if (!gDutyValid && read_nvram_backlight_level(&lvl) == 0) {
+        gSavedLevel = lvl;
         snprintf(gSavedDuty, sizeof(gSavedDuty), "0x%08x", level_to_duty(lvl));
         gDutyValid = 1;
     }
@@ -720,8 +742,8 @@ static void power_cb(void *refCon, io_service_t service, natural_t msgType, void
                 usleep(200000);
             }
 
-            log_msg("willSleep(s0i3): prev_wakes=%d zc=%d mmvm=%d duty=%s pm_ms_was=%d wifi_paused=%d",
-                    gPrevGpuWakes, gZcWas, gMmvmWas, gSavedDuty, gPmMsWas, gWifiPaused);
+            log_msg("willSleep(s0i3): prev_wakes=%d zc=%d mmvm=%d lvl=%u/1024 duty=%s pm_ms_was=%d wifi_paused=%d",
+                    gPrevGpuWakes, gZcWas, gMmvmWas, gSavedLevel, gSavedDuty, gPmMsWas, gWifiPaused);
 
             /* 1. Drain Zero-Copy back to VMID=0 VRAM scanout before sleep */
             sysctl_set_int("debug.phxfb_zerocopy", 0);
@@ -766,14 +788,30 @@ static void power_cb(void *refCon, io_service_t service, natural_t msgType, void
         }
 
         if (__atomic_exchange_n(&gDidS0i3Sleep, 0, __ATOMIC_ACQ_REL)) {
-            gPrevSleeps = sysctl_get_int("debug.phxs0ix_sleeps", gPrevSleeps);
+            int cur_sleeps_now = sysctl_get_int("debug.phxs0ix_sleeps", gPrevSleeps);
+            int did_kern_sleep = (cur_sleeps_now > gPrevSleeps);
+            gPrevSleeps = cur_sleeps_now;
             release_promote_assertion();
             int waited_ms = 0;
             int cur_wakes = gPrevGpuWakes;
+            int aborted_sleep = 0;
             for (int i = 0; i < 60; i++) {
                 cur_wakes = sysctl_get_int("debug.phx_deep_idle_wakes", 0);
                 if (cur_wakes > gPrevGpuWakes)
                     break;
+                if (!did_kern_sleep) {
+                    cur_sleeps_now = sysctl_get_int("debug.phxs0ix_sleeps", gPrevSleeps);
+                    if (cur_sleeps_now > gPrevSleeps) {
+                        did_kern_sleep = 1;
+                        gPrevSleeps = cur_sleeps_now;
+                    }
+                }
+                if (i >= 6 && !did_kern_sleep && !gpu_is_sleeping()) {
+                    /* Aborted sleep / brief DarkWake (e.g. short lid glitch under caffeinate):
+                     * PhxBringup::setPowerState(0) never ran, so restore display immediately. */
+                    aborted_sleep = 1;
+                    break;
+                }
                 usleep(50000);
                 waited_ms += 50;
             }
@@ -781,8 +819,8 @@ static void power_cb(void *refCon, io_service_t service, natural_t msgType, void
             char zc_arg[8], mmvm_arg[8];
             snprintf(zc_arg, sizeof(zc_arg), "%d", gZcWas);
             snprintf(mmvm_arg, sizeof(mmvm_arg), "%d", gMmvmWas);
-            log_msg("poweredOn(s0i3): gpu_wakes=%d->%d (waited=%dms) s0i3=%d last_us=%d wf=%d stage=%d -> running edp-on.sh",
-                    gPrevGpuWakes, cur_wakes, waited_ms,
+            log_msg("poweredOn(s0i3): gpu_wakes=%d->%d (waited=%dms aborted=%d) s0i3=%d last_us=%d wf=%d stage=%d -> running edp-on.sh",
+                    gPrevGpuWakes, cur_wakes, waited_ms, aborted_sleep,
                     sysctl_get_int("debug.phxs0ix_s0i3_status", -1),
                     sysctl_get_int("debug.phxs0ix_s0i3_last_us", 0),
                     sysctl_get_int("debug.phx_wake_flags", 0),
@@ -843,6 +881,10 @@ static void sig_pipe_cb(CFFileDescriptorRef f, CFOptionFlags flags, void *info) 
 int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "--check-wifi") == 0) {
         printf("wifi_is_on=%d wifi_link_active=%d\n", wifi_is_on(), wifi_link_active());
+        return 0;
+    }
+    if (argc >= 2 && strcmp(argv[1], "--check-gpu-sleeping") == 0) {
+        printf("gpu_is_sleeping=%d\n", gpu_is_sleeping());
         return 0;
     }
     if (argc >= 2 && strcmp(argv[1], "--nudge-wifi") == 0) {
@@ -922,7 +964,7 @@ int main(int argc, char **argv) {
     sync_live_duty(1);
     char mode[32];
     read_sleep_mode(mode, sizeof(mode));
-    log_msg("phxs0ixd started (pid=%d, mode=%s, duty=%s)", (int)getpid(), mode, gSavedDuty);
+    log_msg("phxs0ixd started (pid=%d, mode=%s, lvl=%u/1024, duty=%s)", (int)getpid(), mode, gSavedLevel, gSavedDuty);
 
     if (access(HDMI_OFF_FILE, F_OK) == 0) {
         int fd = open(HDMI_OFF_FILE, O_RDONLY);

@@ -27,7 +27,9 @@
 #include "phx_metal/phx_compiler.h"
 #include "phx_metal/phx_ds_layout.h"
 #include "phx_metal/phx_gfx_compiler.h"
+#include "phx_metal/phx_icb_abi.h"
 #include "phx_metal/phx_planner.h"
+#include "phx_metal/phx_rt_abi.h"
 #include "phx_metal/phx_slab.h"
 #include "phx_metal/phx_transport.h"
 
@@ -408,6 +410,10 @@ void phx_av1_auto_register(void);
 @class PhxMTLComputeCommandEncoder;
 @class PhxMTLRenderCommandEncoder;
 @class PhxMTLBlitCommandEncoder;
+@class PhxMTLResourceStateCommandEncoder;
+@class PhxMTLIndirectCommandBuffer;
+@class PhxMTLIndirectRenderCommand;
+@class PhxMTLIndirectComputeCommand;
 
 static const uint32_t kPhxAttrRingSize = 1024u * 1024u; /* 1 MiB, 64 KiB aligned */
 static const uint32_t kPhxPhoenixScratchWaves = 384u;   /* 1 SE x 1 SA x 12 CUs x 32 waves/CU */
@@ -493,6 +499,7 @@ struct phx_submit_slot_t {
     id _blitClear2DAPso, _blitClear3DPso, _blitClear1DPso;
     id _genMip2DPso, _genMip2DAPso, _genMip3DPso;
     id _resolveMsaaFloatPso, _resolveMsaaUintPso, _resolveMsaaSintPso;
+    NSMutableDictionary<NSString *, id> *_extAuxPsos;
     bool _blitExtInitDone;
     pthread_mutex_t _lock;
     bool _lockInit;
@@ -501,9 +508,15 @@ struct phx_submit_slot_t {
     uint64_t _nextResId;
     uint64_t _registryID;
     uint32_t _maxThreadsPerTG;
+    NSMapTable<NSNumber *, id> *_handleRegistry;
+    phx_bo_t *_sparseZeroBo;
 }
 - (BOOL)phxShouldAllowCurrentProcess;
 - (uint64_t)phxAllocResId;
+- (uint64_t)phxRegisterGpuHandleForObject:(id)obj;
+- (void)phxUnregisterGpuHandle:(uint64_t)handle;
+- (id)phxLookupGpuHandle:(uint64_t)handle expectedClass:(Class)cls;
+- (phx_bo_t *)phxEnsureSparseZeroBo;
 - (void)phxQuarantineBo:(phx_bo_t *)bo;
 - (void)phxRecycleOrFreeBo:(phx_bo_t *)bo storageMode:(MTLStorageMode)mode timeoutGen:(uint64_t)gen;
 - (void)phxDrainBoCache;
@@ -608,6 +621,13 @@ struct phx_submit_slot_t {
 }
 @end
 
+typedef struct PhxSparseTileEntry {
+    uint32_t mappedHandle;
+    uint64_t mappedOffset;
+    uint32_t heapTileIdx;
+    bool     isMapped;
+} PhxSparseTileEntry;
+
 @interface PhxMTLTexture : NSObject <MTLTexture> {
   @public
     PhxMTLDevice *_device;
@@ -690,8 +710,15 @@ struct phx_submit_slot_t {
     NSUInteger _rootArrayLength;
     phx_color_layout_v2_t _colorLayout;
     BOOL _hasColorLayout;
+    BOOL _isSparse;
+    phx_sparse_layout_t _sparseLayout;
+    uint64_t _sparseVaSize;
+    uint32_t _sparseTileCount;
+    PhxSparseTileEntry *_sparseTiles;
     NSString *_label;
 }
+- (instancetype)initSparseWithHeap:(PhxMTLHeap *)heap
+                        descriptor:(MTLTextureDescriptor *)desc;
 - (instancetype)initWithDevice:(PhxMTLDevice *)device
                     descriptor:(MTLTextureDescriptor *)desc
                      iosurface:(IOSurfaceRef)surf
@@ -793,10 +820,64 @@ PhxIOSurfaceBacking *phx_create_iosurface_backing(PhxMTLDevice *device,
   @public
     PhxMTLDevice *_device;
     gfx11_depth_stencil_state_t _state;
+    uint64_t _gpuHandle;
     NSString *_label;
 }
 - (instancetype)initWithDevice:(PhxMTLDevice *)device
                     descriptor:(MTLDepthStencilDescriptor *)desc;
+@end
+
+@interface PhxMTLIndirectCommandBuffer : NSObject <MTLIndirectCommandBuffer> {
+  @public
+    PhxMTLDevice *_device;
+    phx_bo_t *_slotBo;
+    uint64_t _resId;
+    uint64_t _allocTimeoutGen;
+    NSUInteger _size;
+    MTLIndirectCommandType _commandTypes;
+    BOOL _inheritPipelineState;
+    BOOL _inheritBuffers;
+    BOOL _inheritDepthStencilState;
+    BOOL _inheritDepthBias;
+    BOOL _inheritDepthClipMode;
+    BOOL _inheritCullMode;
+    BOOL _inheritFrontFacingWinding;
+    BOOL _inheritTriangleFillMode;
+    NSUInteger _maxVertexBufferBindCount;
+    NSUInteger _maxFragmentBufferBindCount;
+    NSUInteger _maxKernelBufferBindCount;
+    NSUInteger _maxKernelThreadgroupMemoryBindCount;
+    NSUInteger _maxObjectBufferBindCount;
+    NSUInteger _maxMeshBufferBindCount;
+    NSUInteger _maxObjectThreadgroupMemoryBindCount;
+    BOOL _supportRayTracing;
+    BOOL _supportDynamicAttributeStride;
+    MTLResourceOptions _resourceOptions;
+    MTLStorageMode _storageMode;
+    MTLPurgeableState _purgeableState;
+    NSString *_label;
+}
+- (instancetype)initWithDevice:(PhxMTLDevice *)device
+                    descriptor:(MTLIndirectCommandBufferDescriptor *)desc
+               maxCommandCount:(NSUInteger)maxCount
+                       options:(MTLResourceOptions)options;
+- (phx_icb_slot_t *)phxSlotAtIndex:(NSUInteger)index;
+@end
+
+@interface PhxMTLIndirectRenderCommand : NSObject <MTLIndirectRenderCommand> {
+  @public
+    PhxMTLIndirectCommandBuffer *_icb;
+    NSUInteger _index;
+}
+- (instancetype)initWithICB:(PhxMTLIndirectCommandBuffer *)icb index:(NSUInteger)index;
+@end
+
+@interface PhxMTLIndirectComputeCommand : NSObject <MTLIndirectComputeCommand> {
+  @public
+    PhxMTLIndirectCommandBuffer *_icb;
+    NSUInteger _index;
+}
+- (instancetype)initWithICB:(PhxMTLIndirectCommandBuffer *)icb index:(NSUInteger)index;
 @end
 
 @interface PhxMTLFence : NSObject <MTLFence> {
@@ -844,6 +925,8 @@ typedef struct PhxHeapBacking {
     PhxHeapBacking *_backings;
     uint32_t _backingCount;
     uint32_t _backingCap;
+    uint32_t _sparseTotalTiles;
+    uint8_t *_sparseTileBitmap;
     MTLStorageMode _storageMode;
     MTLCPUCacheMode _cpuCacheMode;
     MTLHazardTrackingMode _hazardTrackingMode;
@@ -857,6 +940,8 @@ typedef struct PhxHeapBacking {
 - (instancetype)initWithDevice:(PhxMTLDevice *)device
                     descriptor:(MTLHeapDescriptor *)desc;
 - (void)phxFreeRange:(NSUInteger)offset size:(NSUInteger)size;
+- (uint32_t)phxAllocSparseTile;
+- (void)phxFreeSparseTile:(uint32_t)tileIdx;
 @end
 
 /* --------------------------------------------------------------------------
@@ -898,9 +983,14 @@ typedef struct PhxHeapBacking {
 - (dispatch_data_t)airData NS_RETURNS_RETAINED;
 @end
 
+typedef struct {
+    uint8_t key[32];
+} PhxMTLBitCodeHash;
+
 @interface PhxMTLType : NSObject {
   @public
     MTLDataType _dataType;
+    NSString *_typeName;
 }
 @end
 
@@ -986,6 +1076,7 @@ typedef struct PhxHeapBacking {
     NSUInteger _tgSize;
     NSUInteger _imageblockDataSize;
     MTLDataType _imageblockDataType;
+    PhxMTLType *_dataTypeDescription;
 }
 @end
 
@@ -1037,15 +1128,23 @@ typedef struct PhxHeapBacking {
     MTLFunctionDescriptor *_functionDescriptor; /* preserves specializedName/options */
     NSData *_pluginReturnData;             /* OpenGL GLD plugin return metadata */
     BOOL _reflParsed;
+    PhxMTLType *_returnType;
     NSArray<PhxMTLVertexAttribute *> *_vertexAttributes;
     NSArray<PhxMTLArgument *> *_arguments;
     NSDictionary<NSString *, PhxMTLFunctionConstant *> *_funcConstantsDict;
+    BOOL _bitCodeHashValid;
+    PhxMTLBitCodeHash _bitCodeHash;
     NSString *_label;
 }
 - (instancetype)initWithLibrary:(PhxMTLLibrary *)lib
                            name:(NSString *)name
                            type:(MTLFunctionType)type;
 - (NSArray<PhxMTLArgument *> *)phxArguments;
+- (id)returnType;
+- (NSArray *)arguments;
+- (const PhxMTLBitCodeHash *)bitCodeHash;
+- (NSArray<id<MTLLibrary>> *)importedLibraries;
+- (NSArray *)importedSymbols;
 @end
 
 PhxMTLFunction *phx_resolve_gl_function(PhxMTLDevice *device,
@@ -1069,6 +1168,7 @@ id phx_build_render_reflection_with_fns(MTLRenderPipelineDescriptor *desc,
     uint32_t _primaryWG[3];
     NSMutableDictionary<NSString *, id> *_wgVariants;
     NSUInteger _maxTotalThreadsPerTG;
+    uint64_t _gpuHandle;
     BOOL _diagLogged;
     NSString *_label;
 }
@@ -1118,18 +1218,58 @@ id phx_build_render_reflection_with_fns(MTLRenderPipelineDescriptor *desc,
     BOOL _rasterizationEnabled;
     BOOL _alphaToCoverageEnabled;
     BOOL _dualSrcBlend;
+    MTLTessellationPartitionMode _tessPartitionMode;
+    NSUInteger _maxTessellationFactor;
+    BOOL _tessFactorScaleEnabled;
+    MTLTessellationFactorFormat _tessFactorFormat;
+    MTLTessellationControlPointIndexType _tessControlPointIndexType;
+    MTLTessellationFactorStepFunction _tessFactorStepFunction;
+    MTLWinding _tessOutputWindingOrder;
     NSArray<NSData *> *_vsExtraMtlbs;
     NSArray<PhxMTLFunction *> *_vsLinkedFns;
     NSMutableDictionary<NSNumber *, id> *_vsVariants;
+    /* M9D: Mesh & Object shader pipeline state */
+    BOOL _isMeshPipeline;
+    PhxMTLFunction *_objFn;
+    PhxMTLFunction *_meshFn;
+    phx_compiled_shader_t _obj;
+    phx_slab_alloc_t _objAlloc;
+    uint64_t _objTimeoutGen;
+    uint32_t _objPrimaryWG[3];
+    uint32_t _meshPrimaryWG[3];
+    NSUInteger _payloadMemoryLength;
+    NSUInteger _maxTotalThreadsPerObjTG;
+    NSUInteger _maxTotalThreadsPerMeshTG;
+    NSUInteger _maxTotalThreadgroupsPerMeshGrid;
+    NSArray<NSData *> *_objExtraMtlbs;
+    NSArray<PhxMTLFunction *> *_objLinkedFns;
+    NSMutableDictionary<NSString *, id> *_objWgVariants;
+    NSMutableDictionary<NSString *, id> *_meshWgVariants;
+    uint64_t _gpuHandle;
     NSString *_label;
 }
 - (instancetype)initWithDevice:(PhxMTLDevice *)device
                     descriptor:(MTLRenderPipelineDescriptor *)desc
                          error:(NSError **)err;
+- (instancetype)initWithDevice:(PhxMTLDevice *)device
+                meshDescriptor:(MTLMeshRenderPipelineDescriptor *)desc
+                         error:(NSError **)err;
 - (BOOL)phxVsVariantForNumVerts:(uint32_t)numVerts
                           outVs:(const phx_compiled_vs_t **)outVs
                           outVa:(uint64_t *)outVa
                           error:(NSError **)err;
+- (BOOL)phxMeshVariantForWGX:(uint32_t)wgx
+                           y:(uint32_t)wgy
+                           z:(uint32_t)wgz
+                       outMs:(const phx_compiled_vs_t **)outMs
+                       outVa:(uint64_t *)outVa
+                       error:(NSError **)err;
+- (BOOL)phxObjVariantForWGX:(uint32_t)wgx
+                          y:(uint32_t)wgy
+                          z:(uint32_t)wgz
+                     outObj:(const phx_compiled_shader_t **)outObj
+                      outVa:(uint64_t *)outVa
+                      error:(NSError **)err;
 @end
 
 @interface PhxMTLBinaryArchive : NSObject <MTLBinaryArchive> {
@@ -1186,6 +1326,12 @@ id phx_build_render_reflection_with_fns(MTLRenderPipelineDescriptor *desc,
     pthread_mutex_t _stateLock;
     pthread_cond_t _doneCond;
     bool _syncInit;
+    bool _schedHandlersDone;
+    bool _compHandlersDone;
+    bool _hasSchedHandlerThread;
+    bool _hasCompHandlerThread;
+    pthread_t _schedHandlerThread;
+    pthread_t _compHandlerThread;
 }
 - (instancetype)initWithQueue:(PhxMTLCommandQueue *)queue
            retainedReferences:(BOOL)retained;
@@ -1209,6 +1355,70 @@ id phx_build_render_reflection_with_fns(MTLRenderPipelineDescriptor *desc,
 @interface PhxMTLBlitCommandEncoder : NSObject <MTLBlitCommandEncoder>
 - (instancetype)initWithCommandBuffer:(PhxMTLCommandBuffer *)cb;
 @end
+
+@interface PhxMTLResourceStateCommandEncoder : NSObject <MTLResourceStateCommandEncoder>
+- (instancetype)initWithCommandBuffer:(PhxMTLCommandBuffer *)cb;
+@end
+
+@interface PhxMTLFunctionHandle : NSObject <MTLFunctionHandle> {
+  @public
+    PhxMTLDevice *_device;
+    NSString *_name;
+    MTLFunctionType _functionType;
+    uint32_t _index;
+}
+- (instancetype)initWithDevice:(PhxMTLDevice *)device
+                          name:(NSString *)name
+                  functionType:(MTLFunctionType)functionType
+                         index:(uint32_t)index;
+@end
+
+@interface PhxMTLAccelerationStructure : NSObject <MTLAccelerationStructure> {
+  @public
+    PhxMTLDevice *_device;
+    phx_bo_t *_bo;
+    NSUInteger _boOffset;
+    NSUInteger _size;
+    PhxMTLHeap *_heap;
+    NSUInteger _heapOffset;
+    NSUInteger _heapAllocSize;
+    BOOL _ownsBo;
+    uint64_t _resId;
+    uint64_t _allocTimeoutGen;
+    MTLPurgeableState _purgeableState;
+    NSString *_label;
+}
+- (instancetype)initWithDevice:(PhxMTLDevice *)device size:(NSUInteger)size;
+- (instancetype)initWithHeap:(PhxMTLHeap *)heap
+                  heapOffset:(NSUInteger)heapOffset
+                          bo:(phx_bo_t *)bo
+                    boOffset:(NSUInteger)boOffset
+                   allocSize:(NSUInteger)allocSize
+                      ownsBo:(BOOL)ownsBo
+                        size:(NSUInteger)size;
+- (uint64_t)phxGpuVA;
+@end
+
+@interface PhxMTLIntersectionFunctionTable : NSObject <MTLIntersectionFunctionTable> {
+  @public
+    PhxMTLDevice *_device;
+    phx_bo_t *_bo;
+    uint64_t _resId;
+    uint64_t _allocTimeoutGen;
+    NSUInteger _functionCount;
+    MTLPurgeableState _purgeableState;
+    NSString *_label;
+}
+- (instancetype)initWithDevice:(PhxMTLDevice *)device
+                    descriptor:(MTLIntersectionFunctionTableDescriptor *)desc;
+- (uint64_t)phxGpuVA;
+@end
+
+@interface PhxMTLAccelerationStructureCommandEncoder : NSObject <MTLAccelerationStructureCommandEncoder>
+- (instancetype)initWithCommandBuffer:(PhxMTLCommandBuffer *)cb;
+@end
+
+MTLAccelerationStructureSizes phx_rt_calc_sizes(MTLAccelerationStructureDescriptor *desc);
 
 @interface PhxMTLArgumentEncoder : NSObject <MTLArgumentEncoder>
 - (instancetype)initWithDevice:(PhxMTLDevice *)device

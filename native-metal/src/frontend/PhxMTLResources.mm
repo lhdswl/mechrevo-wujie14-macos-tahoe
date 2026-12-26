@@ -2214,8 +2214,147 @@ PhxIOSurfaceBacking *phx_create_iosurface_backing(PhxMTLDevice *device,
     return self;
 }
 
+- (instancetype)initSparseWithHeap:(PhxMTLHeap *)heap
+                        descriptor:(MTLTextureDescriptor *)desc
+{
+    self = [super init];
+    if (!self) return nil;
+    if (!heap || !heap->_device || !heap->_device->_dev || !heap->_bo || !desc) {
+        return nil;
+    }
+    PhxMTLDevice *device = heap->_device;
+    bool dimOk = false;
+    phx_tex_dim_t dim = phx_mtl_tex_type_to_dim(desc.textureType, &dimOk);
+    uint32_t bpe = 0u;
+    bool samp = false, rend = false;
+    if (!dimOk || !phx_mtl_format_info(desc.pixelFormat, &bpe, nullptr, &samp, &rend) || bpe == 0u) {
+        return nil;
+    }
+    const bool isBC = phx_mtl_is_bc_format(desc.pixelFormat);
+    const uint32_t w = static_cast<uint32_t>(desc.width ? desc.width : 1u);
+    const uint32_t h = static_cast<uint32_t>(desc.height ? desc.height : 1u);
+    const uint32_t d = static_cast<uint32_t>(desc.depth ? desc.depth : 1u);
+    const uint32_t arr = static_cast<uint32_t>(desc.arrayLength ? desc.arrayLength : 1u);
+    const uint32_t lvls = static_cast<uint32_t>(desc.mipmapLevelCount ? desc.mipmapLevelCount : 1u);
+    const uint32_t sc = static_cast<uint32_t>(desc.sampleCount ? desc.sampleCount : 1u);
+    const uint32_t effLayers = (desc.textureType == MTLTextureTypeCube)
+                                   ? 6u
+                                   : ((desc.textureType == MTLTextureTypeCubeArray) ? (arr * 6u) : arr);
+    const bool isRT = ((desc.usage & MTLTextureUsageRenderTarget) != 0u) && rend && !isBC;
+    const struct phxn_info *info = phx_dev_info(device->_dev);
+    const uint32_t cfg = info ? info->gb_addr_config : 0u;
+
+    phx_sparse_layout_t sl{};
+    if (phx_compute_gfx11_sparse_layout(bpe, isBC ? 4u : 1u, isBC ? 4u : 1u,
+                                        dim, w, h, d, effLayers, lvls, sc,
+                                        isRT, cfg, &sl) != 0) {
+        return nil;
+    }
+    const uint64_t numTiles64 = sl.total_va_bytes / PHX_SPARSE_TILE_BYTES;
+    if (numTiles64 == 0ull || numTiles64 > 4096ull) {
+        return nil;
+    }
+    phx_bo_t *zeroBo = [device phxEnsureSparseZeroBo];
+    if (!zeroBo) return nil;
+
+    uint64_t reservedVa = 0ull;
+    if (phx_va_reserve(device->_dev, sl.total_va_bytes, PHX_SPARSE_TILE_BYTES, &reservedVa) != 0) {
+        return nil;
+    }
+    const uint32_t numTiles = static_cast<uint32_t>(numTiles64);
+    PhxSparseTileEntry *tiles =
+        static_cast<PhxSparseTileEntry *>(calloc(numTiles, sizeof(PhxSparseTileEntry)));
+    if (!tiles) {
+        phx_va_release(device->_dev, reservedVa, sl.total_va_bytes);
+        return nil;
+    }
+    for (uint32_t ti = 0u; ti < numTiles; ++ti) {
+        const uint64_t tva = reservedVa + static_cast<uint64_t>(ti) * PHX_SPARSE_TILE_BYTES;
+        if (phx_va_map_bo_range(device->_dev, zeroBo->handle, tva, 0ull, PHX_SPARSE_TILE_BYTES, 0u) != 0) {
+            for (uint32_t u = 0u; u < ti; ++u) {
+                const uint64_t uva = reservedVa + static_cast<uint64_t>(u) * PHX_SPARSE_TILE_BYTES;
+                (void)phx_va_unmap_bo_range(device->_dev, zeroBo->handle, uva, 0ull, PHX_SPARSE_TILE_BYTES);
+            }
+            free(tiles);
+            phx_va_release(device->_dev, reservedVa, sl.total_va_bytes);
+            return nil;
+        }
+        tiles[ti].mappedHandle = zeroBo->handle;
+        tiles[ti].mappedOffset = 0ull;
+        tiles[ti].heapTileIdx = UINT32_MAX;
+        tiles[ti].isMapped = false;
+    }
+
+    _device = device;
+    _heap = heap;
+    _bo = nullptr;
+    _ownsBo = NO;
+    _gpuVA = reservedVa;
+    _resId = [device phxAllocResId];
+    _pixelFormat = desc.pixelFormat;
+    _textureType = desc.textureType;
+    _width = w;
+    _height = h;
+    _depth = d;
+    _mipmapLevelCount = lvls;
+    _arrayLength = arr;
+    _sampleCount = sc;
+    _bpe = bpe;
+    _bytesPerRow = static_cast<NSUInteger>(sl.color.pitch_pixels) * bpe;
+    _sliceBytes = static_cast<NSUInteger>(sl.color.slice_size);
+    _usage = desc.usage;
+    _storageMode = MTLStorageModePrivate;
+    _resourceOptions = desc.resourceOptions;
+    _purgeableState = MTLPurgeableStateNonVolatile;
+    _swizzle = phx_swizzle_from_desc(desc);
+    _renderable = rend;
+    _sampleable = samp;
+    _isBC = isBC;
+    _swizzleMode = sl.color.swizzle_mode;
+    _epitch = sl.color.epitch;
+    _tileSwizzle = 0u;
+    _dccEnabled = NO;
+    _rootWidth = w;
+    _rootHeight = h;
+    _rootDepth = d;
+    _rootMipmapLevelCount = lvls;
+    _rootArrayLength = arr;
+    _colorLayout = sl.color;
+    _hasColorLayout = YES;
+    _isSparse = YES;
+    _sparseLayout = sl;
+    _sparseVaSize = sl.total_va_bytes;
+    _sparseTileCount = numTiles;
+    _sparseTiles = tiles;
+    return self;
+}
+
 - (void)dealloc
 {
+    if (_isSparse && _sparseTiles && _device && _device->_dev) {
+        if (![_device phxIsGpuIdle]) {
+            [_device phxWaitGpuIdle];
+        }
+        for (uint32_t ti = 0u; ti < _sparseTileCount; ++ti) {
+            const uint64_t tva = _gpuVA + static_cast<uint64_t>(ti) * PHX_SPARSE_TILE_BYTES;
+            if (_sparseTiles[ti].mappedHandle != 0u) {
+                (void)phx_va_unmap_bo_range(_device->_dev,
+                                            _sparseTiles[ti].mappedHandle,
+                                            tva,
+                                            _sparseTiles[ti].mappedOffset,
+                                            PHX_SPARSE_TILE_BYTES);
+            }
+            if (_sparseTiles[ti].isMapped && _heap && _sparseTiles[ti].heapTileIdx != UINT32_MAX) {
+                [_heap phxFreeSparseTile:_sparseTiles[ti].heapTileIdx];
+            }
+        }
+        free(_sparseTiles);
+        _sparseTiles = nullptr;
+        _sparseTileCount = 0u;
+        phx_va_release(_device->_dev, _gpuVA, _sparseVaSize);
+        _gpuVA = 0ull;
+        _sparseVaSize = 0ull;
+    }
     if (_srdAlloc.pool) {
         const bool timedOut =
             (_device && _srdTimeoutGen != _device->_gpuTimeoutGen.load(std::memory_order_acquire));
@@ -3884,7 +4023,29 @@ PhxIOSurfaceBacking *phx_create_iosurface_backing(PhxMTLDevice *device,
 - (NSUInteger)mipmapLevelCount { return _mipmapLevelCount; }
 - (NSUInteger)sampleCount { return _sampleCount ? _sampleCount : 1u; }
 - (NSUInteger)arrayLength { return _arrayLength; }
-- (MTLTextureUsage)usage { return _usage; }
+- (MTLTextureUsage)usage
+{
+    if (_usage == MTLTextureUsageUnknown) {
+        /* MTLTextureUsageUnknown (0) leaves usage unspecified (e.g. QuartzCore CAMetalLayer
+         * drawables via newTextureWithDescriptor:iosurface:plane:). Report conservative
+         * hardware-valid capabilities so CoreImage CIRenderDestination (which requires
+         * MTLTextureUsageShaderWrite) accepts color drawables while keeping compressed,
+         * depth/stencil, and MSAA textures free of unsupported ShaderWrite flags. */
+        MTLTextureUsage u = MTLTextureUsageShaderRead;
+        if (_isDepthStencil) {
+            u |= MTLTextureUsageRenderTarget;
+        } else if (!_isBC) {
+            u |= MTLTextureUsageRenderTarget;
+            if (_sampleCount <= 1u &&
+                _textureType != MTLTextureType2DMultisample &&
+                _textureType != MTLTextureType2DMultisampleArray) {
+                u |= MTLTextureUsageShaderWrite;
+            }
+        }
+        return u;
+    }
+    return _usage;
+}
 - (MTLStorageMode)storageMode { return _storageMode; }
 - (MTLResourceOptions)resourceOptions { return _resourceOptions; }
 
@@ -4041,9 +4202,15 @@ PhxIOSurfaceBacking *phx_create_iosurface_backing(PhxMTLDevice *device,
 }
 - (id<MTLTexture>)remoteStorageTexture { return nil; }
 - (MTLTextureSwizzleChannels)swizzle { return _swizzle; }
-- (MTLTextureSparseTier)sparseTextureTier API_AVAILABLE(macos(26.0)) { return MTLTextureSparseTierNone; }
+- (MTLTextureSparseTier)sparseTextureTier API_AVAILABLE(macos(26.0)) { return _isSparse ? MTLTextureSparseTier1 : MTLTextureSparseTierNone; }
 - (BOOL)isDrawable { return _isDrawable || (_iosurface != nullptr); }
-- (BOOL)isSparse { return NO; }
+- (BOOL)isSparse { return _isSparse; }
+- (NSUInteger)firstMipmapInTail {
+    return _isSparse ? static_cast<NSUInteger>(_sparseLayout.first_mip_in_tail) : 0u;
+}
+- (NSUInteger)tailSizeInBytes {
+    return _isSparse ? static_cast<NSUInteger>(_sparseLayout.tail_size_bytes) : 0u;
+}
 - (BOOL)isCompressed { return _isBC; }
 - (BOOL)isComplete { return _device ? [_device phxIsGpuIdle] : YES; }
 - (BOOL)isWriteComplete { return [self isComplete]; }
@@ -4635,7 +4802,21 @@ static uint8_t phx_map_compare_func(MTLCompareFunction f)
         _state.s_write_mask_b = 0xFFu;
         _state.has_back_masks = (f != nil && hasF);
     }
+    _gpuHandle = [_device phxRegisterGpuHandleForObject:self];
     return self;
+}
+
+- (void)dealloc
+{
+    if (_device && _gpuHandle != 0ull) {
+        [_device phxUnregisterGpuHandle:_gpuHandle];
+        _gpuHandle = 0ull;
+    }
+}
+
+- (MTLResourceID)gpuResourceID
+{
+    return MTLResourceID{ _gpuHandle };
 }
 
 - (id<MTLDevice>)device { return _device; }
@@ -5046,14 +5227,16 @@ bool phx_heap_alloc_locked(PhxMTLHeap *h,
     _heapType = desc.type;
     _purgeableState = MTLPurgeableStateNonVolatile;
 
-    if (desc.type == MTLHeapTypePlacement) {
+    if (desc.type == MTLHeapTypePlacement || desc.type == MTLHeapTypeSparse) {
+        const MTLStorageMode effMode =
+            (desc.type == MTLHeapTypeSparse) ? MTLStorageModePrivate : desc.storageMode;
         const int rc = phx_alloc_mtl_bo(device->_dev,
                                         static_cast<uint64_t>(alignedSz),
                                         65536ull,
-                                        desc.storageMode,
+                                        effMode,
                                         0u,
                                         &_bo);
-        if (rc != 0 || !_bo || (desc.storageMode != MTLStorageModePrivate && !_bo->cpu_ptr)) {
+        if (rc != 0 || !_bo || (effMode != MTLStorageModePrivate && !_bo->cpu_ptr)) {
             if (_bo) {
                 phx_bo_free(device->_dev, _bo);
                 _bo = nullptr;
@@ -5064,6 +5247,21 @@ bool phx_heap_alloc_locked(PhxMTLHeap *h,
         }
         _size = static_cast<NSUInteger>(_bo->size);
         _allocatedBytes = static_cast<NSUInteger>(_bo->size);
+        if (desc.type == MTLHeapTypeSparse) {
+            _storageMode = MTLStorageModePrivate;
+            _sparseTotalTiles = static_cast<uint32_t>(_size / PHX_SPARSE_TILE_BYTES);
+            const size_t bmBytes = (_sparseTotalTiles + 7u) / 8u;
+            _sparseTileBitmap = static_cast<uint8_t *>(calloc(bmBytes ? bmBytes : 1u, 1u));
+            if (!_sparseTileBitmap || _sparseTotalTiles == 0u) {
+                free(_sparseTileBitmap);
+                _sparseTileBitmap = nullptr;
+                phx_bo_free(device->_dev, _bo);
+                _bo = nullptr;
+                pthread_mutex_destroy(&_lock);
+                _lockInit = false;
+                return nil;
+            }
+        }
     } else {
         _bo = nullptr;
         _allocatedBytes = 0u;
@@ -5117,6 +5315,9 @@ bool phx_heap_alloc_locked(PhxMTLHeap *h,
     _freeRanges = nullptr;
     _freeCount = 0u;
     _freeCap = 0u;
+    free(_sparseTileBitmap);
+    _sparseTileBitmap = nullptr;
+    _sparseTotalTiles = 0u;
     if (_lockInit) {
         pthread_mutex_destroy(&_lock);
         _lockInit = false;
@@ -5130,6 +5331,44 @@ bool phx_heap_alloc_locked(PhxMTLHeap *h,
     }
     pthread_mutex_lock(&_lock);
     phx_heap_free_locked(self, offset, size);
+    pthread_mutex_unlock(&_lock);
+}
+
+- (uint32_t)phxAllocSparseTile
+{
+    if (_heapType != MTLHeapTypeSparse || !_sparseTileBitmap || !_lockInit) {
+        return UINT32_MAX;
+    }
+    pthread_mutex_lock(&_lock);
+    uint32_t found = UINT32_MAX;
+    for (uint32_t ti = 0u; ti < _sparseTotalTiles; ++ti) {
+        if ((_sparseTileBitmap[ti >> 3] & (1u << (ti & 7u))) == 0u) {
+            _sparseTileBitmap[ti >> 3] |= static_cast<uint8_t>(1u << (ti & 7u));
+            _usedSize += static_cast<NSUInteger>(PHX_SPARSE_TILE_BYTES);
+            found = ti;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&_lock);
+    return found;
+}
+
+- (void)phxFreeSparseTile:(uint32_t)tileIdx
+{
+    if (_heapType != MTLHeapTypeSparse || !_sparseTileBitmap || !_lockInit ||
+        tileIdx >= _sparseTotalTiles) {
+        return;
+    }
+    pthread_mutex_lock(&_lock);
+    const uint8_t bit = static_cast<uint8_t>(1u << (tileIdx & 7u));
+    if ((_sparseTileBitmap[tileIdx >> 3] & bit) != 0u) {
+        _sparseTileBitmap[tileIdx >> 3] &= static_cast<uint8_t>(~bit);
+        if (_usedSize >= static_cast<NSUInteger>(PHX_SPARSE_TILE_BYTES)) {
+            _usedSize -= static_cast<NSUInteger>(PHX_SPARSE_TILE_BYTES);
+        } else {
+            _usedSize = 0u;
+        }
+    }
     pthread_mutex_unlock(&_lock);
 }
 
@@ -5158,7 +5397,7 @@ bool phx_heap_alloc_locked(PhxMTLHeap *h,
 
 - (NSUInteger)currentAllocatedSize
 {
-    if (_heapType == MTLHeapTypePlacement) {
+    if (_heapType == MTLHeapTypePlacement || _heapType == MTLHeapTypeSparse) {
         return _size;
     }
     pthread_mutex_lock(&_lock);
@@ -5183,7 +5422,9 @@ bool phx_heap_alloc_locked(PhxMTLHeap *h,
     }
     pthread_mutex_lock(&_lock);
     NSUInteger avail = 0u;
-    if (_heapType == MTLHeapTypePlacement) {
+    if (_heapType == MTLHeapTypeSparse) {
+        avail = (_size > _usedSize) ? (_size - _usedSize) : 0u;
+    } else if (_heapType == MTLHeapTypePlacement) {
         if (_usedSize <= NSUIntegerMax - (a - 1u)) {
             const NSUInteger aligned = (_usedSize + (a - 1u)) & ~(a - 1u);
             avail = (aligned < _size) ? (_size - aligned) : 0u;
@@ -5306,7 +5547,13 @@ bool phx_heap_alloc_locked(PhxMTLHeap *h,
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
 {
-    if (!descriptor || _heapType != MTLHeapTypeAutomatic) {
+    if (!descriptor) {
+        return nil;
+    }
+    if (_heapType == MTLHeapTypeSparse) {
+        return [[PhxMTLTexture alloc] initSparseWithHeap:self descriptor:descriptor];
+    }
+    if (_heapType != MTLHeapTypeAutomatic) {
         if (phx_diag_level() >= 1) {
             phx_diag_log("heap.newTexture: nil (desc=%p type=%lu)",
                          (__bridge const void *)descriptor, (unsigned long)_heapType);
@@ -5407,6 +5654,1076 @@ bool phx_heap_alloc_locked(PhxMTLHeap *h,
                                     descriptor:descriptor];
 }
 
+- (nullable id<MTLAccelerationStructure>)newAccelerationStructureWithSize:(NSUInteger)size
+{
+    if (size == 0u || size > _size || _heapType != MTLHeapTypeAutomatic) {
+        return nil;
+    }
+    const NSUInteger align = 256u;
+    if (size > NSUIntegerMax - (align - 1u)) return nil;
+    const NSUInteger charge = (size + align - 1u) & ~(align - 1u);
+    NSUInteger off = 0u;
+    phx_bo_t *bo = nullptr;
+    NSUInteger boOff = 0u;
+    BOOL ownsBo = NO;
+    pthread_mutex_lock(&_lock);
+    const bool ok = phx_heap_alloc_locked(self, charge, align, &off, &bo, &boOff, &ownsBo);
+    pthread_mutex_unlock(&_lock);
+    if (!ok || !bo) return nil;
+    PhxMTLAccelerationStructure *as =
+        [[PhxMTLAccelerationStructure alloc] initWithHeap:self
+                                               heapOffset:off
+                                                       bo:bo
+                                                 boOffset:boOff
+                                                allocSize:charge
+                                                   ownsBo:ownsBo
+                                                     size:size];
+    if (!as) {
+        [self phxFreeRange:off size:charge];
+        if (ownsBo) phx_bo_free(_device ? _device->_dev : nullptr, bo);
+        return nil;
+    }
+    return as;
+}
+
+- (nullable id<MTLAccelerationStructure>)newAccelerationStructureWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor
+{
+    const MTLAccelerationStructureSizes sz = phx_rt_calc_sizes(descriptor);
+    return [self newAccelerationStructureWithSize:sz.accelerationStructureSize];
+}
+
+- (nullable id<MTLAccelerationStructure>)newAccelerationStructureWithSize:(NSUInteger)size
+                                                                   offset:(NSUInteger)offset
+{
+    if (size == 0u || _heapType != MTLHeapTypePlacement || !_bo ||
+        (offset & 255u) != 0u || offset > _size || size > _size - offset) {
+        return nil;
+    }
+    pthread_mutex_lock(&_lock);
+    if (offset + size > _usedSize) _usedSize = offset + size;
+    pthread_mutex_unlock(&_lock);
+    return [[PhxMTLAccelerationStructure alloc] initWithHeap:self
+                                                  heapOffset:offset
+                                                          bo:_bo
+                                                    boOffset:offset
+                                                   allocSize:0u
+                                                      ownsBo:NO
+                                                        size:size];
+}
+
+- (nullable id<MTLAccelerationStructure>)newAccelerationStructureWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor
+                                                                         offset:(NSUInteger)offset
+{
+    const MTLAccelerationStructureSizes sz = phx_rt_calc_sizes(descriptor);
+    return [self newAccelerationStructureWithSize:sz.accelerationStructureSize offset:offset];
+}
+
+- (unsigned long long)protectionOptions { return 0ull; }
+- (void)setResponsibleProcess:(int)pid { (void)pid; }
+- (kern_return_t)setOwnerWithIdentity:(task_id_token_t)identity { (void)identity; return KERN_SUCCESS; }
+- (unsigned long long)globalTraceObjectID {
+    return static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(self));
+}
+
+@end
+
+/* ==========================================================================
+ * PhxMTLIndirectCommandBuffer / PhxMTLIndirectRenderCommand / ComputeCommand
+ * (M9A — Unified CPU + GPU-Driven Indirect Command Buffers)
+ * ========================================================================== */
+static inline uint64_t phx_icb_buf_va(PhxMTLBuffer *buf, NSUInteger offset)
+{
+    if (!buf || !buf->_bo || offset >= buf->_length) return 0ull;
+    return phx_va_canonical(buf->_bo->gpu_va +
+                            static_cast<uint64_t>(buf->_boOffset) +
+                            static_cast<uint64_t>(offset));
+}
+
+static inline uint32_t phx_icb_buf_rem32(PhxMTLBuffer *buf, NSUInteger offset)
+{
+    if (!buf || offset >= buf->_length) return 0u;
+    const uint64_t rem = static_cast<uint64_t>(buf->_length - offset);
+    return (rem > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(rem);
+}
+
+@implementation PhxMTLIndirectCommandBuffer
+
+- (instancetype)initWithDevice:(PhxMTLDevice *)device
+                    descriptor:(MTLIndirectCommandBufferDescriptor *)desc
+               maxCommandCount:(NSUInteger)maxCount
+                       options:(MTLResourceOptions)options
+{
+    self = [super init];
+    if (!self) return nil;
+    if (!device || !device->_dev || !desc || maxCount == 0u || maxCount > PHX_ICB_MAX_COMMANDS) {
+        return nil;
+    }
+
+    const MTLIndirectCommandType ctype = desc.commandTypes;
+    const MTLIndirectCommandType computeMask =
+        (MTLIndirectCommandTypeConcurrentDispatch | MTLIndirectCommandTypeConcurrentDispatchThreads);
+    const bool hasCompute = (ctype & computeMask) != 0u;
+    const bool hasRender = (ctype & ~computeMask) != 0u;
+    if (hasCompute && hasRender) {
+        /* Metal spec: compute dispatch types cannot be mixed with render command types. */
+        return nil;
+    }
+
+    const uint64_t totalBytes = static_cast<uint64_t>(PHX_ICB_HEADER_BYTES) +
+                                static_cast<uint64_t>(maxCount) * static_cast<uint64_t>(PHX_ICB_SLOT_SIZE);
+    phx_bo_t *bo = nullptr;
+    /* Back with host-coherent GTT + CPU map on Phoenix UMA so GPU-encoded slots
+     * (even when caller requests StorageModePrivate) are directly readable after fence. */
+    int rc = phx_alloc_mtl_bo_for_device(device,
+                                         totalBytes,
+                                         4096ull,
+                                         MTLStorageModeShared,
+                                         0u,
+                                         /*needZero=*/true,
+                                         &bo);
+    if (rc != 0 || !bo || !bo->cpu_ptr) {
+        if (bo) phx_bo_free(device->_dev, bo);
+        return nil;
+    }
+
+    phx_icb_header_t *hdr = static_cast<phx_icb_header_t *>(bo->cpu_ptr);
+    hdr->max_cmds = static_cast<uint32_t>(maxCount);
+    hdr->command_types = static_cast<uint32_t>(ctype);
+    hdr->magic = PHX_ICB_MAGIC;
+
+    _device = device;
+    _slotBo = bo;
+    _resId = [device phxAllocResId];
+    _allocTimeoutGen = device->_gpuTimeoutGen.load(std::memory_order_acquire);
+    _size = maxCount;
+    _commandTypes = ctype;
+    _inheritPipelineState = desc.inheritPipelineState;
+    _inheritBuffers = desc.inheritBuffers;
+    _inheritDepthStencilState = YES;
+    _inheritDepthBias = YES;
+    _inheritDepthClipMode = YES;
+    _inheritCullMode = YES;
+    _inheritFrontFacingWinding = YES;
+    _inheritTriangleFillMode = YES;
+    if (@available(macOS 26.0, *)) {
+        if ([desc respondsToSelector:@selector(inheritDepthStencilState)]) {
+            _inheritDepthStencilState = desc.inheritDepthStencilState;
+        }
+        if ([desc respondsToSelector:@selector(inheritDepthBias)]) {
+            _inheritDepthBias = desc.inheritDepthBias;
+        }
+        if ([desc respondsToSelector:@selector(inheritDepthClipMode)]) {
+            _inheritDepthClipMode = desc.inheritDepthClipMode;
+        }
+        if ([desc respondsToSelector:@selector(inheritCullMode)]) {
+            _inheritCullMode = desc.inheritCullMode;
+        }
+        if ([desc respondsToSelector:@selector(inheritFrontFacingWinding)]) {
+            _inheritFrontFacingWinding = desc.inheritFrontFacingWinding;
+        }
+        if ([desc respondsToSelector:@selector(inheritTriangleFillMode)]) {
+            _inheritTriangleFillMode = desc.inheritTriangleFillMode;
+        }
+    }
+    _maxVertexBufferBindCount = desc.maxVertexBufferBindCount;
+    _maxFragmentBufferBindCount = desc.maxFragmentBufferBindCount;
+    _maxKernelBufferBindCount = desc.maxKernelBufferBindCount;
+    _maxKernelThreadgroupMemoryBindCount = 31u;
+    if ([desc respondsToSelector:@selector(maxKernelThreadgroupMemoryBindCount)]) {
+        _maxKernelThreadgroupMemoryBindCount = desc.maxKernelThreadgroupMemoryBindCount;
+    }
+    if ([desc respondsToSelector:@selector(maxObjectBufferBindCount)]) {
+        _maxObjectBufferBindCount = desc.maxObjectBufferBindCount;
+    }
+    if ([desc respondsToSelector:@selector(maxMeshBufferBindCount)]) {
+        _maxMeshBufferBindCount = desc.maxMeshBufferBindCount;
+    }
+    if ([desc respondsToSelector:@selector(maxObjectThreadgroupMemoryBindCount)]) {
+        _maxObjectThreadgroupMemoryBindCount = desc.maxObjectThreadgroupMemoryBindCount;
+    }
+    if ([desc respondsToSelector:@selector(supportRayTracing)]) {
+        _supportRayTracing = desc.supportRayTracing;
+    }
+    if ([desc respondsToSelector:@selector(supportDynamicAttributeStride)]) {
+        _supportDynamicAttributeStride = desc.supportDynamicAttributeStride;
+    }
+    _resourceOptions = options;
+    _storageMode = static_cast<MTLStorageMode>((options & MTLResourceStorageModeMask) >> MTLResourceStorageModeShift);
+    _purgeableState = MTLPurgeableStateNonVolatile;
+    return self;
+}
+
+- (void)dealloc
+{
+    if (_slotBo && _device) {
+        [_device phxRecycleOrFreeBo:_slotBo storageMode:MTLStorageModeShared timeoutGen:_allocTimeoutGen];
+        _slotBo = nullptr;
+    }
+}
+
+- (phx_icb_slot_t *)phxSlotAtIndex:(NSUInteger)index
+{
+    if (!_slotBo || !_slotBo->cpu_ptr || index >= _size) return nullptr;
+    uint8_t *base = static_cast<uint8_t *>(_slotBo->cpu_ptr) + PHX_ICB_HEADER_BYTES;
+    return reinterpret_cast<phx_icb_slot_t *>(base + index * static_cast<NSUInteger>(PHX_ICB_SLOT_SIZE));
+}
+
+- (NSUInteger)size { return _size; }
+
+- (MTLResourceID)gpuResourceID
+{
+    const uint64_t va = _slotBo ? phx_va_canonical(_slotBo->gpu_va) : 0ull;
+    return MTLResourceID{ va };
+}
+
+- (uint64_t)gpuHandle { return [self gpuResourceID]._impl; }
+
+- (void)resetWithRange:(NSRange)range
+{
+    if (!_slotBo || !_slotBo->cpu_ptr || range.location >= _size || range.length == 0u) return;
+    const NSUInteger end = (range.length > _size - range.location)
+                               ? _size
+                               : (range.location + range.length);
+    uint8_t *base = static_cast<uint8_t *>(_slotBo->cpu_ptr) + PHX_ICB_HEADER_BYTES;
+    memset(base + range.location * static_cast<NSUInteger>(PHX_ICB_SLOT_SIZE),
+           0,
+           (end - range.location) * static_cast<NSUInteger>(PHX_ICB_SLOT_SIZE));
+}
+
+- (id<MTLIndirectRenderCommand>)indirectRenderCommandAtIndex:(NSUInteger)commandIndex
+{
+    if (commandIndex >= _size) return nil;
+    return [[PhxMTLIndirectRenderCommand alloc] initWithICB:self index:commandIndex];
+}
+
+- (id<MTLIndirectComputeCommand>)indirectComputeCommandAtIndex:(NSUInteger)commandIndex
+{
+    if (commandIndex >= _size) return nil;
+    return [[PhxMTLIndirectComputeCommand alloc] initWithICB:self index:commandIndex];
+}
+
+/* MTLResource protocol */
+- (id<MTLDevice>)device { return _device; }
+- (NSString *)label { @synchronized(self) { return _label; } }
+- (void)setLabel:(NSString *)label { @synchronized(self) { _label = [label copy]; } }
+- (MTLCPUCacheMode)cpuCacheMode { return static_cast<MTLCPUCacheMode>(_resourceOptions & MTLResourceCPUCacheModeMask); }
+- (MTLStorageMode)storageMode { return _storageMode; }
+- (MTLHazardTrackingMode)hazardTrackingMode {
+    return static_cast<MTLHazardTrackingMode>(
+        (_resourceOptions & MTLResourceHazardTrackingModeMask) >> MTLResourceHazardTrackingModeShift);
+}
+- (MTLResourceOptions)resourceOptions { return _resourceOptions; }
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
+    const MTLPurgeableState prev = _purgeableState;
+    if (state != MTLPurgeableStateKeepCurrent) _purgeableState = state;
+    return prev;
+}
+- (id<MTLHeap>)heap { return nil; }
+- (NSUInteger)heapOffset { return 0u; }
+- (NSUInteger)allocatedSize { return _slotBo ? static_cast<NSUInteger>(_slotBo->size) : 0u; }
+- (void)makeAliasable {}
+- (BOOL)isAliasable { return NO; }
+- (BOOL)isComplete { return YES; }
+- (void)waitUntilComplete {}
+- (unsigned long long)protectionOptions { return 0ull; }
+- (void)setResponsibleProcess:(int)pid { (void)pid; }
+- (kern_return_t)setOwnerWithIdentity:(task_id_token_t)identity { (void)identity; return KERN_SUCCESS; }
+- (unsigned long long)globalTraceObjectID {
+    return static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(self));
+}
+
+@end
+
+@implementation PhxMTLIndirectRenderCommand
+
+- (instancetype)initWithICB:(PhxMTLIndirectCommandBuffer *)icb index:(NSUInteger)index
+{
+    self = [super init];
+    if (!self) return nil;
+    _icb = icb;
+    _index = index;
+    return self;
+}
+
+- (void)reset
+{
+    phx_icb_slot_t *s = [_icb phxSlotAtIndex:_index];
+    if (s) memset(s, 0, sizeof(*s));
+}
+
+- (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipelineState
+{
+    phx_icb_slot_t *s = [_icb phxSlotAtIndex:_index];
+    if (!s) return;
+    if (pipelineState) {
+        s->pso_id = [pipelineState gpuResourceID]._impl;
+        s->flags |= PHX_ICB_FLAG_HAS_PSO;
+    } else {
+        s->pso_id = 0ull;
+        s->flags &= ~PHX_ICB_FLAG_HAS_PSO;
+    }
+}
+
+- (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
+{
+    phx_icb_slot_t *s = [_icb phxSlotAtIndex:_index];
+    if (!s || index >= PHX_ICB_MAX_BUFS) return;
+    if (buffer && [buffer isKindOfClass:[PhxMTLBuffer class]]) {
+        PhxMTLBuffer *b = static_cast<PhxMTLBuffer *>(buffer);
+        const uint64_t va = phx_icb_buf_va(b, offset);
+        const uint32_t rem = phx_icb_buf_rem32(b, offset);
+        if (va != 0ull && rem > 0u) {
+            s->buf_va[index] = va;
+            s->buf_size[index] = rem;
+            s->buf_mask |= (1u << index);
+            return;
+        }
+    }
+    s->buf_va[index] = 0ull;
+    s->buf_size[index] = 0u;
+    s->buf_mask &= ~(1u << index);
+}
+
+- (void)setVertexBuffer:(id<MTLBuffer>)buffer
+                 offset:(NSUInteger)offset
+        attributeStride:(NSUInteger)stride
+                atIndex:(NSUInteger)index
+{
+    [self setVertexBuffer:buffer offset:offset atIndex:index];
+    phx_icb_slot_t *s = [_icb phxSlotAtIndex:_index];
+    if (!s || index >= PHX_ICB_MAX_BUFS) return;
+    if (stride != MTLAttributeStrideStatic && stride <= UINT32_MAX) {
+        s->buf_stride[index] = static_cast<uint32_t>(stride);
+        s->stride_mask |= (1u << index);
+    } else {
+        s->buf_stride[index] = PHX_ICB_STRIDE_UNSET;
+        s->stride_mask &= ~(1u << index);
+    }
+}
+
+- (void)setFragmentBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
+{
+    phx_icb_slot_t *s = [_icb phxSlotAtIndex:_index];
+    if (!s || index >= PHX_ICB_MAX_BUFS) return;
+    if (buffer && [buffer isKindOfClass:[PhxMTLBuffer class]]) {
+        PhxMTLBuffer *b = static_cast<PhxMTLBuffer *>(buffer);
+        const uint64_t va = phx_icb_buf_va(b, offset);
+        const uint32_t rem = phx_icb_buf_rem32(b, offset);
+        if (va != 0ull && rem > 0u) {
+            s->stage2.fs_buf_va[index] = va;
+            s->fs_buf_size[index] = rem;
+            s->fs_or_tg_mask |= (1u << index);
+            return;
+        }
+    }
+    s->stage2.fs_buf_va[index] = 0ull;
+    s->fs_buf_size[index] = 0u;
+    s->fs_or_tg_mask &= ~(1u << index);
+}
+
+- (void)drawPrimitives:(MTLPrimitiveType)primitiveType
+           vertexStart:(NSUInteger)vertexStart
+           vertexCount:(NSUInteger)vertexCount
+         instanceCount:(NSUInteger)instanceCount
+          baseInstance:(NSUInteger)baseInstance
+{
+    phx_icb_slot_t *s = [_icb phxSlotAtIndex:_index];
+    if (!s) return;
+    s->cmd_type = PHX_ICB_CMD_DRAW;
+    s->prim_type = static_cast<uint32_t>(primitiveType);
+    s->count_or_gx = static_cast<uint32_t>(vertexCount);
+    s->start_or_gy = static_cast<uint32_t>(vertexStart);
+    s->inst_or_gz = static_cast<uint32_t>(instanceCount);
+    s->base_inst_or_tx = static_cast<uint32_t>(baseInstance);
+    s->index_buf_va = 0ull;
+    s->index_max_count = 0u;
+    s->flags &= ~PHX_ICB_FLAG_INDEX_U32;
+}
+
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
+                   indexCount:(NSUInteger)indexCount
+                    indexType:(MTLIndexType)indexType
+                  indexBuffer:(id<MTLBuffer>)indexBuffer
+            indexBufferOffset:(NSUInteger)indexBufferOffset
+                instanceCount:(NSUInteger)instanceCount
+                   baseVertex:(NSInteger)baseVertex
+                 baseInstance:(NSUInteger)baseInstance
+{
+    phx_icb_slot_t *s = [_icb phxSlotAtIndex:_index];
+    if (!s) return;
+    PhxMTLBuffer *ib = [indexBuffer isKindOfClass:[PhxMTLBuffer class]]
+                           ? static_cast<PhxMTLBuffer *>(indexBuffer)
+                           : nil;
+    const bool isU32 = (indexType == MTLIndexTypeUInt32);
+    const uint64_t idxSz = isU32 ? 4ull : 2ull;
+    s->cmd_type = PHX_ICB_CMD_DRAW_INDEXED;
+    s->prim_type = static_cast<uint32_t>(primitiveType);
+    s->count_or_gx = static_cast<uint32_t>(indexCount);
+    s->start_or_gy = static_cast<uint32_t>(static_cast<int32_t>(baseVertex));
+    s->inst_or_gz = static_cast<uint32_t>(instanceCount);
+    s->base_inst_or_tx = static_cast<uint32_t>(baseInstance);
+    s->index_buf_va = phx_icb_buf_va(ib, indexBufferOffset);
+    if (ib && indexBufferOffset <= ib->_length) {
+        const uint64_t mc = (static_cast<uint64_t>(ib->_length) - indexBufferOffset) / idxSz;
+        s->index_max_count = (mc > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(mc);
+    } else {
+        s->index_max_count = 0u;
+    }
+    if (isU32) s->flags |= PHX_ICB_FLAG_INDEX_U32;
+    else       s->flags &= ~PHX_ICB_FLAG_INDEX_U32;
+}
+
+- (void)drawPatches:(NSUInteger)numberOfPatchControlPoints
+         patchStart:(NSUInteger)patchStart
+         patchCount:(NSUInteger)patchCount
+   patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer
+patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
+      instanceCount:(NSUInteger)instanceCount
+       baseInstance:(NSUInteger)baseInstance
+tessellationFactorBuffer:(id<MTLBuffer>)buffer
+tessellationFactorBufferOffset:(NSUInteger)offset
+tessellationFactorBufferInstanceStride:(NSUInteger)instanceStride
+{
+    phx_icb_slot_t *s = [_icb phxSlotAtIndex:_index];
+    if (!s) return;
+    PhxMTLBuffer *tfb = [buffer isKindOfClass:[PhxMTLBuffer class]] ? static_cast<PhxMTLBuffer *>(buffer) : nil;
+    PhxMTLBuffer *pib = [patchIndexBuffer isKindOfClass:[PhxMTLBuffer class]] ? static_cast<PhxMTLBuffer *>(patchIndexBuffer) : nil;
+    s->cmd_type = PHX_ICB_CMD_DRAW_PATCHES;
+    s->prim_type = static_cast<uint32_t>(numberOfPatchControlPoints);
+    s->count_or_gx = static_cast<uint32_t>(patchCount);
+    s->start_or_gy = static_cast<uint32_t>(patchStart);
+    s->inst_or_gz = static_cast<uint32_t>(instanceCount);
+    s->base_inst_or_tx = static_cast<uint32_t>(baseInstance);
+    s->extra_a = static_cast<uint32_t>(instanceStride);
+    s->extra_va = phx_icb_buf_va(tfb, offset);
+    s->index_buf_va = phx_icb_buf_va(pib, patchIndexBufferOffset);
+}
+
+- (void)drawIndexedPatches:(NSUInteger)numberOfPatchControlPoints
+                patchStart:(NSUInteger)patchStart
+                patchCount:(NSUInteger)patchCount
+          patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer
+    patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
+   controlPointIndexBuffer:(id<MTLBuffer>)controlPointIndexBuffer
+controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
+             instanceCount:(NSUInteger)instanceCount
+              baseInstance:(NSUInteger)baseInstance
+  tessellationFactorBuffer:(id<MTLBuffer>)buffer
+tessellationFactorBufferOffset:(NSUInteger)offset
+tessellationFactorBufferInstanceStride:(NSUInteger)instanceStride
+{
+    phx_icb_slot_t *s = [_icb phxSlotAtIndex:_index];
+    if (!s) return;
+    PhxMTLBuffer *tfb = [buffer isKindOfClass:[PhxMTLBuffer class]] ? static_cast<PhxMTLBuffer *>(buffer) : nil;
+    PhxMTLBuffer *cpib = [controlPointIndexBuffer isKindOfClass:[PhxMTLBuffer class]] ? static_cast<PhxMTLBuffer *>(controlPointIndexBuffer) : nil;
+    (void)patchIndexBuffer; (void)patchIndexBufferOffset;
+    s->cmd_type = PHX_ICB_CMD_DRAW_IDX_PATCHES;
+    s->prim_type = static_cast<uint32_t>(numberOfPatchControlPoints);
+    s->count_or_gx = static_cast<uint32_t>(patchCount);
+    s->start_or_gy = static_cast<uint32_t>(patchStart);
+    s->inst_or_gz = static_cast<uint32_t>(instanceCount);
+    s->base_inst_or_tx = static_cast<uint32_t>(baseInstance);
+    s->extra_a = static_cast<uint32_t>(instanceStride);
+    s->extra_va = phx_icb_buf_va(tfb, offset);
+    s->index_buf_va = phx_icb_buf_va(cpib, controlPointIndexBufferOffset);
+}
+
+- (void)setObjectThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index { (void)length; (void)index; }
+- (void)setObjectBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    [self setVertexBuffer:buffer offset:offset atIndex:index];
+}
+- (void)setMeshBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    [self setVertexBuffer:buffer offset:offset atIndex:index];
+}
+- (void)drawMeshThreadgroups:(MTLSize)threadgroupsPerGrid
+ threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup
+   threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup
+{
+    phx_icb_slot_t *s = [_icb phxSlotAtIndex:_index];
+    if (!s) return;
+    (void)threadsPerObjectThreadgroup;
+    s->cmd_type = PHX_ICB_CMD_DRAW_MESH_TG;
+    s->count_or_gx = static_cast<uint32_t>(threadgroupsPerGrid.width);
+    s->start_or_gy = static_cast<uint32_t>(threadgroupsPerGrid.height);
+    s->inst_or_gz = static_cast<uint32_t>(threadgroupsPerGrid.depth);
+    s->base_inst_or_tx = static_cast<uint32_t>(threadsPerMeshThreadgroup.width);
+    s->ty = static_cast<uint32_t>(threadsPerMeshThreadgroup.height);
+    s->tz = static_cast<uint32_t>(threadsPerMeshThreadgroup.depth);
+}
+- (void)drawMeshThreads:(MTLSize)threadsPerGrid
+threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup
+threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup
+{
+    phx_icb_slot_t *s = [_icb phxSlotAtIndex:_index];
+    if (!s) return;
+    (void)threadsPerObjectThreadgroup;
+    s->cmd_type = PHX_ICB_CMD_DRAW_MESH_TH;
+    s->count_or_gx = static_cast<uint32_t>(threadsPerGrid.width);
+    s->start_or_gy = static_cast<uint32_t>(threadsPerGrid.height);
+    s->inst_or_gz = static_cast<uint32_t>(threadsPerGrid.depth);
+    s->base_inst_or_tx = static_cast<uint32_t>(threadsPerMeshThreadgroup.width);
+    s->ty = static_cast<uint32_t>(threadsPerMeshThreadgroup.height);
+    s->tz = static_cast<uint32_t>(threadsPerMeshThreadgroup.depth);
+}
+
+- (void)setBarrier
+{
+    phx_icb_slot_t *s = [_icb phxSlotAtIndex:_index];
+    if (s) s->flags |= PHX_ICB_FLAG_BARRIER;
+}
+
+- (void)clearBarrier
+{
+    phx_icb_slot_t *s = [_icb phxSlotAtIndex:_index];
+    if (s) s->flags &= ~PHX_ICB_FLAG_BARRIER;
+}
+
+- (void)setDepthStencilState:(id<MTLDepthStencilState>)depthStencilState
+{
+    phx_icb_slot_t *s = [_icb phxSlotAtIndex:_index];
+    if (!s) return;
+    if (depthStencilState && [depthStencilState isKindOfClass:[PhxMTLDepthStencilState class]]) {
+        s->dss_id = static_cast<PhxMTLDepthStencilState *>(depthStencilState)->_gpuHandle;
+        s->flags |= PHX_ICB_FLAG_HAS_DSS;
+    } else {
+        s->dss_id = 0ull;
+        s->flags &= ~PHX_ICB_FLAG_HAS_DSS;
+    }
+}
+
+- (void)setDepthBias:(float)depthBias slopeScale:(float)slopeScale clamp:(float)clamp
+{
+    phx_icb_slot_t *s = [_icb phxSlotAtIndex:_index];
+    if (!s) return;
+    s->depth_bias = depthBias;
+    s->depth_bias_slope = slopeScale;
+    s->depth_bias_clamp = clamp;
+    s->flags |= PHX_ICB_FLAG_HAS_DEPTH_BIAS;
+}
+
+- (void)setDepthClipMode:(MTLDepthClipMode)depthClipMode
+{
+    phx_icb_slot_t *s = [_icb phxSlotAtIndex:_index];
+    if (!s) return;
+    s->depth_clip_mode = static_cast<uint32_t>(depthClipMode);
+    s->flags |= PHX_ICB_FLAG_HAS_DEPTH_CLIP;
+}
+
+- (void)setCullMode:(MTLCullMode)cullMode
+{
+    phx_icb_slot_t *s = [_icb phxSlotAtIndex:_index];
+    if (!s) return;
+    s->cull_mode = static_cast<uint32_t>(cullMode);
+    s->flags |= PHX_ICB_FLAG_HAS_CULL;
+}
+
+- (void)setFrontFacingWinding:(MTLWinding)frontFacingWinding
+{
+    phx_icb_slot_t *s = [_icb phxSlotAtIndex:_index];
+    if (!s) return;
+    s->front_winding = static_cast<uint32_t>(frontFacingWinding);
+    s->flags |= PHX_ICB_FLAG_HAS_WINDING;
+}
+
+- (void)setTriangleFillMode:(MTLTriangleFillMode)fillMode
+{
+    phx_icb_slot_t *s = [_icb phxSlotAtIndex:_index];
+    if (!s) return;
+    s->fill_mode = static_cast<uint32_t>(fillMode);
+    s->flags |= PHX_ICB_FLAG_HAS_FILL;
+}
+
+@end
+
+@implementation PhxMTLIndirectComputeCommand
+
+- (instancetype)initWithICB:(PhxMTLIndirectCommandBuffer *)icb index:(NSUInteger)index
+{
+    self = [super init];
+    if (!self) return nil;
+    _icb = icb;
+    _index = index;
+    return self;
+}
+
+- (void)reset
+{
+    phx_icb_slot_t *s = [_icb phxSlotAtIndex:_index];
+    if (s) memset(s, 0, sizeof(*s));
+}
+
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)pipelineState
+{
+    phx_icb_slot_t *s = [_icb phxSlotAtIndex:_index];
+    if (!s) return;
+    if (pipelineState) {
+        s->pso_id = [pipelineState gpuResourceID]._impl;
+        s->flags |= PHX_ICB_FLAG_HAS_PSO;
+    } else {
+        s->pso_id = 0ull;
+        s->flags &= ~PHX_ICB_FLAG_HAS_PSO;
+    }
+}
+
+- (void)setKernelBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
+{
+    phx_icb_slot_t *s = [_icb phxSlotAtIndex:_index];
+    if (!s || index >= PHX_ICB_MAX_BUFS) return;
+    if (buffer && [buffer isKindOfClass:[PhxMTLBuffer class]]) {
+        PhxMTLBuffer *b = static_cast<PhxMTLBuffer *>(buffer);
+        const uint64_t va = phx_icb_buf_va(b, offset);
+        const uint32_t rem = phx_icb_buf_rem32(b, offset);
+        if (va != 0ull && rem > 0u) {
+            s->buf_va[index] = va;
+            s->buf_size[index] = rem;
+            s->buf_mask |= (1u << index);
+            return;
+        }
+    }
+    s->buf_va[index] = 0ull;
+    s->buf_size[index] = 0u;
+    s->buf_mask &= ~(1u << index);
+}
+
+- (void)setKernelBuffer:(id<MTLBuffer>)buffer
+                 offset:(NSUInteger)offset
+        attributeStride:(NSUInteger)stride
+                atIndex:(NSUInteger)index
+{
+    [self setKernelBuffer:buffer offset:offset atIndex:index];
+    phx_icb_slot_t *s = [_icb phxSlotAtIndex:_index];
+    if (!s || index >= PHX_ICB_MAX_BUFS) return;
+    if (stride != MTLAttributeStrideStatic && stride <= UINT32_MAX) {
+        s->buf_stride[index] = static_cast<uint32_t>(stride);
+        s->stride_mask |= (1u << index);
+    } else {
+        s->buf_stride[index] = PHX_ICB_STRIDE_UNSET;
+        s->stride_mask &= ~(1u << index);
+    }
+}
+
+- (void)concurrentDispatchThreadgroups:(MTLSize)threadgroupsPerGrid
+                 threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup
+{
+    phx_icb_slot_t *s = [_icb phxSlotAtIndex:_index];
+    if (!s) return;
+    s->cmd_type = PHX_ICB_CMD_DISPATCH_TG;
+    s->count_or_gx = static_cast<uint32_t>(threadgroupsPerGrid.width);
+    s->start_or_gy = static_cast<uint32_t>(threadgroupsPerGrid.height);
+    s->inst_or_gz = static_cast<uint32_t>(threadgroupsPerGrid.depth);
+    s->base_inst_or_tx = static_cast<uint32_t>(threadsPerThreadgroup.width);
+    s->ty = static_cast<uint32_t>(threadsPerThreadgroup.height);
+    s->tz = static_cast<uint32_t>(threadsPerThreadgroup.depth);
+}
+
+- (void)concurrentDispatchThreads:(MTLSize)threadsPerGrid
+            threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup
+{
+    phx_icb_slot_t *s = [_icb phxSlotAtIndex:_index];
+    if (!s) return;
+    s->cmd_type = PHX_ICB_CMD_DISPATCH_THREADS;
+    s->count_or_gx = static_cast<uint32_t>(threadsPerGrid.width);
+    s->start_or_gy = static_cast<uint32_t>(threadsPerGrid.height);
+    s->inst_or_gz = static_cast<uint32_t>(threadsPerGrid.depth);
+    s->base_inst_or_tx = static_cast<uint32_t>(threadsPerThreadgroup.width);
+    s->ty = static_cast<uint32_t>(threadsPerThreadgroup.height);
+    s->tz = static_cast<uint32_t>(threadsPerThreadgroup.depth);
+}
+
+- (void)setBarrier
+{
+    phx_icb_slot_t *s = [_icb phxSlotAtIndex:_index];
+    if (s) s->flags |= PHX_ICB_FLAG_BARRIER;
+}
+
+- (void)clearBarrier
+{
+    phx_icb_slot_t *s = [_icb phxSlotAtIndex:_index];
+    if (s) s->flags &= ~PHX_ICB_FLAG_BARRIER;
+}
+
+- (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height { (void)width; (void)height; }
+
+- (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index
+{
+    phx_icb_slot_t *s = [_icb phxSlotAtIndex:_index];
+    if (!s || index >= PHX_ICB_MAX_TG_MEM) return;
+    s->stage2.compute.tg_mem_len[index] = static_cast<uint32_t>(length);
+    s->fs_or_tg_mask |= (1u << index);
+}
+
+- (void)setStageInRegion:(MTLRegion)region
+{
+    phx_icb_slot_t *s = [_icb phxSlotAtIndex:_index];
+    if (!s) return;
+    s->stage2.compute.stage_in_origin[0] = static_cast<uint32_t>(region.origin.x);
+    s->stage2.compute.stage_in_origin[1] = static_cast<uint32_t>(region.origin.y);
+    s->stage2.compute.stage_in_origin[2] = static_cast<uint32_t>(region.origin.z);
+    s->stage2.compute.stage_in_size[0] = static_cast<uint32_t>(region.size.width);
+    s->stage2.compute.stage_in_size[1] = static_cast<uint32_t>(region.size.height);
+    s->stage2.compute.stage_in_size[2] = static_cast<uint32_t>(region.size.depth);
+    s->flags |= PHX_ICB_FLAG_HAS_STAGE_IN;
+}
+
+@end
+
+/* ==========================================================================
+ * M9E: Hardware Ray Tracing Objects
+ *   - phx_rt_calc_sizes
+ *   - PhxMTLFunctionHandle
+ *   - PhxMTLAccelerationStructure
+ *   - PhxMTLIntersectionFunctionTable
+ * ========================================================================== */
+MTLAccelerationStructureSizes phx_rt_calc_sizes(MTLAccelerationStructureDescriptor *desc)
+{
+    MTLAccelerationStructureSizes out{};
+    uint64_t leafCount = 0ull;
+    uint64_t leafStride = PHX_BVH_TRI_BYTES;
+
+    if (desc && [desc isKindOfClass:[MTLPrimitiveAccelerationStructureDescriptor class]]) {
+        MTLPrimitiveAccelerationStructureDescriptor *pd =
+            static_cast<MTLPrimitiveAccelerationStructureDescriptor *>(desc);
+        for (MTLAccelerationStructureGeometryDescriptor *gd in pd.geometryDescriptors) {
+            uint64_t add = 0ull;
+            if ([gd isKindOfClass:[MTLAccelerationStructureTriangleGeometryDescriptor class]]) {
+                add = static_cast<uint64_t>(
+                    static_cast<MTLAccelerationStructureTriangleGeometryDescriptor *>(gd).triangleCount);
+            } else if ([gd isKindOfClass:[MTLAccelerationStructureBoundingBoxGeometryDescriptor class]]) {
+                add = static_cast<uint64_t>(
+                    static_cast<MTLAccelerationStructureBoundingBoxGeometryDescriptor *>(gd).boundingBoxCount);
+            }
+            if (add > static_cast<uint64_t>(PHX_BVH_MAX_LEAVES) ||
+                leafCount > static_cast<uint64_t>(PHX_BVH_MAX_LEAVES) - add) {
+                leafCount = static_cast<uint64_t>(PHX_BVH_MAX_LEAVES);
+                break;
+            }
+            leafCount += add;
+        }
+        leafStride = PHX_BVH_TRI_BYTES;
+    } else if (desc && [desc isKindOfClass:[MTLInstanceAccelerationStructureDescriptor class]]) {
+        MTLInstanceAccelerationStructureDescriptor *id_desc =
+            static_cast<MTLInstanceAccelerationStructureDescriptor *>(desc);
+        leafCount = std::min<uint64_t>(static_cast<uint64_t>(id_desc.instanceCount),
+                                       static_cast<uint64_t>(PHX_BVH_MAX_LEAVES));
+        leafStride = PHX_BVH_INST_BYTES;
+    } else if (desc && [desc isKindOfClass:[MTLIndirectInstanceAccelerationStructureDescriptor class]]) {
+        MTLIndirectInstanceAccelerationStructureDescriptor *iid =
+            static_cast<MTLIndirectInstanceAccelerationStructureDescriptor *>(desc);
+        leafCount = std::min<uint64_t>(static_cast<uint64_t>(iid.maxInstanceCount),
+                                       static_cast<uint64_t>(PHX_BVH_MAX_LEAVES));
+        leafStride = PHX_BVH_INST_BYTES;
+    }
+
+    const uint32_t boxCount = phx_bvh4_box_count(static_cast<uint32_t>(leafCount));
+    uint64_t asBytes = static_cast<uint64_t>(PHX_BVH_HEADER_BYTES) +
+                       static_cast<uint64_t>(boxCount) * static_cast<uint64_t>(PHX_BVH_BOX32_BYTES) +
+                       leafCount * leafStride;
+    asBytes = (asBytes + 255ull) & ~255ull;
+    if (asBytes < 4096ull) asBytes = 4096ull;
+
+    uint64_t paddedN = (leafCount > 0ull) ? leafCount : 1ull;
+    if (leafCount > 4ull && leafCount <= 16384ull) {
+        uint64_t p2 = 1ull;
+        while (p2 < leafCount) p2 <<= 1u;
+        paddedN = p2;
+    }
+    const uint64_t pingBytes = ((paddedN * sizeof(PhxBvhBuildPrim)) + 63ull) & ~63ull;
+    const uint64_t pongCount = (paddedN + 3ull) >> 2u;
+    const uint64_t pongBytes = (((pongCount ? pongCount : 1ull) * sizeof(PhxBvhBuildPrim)) + 63ull) & ~63ull;
+    uint64_t scratchBytes = 64ull + pingBytes + pongBytes + 256ull;
+    scratchBytes = (scratchBytes + 255ull) & ~255ull;
+    if (scratchBytes < 4096ull) scratchBytes = 4096ull;
+
+    out.accelerationStructureSize = static_cast<NSUInteger>(asBytes);
+    out.buildScratchBufferSize = static_cast<NSUInteger>(scratchBytes);
+    out.refitScratchBufferSize = static_cast<NSUInteger>(scratchBytes);
+    return out;
+}
+
+@implementation PhxMTLFunctionHandle
+
+- (instancetype)initWithDevice:(PhxMTLDevice *)device
+                          name:(NSString *)name
+                  functionType:(MTLFunctionType)functionType
+                         index:(uint32_t)index
+{
+    self = [super init];
+    if (!self) return nil;
+    _device = device;
+    _name = [name copy];
+    _functionType = functionType;
+    _index = index;
+    return self;
+}
+
+- (MTLFunctionType)functionType { return _functionType; }
+- (NSString *)name { return _name; }
+- (id<MTLDevice>)device { return _device; }
+
+@end
+
+@implementation PhxMTLAccelerationStructure
+
+- (instancetype)initWithDevice:(PhxMTLDevice *)device size:(NSUInteger)size
+{
+    self = [super init];
+    if (!self) return nil;
+    if (!device || !device->_dev || size == 0u || size > [device maxBufferLength]) return nil;
+
+    const uint64_t allocBytes = (static_cast<uint64_t>(size) + 4095ull) & ~4095ull;
+    phx_bo_t *bo = nullptr;
+    const int rc = phx_alloc_mtl_bo_for_device(device,
+                                               allocBytes,
+                                               4096ull,
+                                               MTLStorageModeShared,
+                                               0u,
+                                               /*needZero=*/true,
+                                               &bo);
+    if (rc != 0 || !bo) {
+        if (bo) phx_bo_free(device->_dev, bo);
+        return nil;
+    }
+    if (bo->cpu_ptr) {
+        PhxAccelStructHeader *hdr = static_cast<PhxAccelStructHeader *>(bo->cpu_ptr);
+        hdr->magic = PHX_BVH_MAGIC;
+        hdr->bvh_offset = PHX_BVH_HEADER_BYTES;
+        hdr->root_node_id = PHX_BVH_INVALID_NODE;
+        hdr->compacted_size = PHX_BVH_HEADER_BYTES;
+    }
+    _device = device;
+    _bo = bo;
+    _boOffset = 0u;
+    _size = size;
+    _ownsBo = YES;
+    _resId = [device phxAllocResId];
+    _allocTimeoutGen = device->_gpuTimeoutGen.load(std::memory_order_relaxed);
+    _purgeableState = MTLPurgeableStateNonVolatile;
+    return self;
+}
+
+- (instancetype)initWithHeap:(PhxMTLHeap *)heap
+                  heapOffset:(NSUInteger)heapOffset
+                          bo:(phx_bo_t *)bo
+                    boOffset:(NSUInteger)boOffset
+                   allocSize:(NSUInteger)allocSize
+                      ownsBo:(BOOL)ownsBo
+                        size:(NSUInteger)size
+{
+    self = [super init];
+    if (!self) return nil;
+    if (!heap || !heap->_device || !bo || size == 0u) return nil;
+    _device = heap->_device;
+    _heap = heap;
+    _heapOffset = heapOffset;
+    _heapAllocSize = allocSize;
+    _bo = bo;
+    _boOffset = boOffset;
+    _ownsBo = ownsBo;
+    _size = size;
+    _resId = [_device phxAllocResId];
+    _allocTimeoutGen = _device->_gpuTimeoutGen.load(std::memory_order_relaxed);
+    _purgeableState = MTLPurgeableStateNonVolatile;
+    return self;
+}
+
+- (void)dealloc
+{
+    if (_heap) {
+        if (_heapAllocSize > 0u) {
+            [_heap phxFreeRange:_heapOffset size:_heapAllocSize];
+        }
+        if (_ownsBo && _bo && _device) {
+            phx_bo_free(_device->_dev, _bo);
+        }
+        _bo = nullptr;
+    } else if (_ownsBo && _bo && _device) {
+        [_device phxRecycleOrFreeBo:_bo storageMode:MTLStorageModeShared timeoutGen:_allocTimeoutGen];
+        _bo = nullptr;
+    }
+}
+
+- (uint64_t)phxGpuVA
+{
+    if (!_bo) return 0ull;
+    return phx_va_canonical(_bo->gpu_va + static_cast<uint64_t>(_boOffset));
+}
+
+- (NSUInteger)size { return _size; }
+- (MTLResourceID)gpuResourceID { return MTLResourceID{ [self phxGpuVA] }; }
+- (uint64_t)gpuHandle { return [self phxGpuVA]; }
+
+/* MTLResource protocol */
+- (id<MTLDevice>)device { return _device; }
+- (NSString *)label { @synchronized(self) { return _label; } }
+- (void)setLabel:(NSString *)label { @synchronized(self) { _label = [label copy]; } }
+- (MTLCPUCacheMode)cpuCacheMode { return MTLCPUCacheModeDefaultCache; }
+- (MTLStorageMode)storageMode { return _heap ? _heap->_storageMode : MTLStorageModePrivate; }
+- (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeDefault; }
+- (MTLResourceOptions)resourceOptions { return MTLResourceStorageModePrivate; }
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
+    const MTLPurgeableState prev = _purgeableState;
+    if (state != MTLPurgeableStateKeepCurrent) _purgeableState = state;
+    return prev;
+}
+- (id<MTLHeap>)heap { return _heap; }
+- (NSUInteger)heapOffset { return _heapOffset; }
+- (NSUInteger)allocatedSize { return _bo ? static_cast<NSUInteger>(_size) : 0u; }
+- (void)makeAliasable {}
+- (BOOL)isAliasable { return NO; }
+- (BOOL)isComplete { return YES; }
+- (unsigned long long)protectionOptions { return 0ull; }
+- (void)setResponsibleProcess:(int)pid { (void)pid; }
+- (kern_return_t)setOwnerWithIdentity:(task_id_token_t)identity { (void)identity; return KERN_SUCCESS; }
+- (unsigned long long)globalTraceObjectID {
+    return static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(self));
+}
+
+@end
+
+@implementation PhxMTLIntersectionFunctionTable
+
+- (instancetype)initWithDevice:(PhxMTLDevice *)device
+                    descriptor:(MTLIntersectionFunctionTableDescriptor *)desc
+{
+    self = [super init];
+    if (!self) return nil;
+    if (!device || !device->_dev) return nil;
+
+    const NSUInteger cnt = (desc && desc.functionCount > 0u) ? desc.functionCount : 1u;
+    if (cnt > 65536u) return nil;
+    const uint64_t bytes = ((16ull + static_cast<uint64_t>(cnt) * 4ull) + 4095ull) & ~4095ull;
+    phx_bo_t *bo = nullptr;
+    const int rc = phx_alloc_mtl_bo_for_device(device,
+                                               bytes,
+                                               4096ull,
+                                               MTLStorageModeShared,
+                                               0u,
+                                               /*needZero=*/true,
+                                               &bo);
+    if (rc != 0 || !bo || !bo->cpu_ptr) {
+        if (bo) phx_bo_free(device->_dev, bo);
+        return nil;
+    }
+    uint32_t *hdr = static_cast<uint32_t *>(bo->cpu_ptr);
+    hdr[0] = static_cast<uint32_t>(cnt);
+
+    _device = device;
+    _bo = bo;
+    _functionCount = cnt;
+    _resId = [device phxAllocResId];
+    _allocTimeoutGen = device->_gpuTimeoutGen.load(std::memory_order_relaxed);
+    _purgeableState = MTLPurgeableStateNonVolatile;
+    return self;
+}
+
+- (void)dealloc
+{
+    if (_bo && _device) {
+        [_device phxRecycleOrFreeBo:_bo storageMode:MTLStorageModeShared timeoutGen:_allocTimeoutGen];
+        _bo = nullptr;
+    }
+}
+
+- (uint64_t)phxGpuVA
+{
+    return _bo ? phx_va_canonical(_bo->gpu_va) : 0ull;
+}
+
+- (MTLResourceID)gpuResourceID { return MTLResourceID{ [self phxGpuVA] }; }
+- (uint64_t)gpuHandle { return [self phxGpuVA]; }
+
+- (void)setBuffer:(nullable id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
+{
+    (void)buffer; (void)offset; (void)index;
+}
+
+- (void)setBuffers:(const id<MTLBuffer> __nullable [__nonnull])buffers
+           offsets:(const NSUInteger [__nonnull])offsets
+         withRange:(NSRange)range
+{
+    (void)buffers; (void)offsets; (void)range;
+}
+
+- (void)setFunction:(nullable id<MTLFunctionHandle>)function atIndex:(NSUInteger)index
+{
+    if (!_bo || !_bo->cpu_ptr || index >= _functionCount) return;
+    uint32_t *entries = static_cast<uint32_t *>(_bo->cpu_ptr) + 4u;
+    entries[index] = function ? 1u : 0u;
+}
+
+- (void)setFunctions:(const id<MTLFunctionHandle> __nullable [__nonnull])functions
+           withRange:(NSRange)range
+{
+    if (!functions || range.location >= _functionCount) return;
+    const NSUInteger n = std::min<NSUInteger>(range.length, _functionCount - range.location);
+    for (NSUInteger i = 0u; i < n; ++i) {
+        [self setFunction:functions[i] atIndex:(range.location + i)];
+    }
+}
+
+- (void)setOpaqueTriangleIntersectionFunctionWithSignature:(MTLIntersectionFunctionSignature)signature
+                                                   atIndex:(NSUInteger)index
+{
+    (void)signature;
+    if (!_bo || !_bo->cpu_ptr || index >= _functionCount) return;
+    uint32_t *entries = static_cast<uint32_t *>(_bo->cpu_ptr) + 4u;
+    entries[index] = 1u;
+}
+
+- (void)setOpaqueTriangleIntersectionFunctionWithSignature:(MTLIntersectionFunctionSignature)signature
+                                                 withRange:(NSRange)range
+{
+    if (range.location >= _functionCount) return;
+    const NSUInteger n = std::min<NSUInteger>(range.length, _functionCount - range.location);
+    for (NSUInteger i = 0u; i < n; ++i) {
+        [self setOpaqueTriangleIntersectionFunctionWithSignature:signature
+                                                         atIndex:(range.location + i)];
+    }
+}
+
+- (void)setOpaqueCurveIntersectionFunctionWithSignature:(MTLIntersectionFunctionSignature)signature
+                                                atIndex:(NSUInteger)index
+{
+    (void)signature; (void)index;
+}
+
+- (void)setOpaqueCurveIntersectionFunctionWithSignature:(MTLIntersectionFunctionSignature)signature
+                                              withRange:(NSRange)range
+{
+    (void)signature; (void)range;
+}
+
+- (void)setVisibleFunctionTable:(nullable id<MTLVisibleFunctionTable>)functionTable
+                  atBufferIndex:(NSUInteger)bufferIndex
+{
+    (void)functionTable; (void)bufferIndex;
+}
+
+- (void)setVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __nullable [__nonnull])functionTables
+                 withBufferRange:(NSRange)bufferRange
+{
+    (void)functionTables; (void)bufferRange;
+}
+
+/* MTLResource protocol */
+- (id<MTLDevice>)device { return _device; }
+- (NSString *)label { @synchronized(self) { return _label; } }
+- (void)setLabel:(NSString *)label { @synchronized(self) { _label = [label copy]; } }
+- (MTLCPUCacheMode)cpuCacheMode { return MTLCPUCacheModeDefaultCache; }
+- (MTLStorageMode)storageMode { return MTLStorageModePrivate; }
+- (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeDefault; }
+- (MTLResourceOptions)resourceOptions { return MTLResourceStorageModePrivate; }
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
+    const MTLPurgeableState prev = _purgeableState;
+    if (state != MTLPurgeableStateKeepCurrent) _purgeableState = state;
+    return prev;
+}
+- (id<MTLHeap>)heap { return nil; }
+- (NSUInteger)heapOffset { return 0u; }
+- (NSUInteger)allocatedSize { return _bo ? static_cast<NSUInteger>(_bo->size) : 0u; }
+- (void)makeAliasable {}
+- (BOOL)isAliasable { return NO; }
+- (BOOL)isComplete { return YES; }
 - (unsigned long long)protectionOptions { return 0ull; }
 - (void)setResponsibleProcess:(int)pid { (void)pid; }
 - (kern_return_t)setOwnerWithIdentity:(task_id_token_t)identity { (void)identity; return KERN_SUCCESS; }

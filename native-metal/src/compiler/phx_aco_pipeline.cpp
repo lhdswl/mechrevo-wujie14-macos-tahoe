@@ -64,12 +64,13 @@ static_assert(sizeof(nir_instr_type) == 1, "ENUM_PACKED mismatch with Mesa libni
 
 namespace {
 
-constexpr const char *kCompilerRev = "phx-aco-mesa-85fda3b3-gfx1103-v25";
+constexpr const char *kCompilerRev = "phx-aco-mesa-85fda3b3-gfx1103-v29";
 constexpr uint32_t kGfx11PrefetchDist    = 3u;    /* Mesa ac_gpu_info.c:1635 (GFX11) */
 constexpr uint32_t kBufSizeTableOff      = 256u;  /*  32 * 8 bytes */
 constexpr uint32_t kTexSrdTableOff       = 512u;  /* 128 * 32 bytes */
 constexpr uint32_t kSampSrdTableOff      = 4608u; /*  16 * 16 bytes */
 constexpr uint32_t kInlineSampTableOff   = 4928u; /*  16 * 16 bytes */
+constexpr uint32_t kVtxStrideTableOff    = 5440u; /* +128 -> 5568 stage aux info */
 constexpr uint32_t kMaxTexSlots          = 128u;
 constexpr uint32_t kMaxSampSlots         = 16u;
 
@@ -891,6 +892,22 @@ bool lower_metal_buf_io_cb(nir_builder *b, nir_intrinsic_instr *intr, void *data
         nir_instr_remove(&intr->instr);
         return true;
     }
+    case nir_intrinsic_load_push_constant: {
+        const uint32_t base_off = nir_intrinsic_base(intr);
+        nir_def *table_va = nir_pack_64_2x32(b, ac_nir_load_arg(b, st->args, st->buf_table_arg));
+        nir_def *off = nir_iadd_imm(b, nir_u2u64(b, intr->src[0].ssa),
+                                    static_cast<uint64_t>(kVtxStrideTableOff) +
+                                        static_cast<uint64_t>(base_off));
+        nir_def *addr = nir_iadd(b, table_va, off);
+        struct _nir_load_global_constant_indices idx{};
+        idx.access = static_cast<gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE);
+        idx.align_mul = 4u;
+        idx.align_offset = 0u;
+        nir_def *val = _nir_build_load_global_constant(b, intr->def.num_components, intr->def.bit_size, addr, idx);
+        nir_def_rewrite_uses(&intr->def, val);
+        nir_instr_remove(&intr->instr);
+        return true;
+    }
     case nir_intrinsic_load_vulkan_descriptor:
     case nir_intrinsic_vulkan_resource_index:
     case nir_intrinsic_load_ubo_vec4:
@@ -1637,20 +1654,21 @@ const nm::air::MtlbFunctionEntry *find_mtlb_function(const nm::air::MtlbArchive 
 }
 
 const nm::air::AirEntryPointMeta *find_air_entry(const nm::air::AirModule &mod,
-                                                 const char *func_name) {
+                                                 const char *func_name,
+                                                 nm::air::AirStage want_stage = nm::air::AirStage::Compute) {
     for (const auto &ep : mod.entries) {
-        if (ep.stage != nm::air::AirStage::Compute) continue;
+        if (ep.stage != want_stage) continue;
         if (ep.func_name == func_name) return &ep;
     }
     for (const auto &ep : mod.entries) {
-        if (ep.stage != nm::air::AirStage::Compute) continue;
+        if (ep.stage != want_stage) continue;
         if (nm::air::extract_itanium_base_name(ep.func_name) == func_name) return &ep;
     }
-    /* Single-compute-entry bitcode module fallback. */
+    /* Single-entry bitcode module fallback. */
     const nm::air::AirEntryPointMeta *only = nullptr;
     size_t count = 0;
     for (const auto &ep : mod.entries) {
-        if (ep.stage == nm::air::AirStage::Compute) {
+        if (ep.stage == want_stage) {
             only = &ep;
             ++count;
         }
@@ -1721,7 +1739,8 @@ static int compile_metallib_compute_impl(phx_compiler_t *c,
                                          const uint8_t *const *extra_mtlbs,
                                          const size_t *extra_mtlb_lens,
                                          uint32_t num_extra_mtlbs,
-                                         phx_compiled_shader_t *out) {
+                                         phx_compiled_shader_t *out,
+                                         nm::air::AirStage want_stage = nm::air::AirStage::Compute) {
     if (!c || !mtlb || mtlb_size == 0u || !func_name || func_name[0] == '\0') {
         set_err(out, "invalid argument to phx_compile_metallib_compute");
         return EINVAL;
@@ -1866,7 +1885,9 @@ static int compile_metallib_compute_impl(phx_compiler_t *c,
         return rc;
     }
 
-    if (impl->has_cache && !eff_opts.bypass_cache) {
+    const bool use_disk_cache = (impl->has_cache && !eff_opts.bypass_cache &&
+                                 want_stage == nm::air::AirStage::Compute);
+    if (use_disk_cache) {
         rc = phx_shader_cache_load(impl->cache_dir.c_str(), key_hex,
                                    PHX_COMPILER_CHIP_GFX1103, out);
         if (rc == 0) {
@@ -1890,9 +1911,9 @@ static int compile_metallib_compute_impl(phx_compiler_t *c,
     }
 
     const char *lookup_entry_name = (mfn->name == "*") ? func_name : mfn->name.c_str();
-    const nm::air::AirEntryPointMeta *entry = find_air_entry(mod, lookup_entry_name);
+    const nm::air::AirEntryPointMeta *entry = find_air_entry(mod, lookup_entry_name, want_stage);
     if (!entry) {
-        set_err(out, "no compute entry point metadata for %s", func_name);
+        set_err(out, "no matching compute/object entry point metadata for %s", func_name);
         return ENOENT;
     }
 
@@ -2610,15 +2631,44 @@ static int compile_metallib_compute_impl(phx_compiler_t *c,
     out->num_bindings        = nb;
     memcpy(out->inline_sampler_srds, inline_sampler_srds_tmp, sizeof(inline_sampler_srds_tmp));
     out->num_inline_samplers = num_inline_samplers_tmp;
+    out->is_object           = (want_stage == nm::air::AirStage::Object);
+    out->payload_size        = built.meta.payload_size ? built.meta.payload_size : entry->payload_size;
 
     /* 15. Store into atomic SHA-256 .phxaco disk cache (best-effort; v4 persists
      * inline_sampler_srds alongside scratch_bytes_per_wave, uses_textures, uses_images). */
-    if (impl->has_cache) {
+    if (impl->has_cache && want_stage == nm::air::AirStage::Compute) {
         (void)phx_shader_cache_store(impl->cache_dir.c_str(), key_hex,
                                      PHX_COMPILER_CHIP_GFX1103, cache_flags, out);
     }
 
     return 0;
+}
+
+extern "C" int phx_compile_metallib_object(phx_compiler_t *c,
+                                           const uint8_t *mtlb,
+                                           size_t mtlb_size,
+                                           const char *func_name,
+                                           const phx_compile_opts_t *opts,
+                                           const uint8_t *const *extra_mtlbs,
+                                           const size_t *extra_mtlb_lens,
+                                           uint32_t num_extra_mtlbs,
+                                           phx_compiled_shader_t *out) {
+    if (!out) return EINVAL;
+    memset(out, 0, sizeof(*out));
+    MesaCompilerLockGuard lock;
+    try {
+        return compile_metallib_compute_impl(c, mtlb, mtlb_size, func_name, opts,
+                                             extra_mtlbs, extra_mtlb_lens, num_extra_mtlbs, out,
+                                             nm::air::AirStage::Object);
+    } catch (const std::bad_alloc &) {
+        phx_compiled_shader_free(out);
+        set_err(out, "out of memory");
+        return ENOMEM;
+    } catch (...) {
+        phx_compiled_shader_free(out);
+        set_err(out, "unexpected internal C++ exception");
+        return EIO;
+    }
 }
 
 extern "C" int phx_compile_metallib_compute_v2(phx_compiler_t *c,

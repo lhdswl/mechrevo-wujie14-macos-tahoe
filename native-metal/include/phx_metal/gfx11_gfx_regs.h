@@ -64,6 +64,8 @@ extern "C" {
 #define GFX11_PKT3_DRAW_INDEX_AUTO      0x2Du
 #define GFX11_PKT3_NUM_INSTANCES        0x2Fu
 #define GFX11_PKT3_EVENT_WRITE          0x46u
+#define GFX11_PKT3_DISPATCH_MESH_INDIRECT_MULTI 0x4Cu
+#define GFX11_PKT3_DISPATCH_MESH_DIRECT 0x4Eu
 #define GFX11_PKT3_SET_CONTEXT_REG      0x69u
 #define GFX11_PKT3_SET_UCONFIG_REG      0x79u
 #define GFX11_PKT3_SET_UCONFIG_REG_INDEX 0x7Au
@@ -183,6 +185,8 @@ extern "C" {
 #define GFX11_REG_SPI_SHADER_PGM_RSRC1_GS       0xB228u
 #define GFX11_REG_SPI_SHADER_PGM_RSRC2_GS       0xB22Cu
 #define GFX11_REG_SPI_SHADER_USER_DATA_GS_0     0xB230u
+#define GFX11_REG_SPI_SHADER_GS_MESHLET_DIM     0xB2B0u
+#define GFX11_REG_SPI_SHADER_GS_MESHLET_EXP_ALLOC 0xB2B4u
 #define GFX11_REG_SPI_SHADER_USER_ACCUM_ESGS_0  0xB2C8u
 #define GFX11_REG_SPI_SHADER_PGM_LO_ES          0xB320u
 #define GFX11_REG_SPI_SHADER_PGM_HI_ES          0xB324u
@@ -427,6 +431,7 @@ extern "C" {
 #define GFX11_REG_VGT_PRIMITIVEID_EN            0x28A84u
 #define GFX11_REG_VGT_PRIMITIVEID_RESET         0x28A8Cu
 #define GFX11_REG_VGT_DRAW_PAYLOAD_CNTL         0x28A98u
+#define GFX11_VGT_DRAW_PAYLOAD_EN_PRIM          (1u << 3)
 #define GFX11_REG_VGT_ESGS_RING_ITEMSIZE        0x28AACu
 #define GFX11_REG_VGT_REUSE_OFF                 0x28AB4u
 #define GFX11_REG_VGT_GS_MAX_VERT_OUT           0x28B38u
@@ -436,6 +441,7 @@ extern "C" {
 #define GFX11_REG_VGT_LS_HS_CONFIG              0x28B58u
 #define GFX11_REG_VGT_TF_PARAM                  0x28B6Cu
 #define GFX11_REG_VGT_GS_INSTANCE_CNT           0x28B90u
+#define GFX11_VGT_GS_INSTANCE_CNT_CNT(x)        (((uint32_t)(x) & 0x7Fu) << 2)
 
 /* --------------------------------------------------------------------------
  * UCONFIG Registers (byte offsets, amdgfxregs.h)
@@ -804,6 +810,10 @@ extern "C" {
 
 /* SPI_SHADER_IDX_FORMAT (0x28708) */
 #define GFX11_SPI_IDX0_1COMP                    1u
+#define GFX11_SPI_IDX0_2COMP                    2u
+
+/* SPI_PS_INPUT_CNTL_i (0x28644) */
+#define GFX11_PS_IN_PRIM_ATTR                   (1u << 12)
 
 /* SPI_SHADER_POS_FORMAT (0x2870C) */
 #define GFX11_SPI_POS0_4COMP                    4u
@@ -828,8 +838,10 @@ extern "C" {
 /* VGT_SHADER_STAGES_EN (0x28B54) */
 #define GFX11_VGT_STAGES_ES_EN(x)               (((uint32_t)(x) & 0x3u) << 3)
 #define   GFX11_VGT_ES_STAGE_REAL               2u
+#define GFX11_VGT_STAGES_GS_EN                  (1u << 5)
 #define GFX11_VGT_STAGES_PRIMGEN_EN             (1u << 13)
 #define GFX11_VGT_STAGES_MAX_PRIMGRP_IN_WAVE(x) (((uint32_t)(x) & 0xFu) << 15)
+#define GFX11_VGT_STAGES_GS_FAST_LAUNCH(x)      (((uint32_t)(x) & 0x3u) << 19)
 #define GFX11_VGT_STAGES_GS_W32_EN              (1u << 22)
 #define GFX11_VGT_STAGES_NGG_WAVE_ID_EN         (1u << 24)
 #define GFX11_VGT_STAGES_PRIMGEN_PASSTHRU_EN    (1u << 25)

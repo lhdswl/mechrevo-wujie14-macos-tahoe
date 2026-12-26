@@ -828,6 +828,9 @@ struct PhxExecCtx {
     NSUInteger _offset;
     NSUInteger _attributeStride;
     NSData *_inlineBytes;
+    uint64_t _rawGpuVA;
+    uint64_t _rawGpuSize;
+    id _retainedObj;
 }
 - (instancetype)phxCopy;
 @end
@@ -839,6 +842,9 @@ struct PhxExecCtx {
     c->_offset = _offset;
     c->_attributeStride = _attributeStride;
     c->_inlineBytes = _inlineBytes;
+    c->_rawGpuVA = _rawGpuVA;
+    c->_rawGpuSize = _rawGpuSize;
+    c->_retainedObj = _retainedObj;
     return c;
 }
 @end
@@ -857,6 +863,12 @@ struct PhxExecCtx {
     BOOL _isIndirect;
     PhxMTLBuffer *_indirectBuffer;
     NSUInteger _indirectOffset;
+    BOOL _barrierBeforeDispatch;
+    BOOL _isIcbExec;
+    PhxMTLIndirectCommandBuffer *_icb;
+    NSRange _icbRange;
+    PhxMTLBuffer *_icbRangeBuf;
+    NSUInteger _icbRangeOff;
 }
 @end
 
@@ -925,6 +937,46 @@ struct PhxExecCtx {
     float _depthBiasSlopeScale;
     float _depthBiasClamp;
     BOOL _barrierBeforeDraw;
+    uint64_t _rawIndexBufVA;
+    uint32_t _rawIndexMaxCount;
+    BOOL _isIcbExec;
+    PhxMTLIndirectCommandBuffer *_icb;
+    NSRange _icbRange;
+    PhxMTLBuffer *_icbRangeBuf;
+    NSUInteger _icbRangeOff;
+    BOOL _isPatchDraw;
+    BOOL _tessSkipped;
+    NSUInteger _patchControlPointCount;
+    NSUInteger _patchStart;
+    NSUInteger _patchCount;
+    PhxMTLBuffer *_patchIndexBuffer;
+    NSUInteger _patchIndexBufferOffset;
+    PhxMTLBuffer *_tessFactorBuffer;
+    NSUInteger _tessFactorOffset;
+    NSUInteger _tessFactorInstanceStride;
+    float _tessFactorScale;
+    uint64_t _tessOutVertsVA;
+    uint32_t _tessMaxOutVerts;
+    uint64_t _tessIndirectDrawVA;
+    /* M9D: Mesh & Object shader draw state */
+    BOOL _isMeshDraw;
+    BOOL _meshSkipped;
+    BOOL _isMeshThreads;
+    MTLSize _meshGridDim;
+    MTLSize _threadsPerObjTG;
+    MTLSize _threadsPerMeshTG;
+    PhxBufferBinding *_objBuffers[PHX_GFX_MAX_BUF_SLOTS];
+    PhxMTLTexture *_objTextures[PHX_GFX_MAX_TEX_SLOTS];
+    PhxMTLSamplerState *_objSamplers[PHX_GFX_MAX_SAMP_SLOTS];
+    PhxSamplerLodClamp _objSampLod[PHX_GFX_MAX_SAMP_SLOTS];
+    NSUInteger _objTgMemLengths[PHX_GFX_MAX_BUF_SLOTS];
+    PhxBufferBinding *_meshBuffers[PHX_GFX_MAX_BUF_SLOTS];
+    PhxMTLTexture *_meshTextures[PHX_GFX_MAX_TEX_SLOTS];
+    PhxMTLSamplerState *_meshSamplers[PHX_GFX_MAX_SAMP_SLOTS];
+    PhxSamplerLodClamp _meshSampLod[PHX_GFX_MAX_SAMP_SLOTS];
+    NSData *_meshSubDispatches;
+    uint32_t _meshPayloadStride;
+    uint32_t _meshResolvedGrid[3];
 }
 @end
 
@@ -961,6 +1013,9 @@ struct PhxExecCtx {
     NSMutableArray<PhxRenderDrawCmd *> *_draws;
     NSMutableArray *_usedResources;
     NSMutableArray<PhxMTLTexture *> *_usedWriteShadowTextures;
+    BOOL _hasIcbExec;
+    BOOL _hasPatchDraw;
+    BOOL _hasMeshDraw;
 }
 @end
 
@@ -995,6 +1050,8 @@ typedef NS_ENUM(NSInteger, PhxBlitOpKind) {
     PhxBlitOpFillBuf         = 4,
     PhxBlitOpSyncResource    = 5,
     PhxBlitOpGenerateMipmaps = 6,
+    PhxBlitOpResetIcb        = 7,
+    PhxBlitOpCopyIcb         = 8,
 };
 
 @interface PhxBlitOp : NSObject {
@@ -1004,6 +1061,10 @@ typedef NS_ENUM(NSInteger, PhxBlitOpKind) {
     PhxMTLBuffer *_dstBuf;
     PhxMTLTexture *_srcTex;
     PhxMTLTexture *_dstTex;
+    PhxMTLIndirectCommandBuffer *_srcIcb;
+    PhxMTLIndirectCommandBuffer *_dstIcb;
+    NSRange _icbRange;
+    NSUInteger _icbDstIndex;
     NSUInteger _srcOffset;
     NSUInteger _dstOffset;
     NSUInteger _size;
@@ -1071,6 +1132,89 @@ typedef NS_ENUM(NSInteger, PhxBlitOpKind) {
     if (_isSignal && !_dispatched && _fence) {
         [_fence phxAbortSignal];
     }
+}
+@end
+
+typedef NS_ENUM(NSInteger, PhxResourceStateOpKind) {
+    PhxResourceStateOpUpdateDirect   = 0,
+    PhxResourceStateOpUpdateIndirect = 1,
+    PhxResourceStateOpMove           = 2,
+};
+
+@interface PhxResourceStateOp : NSObject {
+  @public
+    PhxResourceStateOpKind _kind;
+    PhxMTLTexture *_texture;
+    PhxMTLTexture *_dstTexture;
+    MTLSparseTextureMappingMode _mode;
+    MTLRegion _region;
+    NSUInteger _mipLevel;
+    NSUInteger _slice;
+    MTLOrigin _dstOrigin;
+    NSUInteger _dstLevel;
+    NSUInteger _dstSlice;
+    PhxMTLBuffer *_indirectBuffer;
+    NSUInteger _indirectOffset;
+}
+@end
+
+@implementation PhxResourceStateOp
+@end
+
+@interface PhxResourceStateBatch : NSObject {
+  @public
+    NSMutableArray<PhxResourceStateOp *> *_ops;
+}
+@end
+
+@implementation PhxResourceStateBatch
+- (instancetype)init {
+    self = [super init];
+    if (self) _ops = [NSMutableArray array];
+    return self;
+}
+@end
+
+enum PhxAccelStructOpKind {
+    PhxAccelOpBuild = 0,
+    PhxAccelOpRefit = 1,
+    PhxAccelOpCopy = 2,
+    PhxAccelOpWriteCompactedSize = 3,
+    PhxAccelOpCopyAndCompact = 4,
+};
+
+@interface PhxAccelStructOp : NSObject {
+  @public
+    PhxAccelStructOpKind _kind;
+    PhxMTLAccelerationStructure *_srcAS;
+    PhxMTLAccelerationStructure *_dstAS;
+    MTLAccelerationStructureDescriptor *_descriptor;
+    PhxMTLBuffer *_scratchBuffer;
+    NSUInteger _scratchOffset;
+    PhxMTLBuffer *_sizeBuffer;
+    NSUInteger _sizeOffset;
+    MTLDataType _sizeDataType;
+}
+@end
+
+@implementation PhxAccelStructOp
+@end
+
+@interface PhxAccelStructBatch : NSObject {
+  @public
+    NSMutableArray<PhxAccelStructOp *> *_ops;
+    NSMutableArray *_usedResources;
+}
+@end
+
+@implementation PhxAccelStructBatch
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _ops = [NSMutableArray array];
+        _usedResources = [NSMutableArray array];
+    }
+    return self;
 }
 @end
 
@@ -1148,6 +1292,9 @@ static int phx_populate_buffer_table(PhxExecCtx &ctx,
                 uint32_t bar = 0u;
                 (void)phx_planner_transition(&ctx.planner, buf->_resId, usage_bits, &bar);
             }
+        } else if (b->_rawGpuVA != 0ull) {
+            tbl_u64[i] = phx_va_canonical(b->_rawGpuVA);
+            tbl_u64[32u + i] = b->_rawGpuSize ? b->_rawGpuSize : PHX_ICB_DEFAULT_RAW_BUF_SIZE;
         }
     }
     return 0;
@@ -1576,6 +1723,33 @@ int phx_make_tex_srd_for_argbuf(PhxMTLTexture *tex, uint32_t outSrd[8]) {
     return phx_make_tex_srd(tex, isWriteOnly, /*isFbFetch=*/false, 0u, 0u, outSrd);
 }
 
+struct phx_tess_info_t {
+    uint64_t tess_vb_va;
+    uint64_t cp_idx_va;
+    uint32_t cp_idx_type;
+    uint32_t num_cp_per_patch;
+    uint32_t cp_idx_count;
+    uint32_t patch_count;
+    uint32_t max_tess_verts;
+    uint32_t pad[7];
+};
+static_assert(sizeof(phx_tess_info_t) == 64u, "phx_tess_info_t must be 64 bytes");
+
+struct phx_mesh_info_t {
+    uint64_t payload_va;
+    uint64_t grid_out_va;
+    uint32_t payload_stride;
+    uint32_t obj_tg_pos[3];
+    uint32_t pad[8];
+};
+static_assert(sizeof(phx_mesh_info_t) == 64u, "phx_mesh_info_t must be 64 bytes");
+
+struct PhxMeshSubDispatch {
+    uint64_t payloadVa;
+    uint32_t ox, oy, oz;
+    uint32_t mx, my, mz;
+};
+
 static int phx_populate_gfx_res_table(PhxExecCtx &ctx,
                                       PhxBufferBinding *const buffers[PHX_GFX_MAX_BUF_SLOTS],
                                       PhxMTLTexture *const textures[PHX_GFX_MAX_TEX_SLOTS],
@@ -1593,7 +1767,8 @@ static int phx_populate_gfx_res_table(PhxExecCtx &ctx,
                                       const NSUInteger fb_fetch_levels[8],
                                       const NSUInteger fb_fetch_slices[8],
                                       uint8_t fb_fetch_mask,
-                                      uint64_t *out_rtbl_va) {
+                                      uint64_t *out_rtbl_va,
+                                      const phx_tess_info_t *tess_info = nullptr) {
     void *rtbl_cpu = nullptr;
     uint64_t rtbl_va = 0u;
     int rc = ctx.alloc_ring(PHX_RES_TABLE_MIN_BYTES, 256u, &rtbl_cpu, &rtbl_va);
@@ -1674,6 +1849,10 @@ static int phx_populate_gfx_res_table(PhxExecCtx &ctx,
             memcpy(rtbl_b + PHX_RES_TABLE_FBFETCH_SRD_OFF + static_cast<size_t>(mrt) * 32u,
                    fsrd, 32u);
         }
+    }
+
+    if (tess_info) {
+        memcpy(rtbl_b + PHX_RES_TABLE_TESS_INFO_OFF, tess_info, sizeof(*tess_info));
     }
 
     *out_rtbl_va = phx_va_canonical(rtbl_va);
@@ -2104,16 +2283,23 @@ struct PhxBlitExtParams {
 };
 
 static pthread_mutex_t gPhxExtInitLock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t gPhxExtAuxLock = PTHREAD_MUTEX_INITIALIZER;
-static NSMapTable<PhxMTLDevice *, NSDictionary<NSString *, id> *> *gPhxExtAuxPsos = nil;
 
 static id phx_get_ext_aux_pso(PhxMTLDevice *dev, NSString *name) {
     if (!dev || !name) return nil;
-    pthread_mutex_lock(&gPhxExtAuxLock);
-    NSDictionary<NSString *, id> *dict = gPhxExtAuxPsos ? [gPhxExtAuxPsos objectForKey:dev] : nil;
-    id pso = dict ? dict[name] : nil;
-    pthread_mutex_unlock(&gPhxExtAuxLock);
+    pthread_mutex_lock(&dev->_lock);
+    id pso = dev->_extAuxPsos ? dev->_extAuxPsos[name] : nil;
+    pthread_mutex_unlock(&dev->_lock);
     return pso;
+}
+
+static void phx_set_ext_aux_pso(PhxMTLDevice *dev, NSString *name, id pso) {
+    if (!dev || !name || !pso) return;
+    pthread_mutex_lock(&dev->_lock);
+    if (!dev->_extAuxPsos) {
+        dev->_extAuxPsos = [NSMutableDictionary dictionary];
+    }
+    dev->_extAuxPsos[name] = pso;
+    pthread_mutex_unlock(&dev->_lock);
 }
 
 static bool phx_ensure_ext_blit_kernels(PhxMTLDevice *dev) {
@@ -2215,14 +2401,11 @@ static bool phx_ensure_ext_blit_kernels(PhxMTLDevice *dev) {
         }
     }
 
-    pthread_mutex_lock(&gPhxExtAuxLock);
-    if (!gPhxExtAuxPsos) {
-        gPhxExtAuxPsos = [NSMapTable weakToStrongObjectsMapTable];
-    }
-    [gPhxExtAuxPsos setObject:aux forKey:dev];
-    pthread_mutex_unlock(&gPhxExtAuxLock);
-
     pthread_mutex_lock(&dev->_lock);
+    if (!dev->_extAuxPsos) {
+        dev->_extAuxPsos = [NSMutableDictionary dictionary];
+    }
+    [dev->_extAuxPsos addEntriesFromDictionary:aux];
     dev->_blitExtLib = lib;
     for (int i = 0; i < 5; ++i) {
         dev->_blitB2T1DPso[i]  = b2t1d[i];
@@ -3367,6 +3550,24 @@ static const void *const kPhxExecQueueSpecificKey = &kPhxExecQueueSpecificKey;
     return [[PhxMTLBlitCommandEncoder alloc] initWithCommandBuffer:self];
 }
 
+- (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoder {
+    return [[PhxMTLResourceStateCommandEncoder alloc] initWithCommandBuffer:self];
+}
+
+- (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoderWithDescriptor:(MTLResourceStatePassDescriptor *)descriptor {
+    (void)descriptor;
+    return [[PhxMTLResourceStateCommandEncoder alloc] initWithCommandBuffer:self];
+}
+
+- (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoder {
+    return [[PhxMTLAccelerationStructureCommandEncoder alloc] initWithCommandBuffer:self];
+}
+
+- (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoderWithDescriptor:(MTLAccelerationStructurePassDescriptor *)descriptor {
+    (void)descriptor;
+    return [[PhxMTLAccelerationStructureCommandEncoder alloc] initWithCommandBuffer:self];
+}
+
 - (id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)blitPassDescriptor {
     (void)blitPassDescriptor;
     return [[PhxMTLBlitCommandEncoder alloc] initWithCommandBuffer:self];
@@ -3392,9 +3593,13 @@ static const void *const kPhxExecQueueSpecificKey = &kPhxExecQueueSpecificKey;
 
 - (void)waitUntilScheduled {
     pthread_mutex_lock(&_stateLock);
+    const pthread_t selfThr = pthread_self();
     while (_committed &&
-           _status < MTLCommandBufferStatusScheduled &&
-           _status != MTLCommandBufferStatusError) {
+           ((_status < MTLCommandBufferStatusScheduled &&
+             _status != MTLCommandBufferStatusError) ||
+            (!_schedHandlersDone &&
+             !(_hasSchedHandlerThread && pthread_equal(_schedHandlerThread, selfThr)) &&
+             !(_hasCompHandlerThread && pthread_equal(_compHandlerThread, selfThr))))) {
         pthread_cond_wait(&_doneCond, &_stateLock);
     }
     pthread_mutex_unlock(&_stateLock);
@@ -3402,12 +3607,978 @@ static const void *const kPhxExecQueueSpecificKey = &kPhxExecQueueSpecificKey;
 
 - (void)waitUntilCompleted {
     pthread_mutex_lock(&_stateLock);
+    const pthread_t selfThr = pthread_self();
     while (_committed &&
-           _status < MTLCommandBufferStatusCompleted &&
-           _status != MTLCommandBufferStatusError) {
+           ((_status < MTLCommandBufferStatusCompleted &&
+             _status != MTLCommandBufferStatusError) ||
+            (!_compHandlersDone &&
+             !(_hasCompHandlerThread && pthread_equal(_compHandlerThread, selfThr)) &&
+             !(_hasSchedHandlerThread && pthread_equal(_schedHandlerThread, selfThr))))) {
         pthread_cond_wait(&_doneCond, &_stateLock);
     }
     pthread_mutex_unlock(&_stateLock);
+}
+
+/* --------------------------------------------------------------------------
+ * M9A ICB expansion helpers (called under _device->_gpuSubmitLock)
+ * -------------------------------------------------------------------------- */
+static int phx_read_icb_exec_range(PhxExecCtx &ctx,
+                                   PhxMTLIndirectCommandBuffer *icb,
+                                   NSRange directRange,
+                                   PhxMTLBuffer *rangeBuf,
+                                   NSUInteger rangeOff,
+                                   uint32_t *outLoc,
+                                   uint32_t *outLen,
+                                   NSString **outErr) {
+    if (!icb || !icb->_slotBo || !icb->_slotBo->cpu_ptr) {
+        if (outErr) *outErr = @"executeCommandsInBuffer: invalid indirect command buffer";
+        return EINVAL;
+    }
+    uint32_t loc = 0u, len = 0u;
+    if (rangeBuf) {
+        if (!rangeBuf->_bo) {
+            if (outErr) *outErr = @"executeCommandsInBuffer: indirect range buffer missing BO";
+            return EINVAL;
+        }
+        if ((rangeOff & 3u) != 0u) {
+            if (outErr) *outErr = @"executeCommandsInBuffer: indirectBufferOffset must be 4-byte aligned";
+            return EINVAL;
+        }
+        uint64_t endOff = 0ull;
+        if (!add_u64_checked(rangeOff, 8ull, &endOff) || endOff > rangeBuf->_length) {
+            if (outErr) *outErr = @"executeCommandsInBuffer: indirect range buffer out of bounds";
+            return EINVAL;
+        }
+        uint8_t *cpu = phx_buf_cpu_ptr(rangeBuf);
+        if (cpu) {
+            MTLIndirectCommandBufferExecutionRange r{};
+            memcpy(&r, cpu + rangeOff, sizeof(r));
+            loc = r.location;
+            len = r.length;
+        } else {
+            /* VRAM-only StorageModePrivate indirect range buffer: 8-byte CP DMA readback. */
+            void *stgCpu = nullptr;
+            uint64_t stgVa = 0ull;
+            int rc = ctx.alloc_ring(16u, 16u, &stgCpu, &stgVa);
+            if (rc != 0) return rc;
+            memset(stgCpu, 0, 16u);
+            pm4_cmdbuf_t rcb{};
+            uint64_t rib_va = 0ull;
+            rc = ctx.begin_ib_slot(&rcb, &rib_va);
+            if (rc != 0) return rc;
+            int erc = pm4_emit_acquire_mem_gfx11(&rcb, GFX11_GCR_CNTL_COMPUTE_ALL);
+            if (erc == 0) {
+                erc = pm4_emit_dma_data_copy(&rcb, phx_va_canonical(stgVa),
+                                             phx_va_canonical(phx_buf_gpu_va(rangeBuf, rangeOff)), 8u);
+            }
+            if (erc == 0) {
+                erc = pm4_emit_acquire_mem_gfx11(&rcb, GFX11_GCR_CNTL_COMPUTE_ALL);
+            }
+            if (erc != 0) return -erc;
+            rc = ctx.submit_and_wait(PHX_AMDGPU_HW_IP_GFX, rib_va, &rcb);
+            if (rc != 0) return rc;
+            MTLIndirectCommandBufferExecutionRange r{};
+            memcpy(&r, stgCpu, sizeof(r));
+            loc = r.location;
+            len = r.length;
+        }
+    } else {
+        loc = (directRange.location > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(directRange.location);
+        len = (directRange.length > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(directRange.length);
+    }
+    const uint32_t maxSz = static_cast<uint32_t>(icb->_size);
+    if (loc >= maxSz || len == 0u) {
+        *outLoc = 0u;
+        *outLen = 0u;
+        return 0;
+    }
+    if (len > maxSz - loc) {
+        len = maxSz - loc;
+    }
+    *outLoc = loc;
+    *outLen = len;
+    return 0;
+}
+
+static int phx_expand_compute_icb(PhxMTLDevice *dev,
+                                  PhxComputeDispatchCmd *tmpl,
+                                  uint32_t loc,
+                                  uint32_t len,
+                                  NSMutableArray<PhxComputeDispatchCmd *> *outList,
+                                  NSString **outErr) {
+    PhxMTLIndirectCommandBuffer *icb = tmpl->_icb;
+    const uint8_t *slotBase = static_cast<const uint8_t *>(icb->_slotBo->cpu_ptr) + PHX_ICB_HEADER_BYTES;
+    for (uint32_t i = 0u; i < len; ++i) {
+        phx_icb_slot_t s{};
+        memcpy(&s, slotBase + static_cast<size_t>(loc + i) * PHX_ICB_SLOT_SIZE, sizeof(s));
+        if (s.cmd_type != PHX_ICB_CMD_DISPATCH_TG &&
+            s.cmd_type != PHX_ICB_CMD_DISPATCH_THREADS) {
+            continue;
+        }
+        PhxMTLComputePipelineState *pso = nil;
+        if (icb->_inheritPipelineState) {
+            pso = tmpl->_pso;
+        } else if ((s.flags & PHX_ICB_FLAG_HAS_PSO) != 0u && s.pso_id != 0ull) {
+            pso = [dev phxLookupGpuHandle:s.pso_id expectedClass:[PhxMTLComputePipelineState class]];
+        } else {
+            pso = tmpl->_pso;
+        }
+        if (!pso) {
+            if (outErr) *outErr = @"compute ICB slot missing valid compute pipeline state";
+            return EINVAL;
+        }
+        PhxComputeDispatchCmd *c = [[PhxComputeDispatchCmd alloc] init];
+        c->_pso = pso;
+        c->_gridDim = MTLSizeMake(s.count_or_gx, s.start_or_gy, s.inst_or_gz);
+        c->_threadsPerTG = MTLSizeMake(s.base_inst_or_tx, s.ty, s.tz);
+        c->_isDispatchThreads = (s.cmd_type == PHX_ICB_CMD_DISPATCH_THREADS);
+        c->_barrierBeforeDispatch = ((s.flags & PHX_ICB_FLAG_BARRIER) != 0u) ||
+                                    (i == 0u && tmpl->_barrierBeforeDispatch);
+        if (icb->_inheritBuffers) {
+            for (uint32_t b = 0u; b < PHX_MAX_BUF_SLOTS; ++b) {
+                if (tmpl->_buffers[b]) c->_buffers[b] = [tmpl->_buffers[b] phxCopy];
+                c->_tgMemLengths[b] = tmpl->_tgMemLengths[b];
+            }
+        }
+        for (uint32_t b = 0u; b < PHX_MAX_BUF_SLOTS; ++b) {
+            if ((s.buf_mask & (1u << b)) != 0u && s.buf_va[b] != 0ull) {
+                PhxBufferBinding *bb = [[PhxBufferBinding alloc] init];
+                bb->_rawGpuVA = phx_va_canonical(s.buf_va[b]);
+                bb->_rawGpuSize = s.buf_size[b] ? static_cast<uint64_t>(s.buf_size[b])
+                                                : PHX_ICB_DEFAULT_RAW_BUF_SIZE;
+                if ((s.stride_mask & (1u << b)) != 0u && s.buf_stride[b] != PHX_ICB_STRIDE_UNSET) {
+                    bb->_attributeStride = s.buf_stride[b];
+                }
+                c->_buffers[b] = bb;
+            }
+            if ((s.fs_or_tg_mask & (1u << b)) != 0u) {
+                c->_tgMemLengths[b] = s.stage2.compute.tg_mem_len[b];
+            }
+        }
+        for (uint32_t t = 0u; t < PHX_GFX_MAX_TEX_SLOTS; ++t) {
+            c->_textures[t] = tmpl->_textures[t];
+        }
+        for (uint32_t sm = 0u; sm < PHX_GFX_MAX_SAMP_SLOTS; ++sm) {
+            c->_samplers[sm] = tmpl->_samplers[sm];
+            c->_sampLod[sm] = tmpl->_sampLod[sm];
+        }
+        [outList addObject:c];
+    }
+    return 0;
+}
+
+static int phx_expand_render_icb(PhxMTLDevice *dev,
+                                 PhxRenderDrawCmd *tmpl,
+                                 uint32_t loc,
+                                 uint32_t len,
+                                 NSMutableArray<PhxRenderDrawCmd *> *outList,
+                                 NSString **outErr) {
+    PhxMTLIndirectCommandBuffer *icb = tmpl->_icb;
+    const uint8_t *slotBase = static_cast<const uint8_t *>(icb->_slotBo->cpu_ptr) + PHX_ICB_HEADER_BYTES;
+    for (uint32_t i = 0u; i < len; ++i) {
+        phx_icb_slot_t s{};
+        memcpy(&s, slotBase + static_cast<size_t>(loc + i) * PHX_ICB_SLOT_SIZE, sizeof(s));
+        if (s.cmd_type != PHX_ICB_CMD_DRAW && s.cmd_type != PHX_ICB_CMD_DRAW_INDEXED) {
+            continue;
+        }
+        PhxMTLRenderPipelineState *pso = nil;
+        if (icb->_inheritPipelineState) {
+            pso = tmpl->_pso;
+        } else if ((s.flags & PHX_ICB_FLAG_HAS_PSO) != 0u && s.pso_id != 0ull) {
+            pso = [dev phxLookupGpuHandle:s.pso_id expectedClass:[PhxMTLRenderPipelineState class]];
+        } else {
+            pso = tmpl->_pso;
+        }
+        if (!pso) {
+            if (outErr) *outErr = @"render ICB slot missing valid render pipeline state";
+            return EINVAL;
+        }
+        PhxRenderDrawCmd *d = [[PhxRenderDrawCmd alloc] init];
+        d->_pso = pso;
+        d->_primType = static_cast<MTLPrimitiveType>(s.prim_type);
+        d->_instanceCount = s.inst_or_gz;
+        d->_baseInstance = s.base_inst_or_tx;
+        if (s.cmd_type == PHX_ICB_CMD_DRAW_INDEXED) {
+            d->_isIndexed = YES;
+            d->_indexType = ((s.flags & PHX_ICB_FLAG_INDEX_U32) != 0u)
+                                ? MTLIndexTypeUInt32
+                                : MTLIndexTypeUInt16;
+            d->_indexCount = s.count_or_gx;
+            d->_baseVertex = static_cast<int32_t>(s.start_or_gy);
+            d->_rawIndexBufVA = phx_va_canonical(s.index_buf_va);
+            d->_rawIndexMaxCount = s.index_max_count ? s.index_max_count : 0x3FFFFFFFu;
+        } else {
+            d->_isIndexed = NO;
+            d->_vertexStart = s.start_or_gy;
+            d->_vertexCount = s.count_or_gx;
+        }
+
+        if (icb->_inheritBuffers) {
+            for (uint32_t b = 0u; b < PHX_GFX_MAX_BUF_SLOTS; ++b) {
+                if (tmpl->_vsBuffers[b]) d->_vsBuffers[b] = [tmpl->_vsBuffers[b] phxCopy];
+                if (tmpl->_fsBuffers[b]) d->_fsBuffers[b] = [tmpl->_fsBuffers[b] phxCopy];
+            }
+        }
+        for (uint32_t b = 0u; b < PHX_GFX_MAX_BUF_SLOTS; ++b) {
+            if ((s.buf_mask & (1u << b)) != 0u && s.buf_va[b] != 0ull) {
+                PhxBufferBinding *bb = [[PhxBufferBinding alloc] init];
+                bb->_rawGpuVA = phx_va_canonical(s.buf_va[b]);
+                bb->_rawGpuSize = s.buf_size[b] ? static_cast<uint64_t>(s.buf_size[b])
+                                                : PHX_ICB_DEFAULT_RAW_BUF_SIZE;
+                if ((s.stride_mask & (1u << b)) != 0u && s.buf_stride[b] != PHX_ICB_STRIDE_UNSET) {
+                    bb->_attributeStride = s.buf_stride[b];
+                }
+                d->_vsBuffers[b] = bb;
+            }
+            if ((s.fs_or_tg_mask & (1u << b)) != 0u && s.stage2.fs_buf_va[b] != 0ull) {
+                PhxBufferBinding *bb = [[PhxBufferBinding alloc] init];
+                bb->_rawGpuVA = phx_va_canonical(s.stage2.fs_buf_va[b]);
+                bb->_rawGpuSize = s.fs_buf_size[b] ? static_cast<uint64_t>(s.fs_buf_size[b])
+                                                   : PHX_ICB_DEFAULT_RAW_BUF_SIZE;
+                d->_fsBuffers[b] = bb;
+            }
+        }
+        for (uint32_t t = 0u; t < PHX_GFX_MAX_TEX_SLOTS; ++t) {
+            d->_vsTextures[t] = tmpl->_vsTextures[t];
+            d->_fsTextures[t] = tmpl->_fsTextures[t];
+        }
+        for (uint32_t sm = 0u; sm < PHX_GFX_MAX_SAMP_SLOTS; ++sm) {
+            d->_vsSamplers[sm] = tmpl->_vsSamplers[sm];
+            d->_fsSamplers[sm] = tmpl->_fsSamplers[sm];
+            d->_vsSampLod[sm] = tmpl->_vsSampLod[sm];
+            d->_fsSampLod[sm] = tmpl->_fsSampLod[sm];
+        }
+        d->_hasBlendColor = tmpl->_hasBlendColor;
+        memcpy(d->_blendColor, tmpl->_blendColor, sizeof(d->_blendColor));
+        d->_depthStencilState = tmpl->_depthStencilState;
+        if (!icb->_inheritDepthStencilState && (s.flags & PHX_ICB_FLAG_HAS_DSS) != 0u) {
+            d->_depthStencilState =
+                s.dss_id ? [dev phxLookupGpuHandle:s.dss_id expectedClass:[PhxMTLDepthStencilState class]] : nil;
+        }
+        d->_stencilRefFront = tmpl->_stencilRefFront;
+        d->_stencilRefBack = tmpl->_stencilRefBack;
+        d->_hasViewport = tmpl->_hasViewport;
+        d->_viewport = tmpl->_viewport;
+        d->_hasScissor = tmpl->_hasScissor;
+        d->_scissor = tmpl->_scissor;
+        d->_cullMode = (!icb->_inheritCullMode && (s.flags & PHX_ICB_FLAG_HAS_CULL) != 0u)
+                           ? static_cast<MTLCullMode>(s.cull_mode)
+                           : tmpl->_cullMode;
+        d->_frontFacingWinding = (!icb->_inheritFrontFacingWinding && (s.flags & PHX_ICB_FLAG_HAS_WINDING) != 0u)
+                                     ? static_cast<MTLWinding>(s.front_winding)
+                                     : tmpl->_frontFacingWinding;
+        d->_triangleFillMode = (!icb->_inheritTriangleFillMode && (s.flags & PHX_ICB_FLAG_HAS_FILL) != 0u)
+                                   ? static_cast<MTLTriangleFillMode>(s.fill_mode)
+                                   : tmpl->_triangleFillMode;
+        d->_depthClipMode = (!icb->_inheritDepthClipMode && (s.flags & PHX_ICB_FLAG_HAS_DEPTH_CLIP) != 0u)
+                                ? static_cast<MTLDepthClipMode>(s.depth_clip_mode)
+                                : tmpl->_depthClipMode;
+        if (!icb->_inheritDepthBias && (s.flags & PHX_ICB_FLAG_HAS_DEPTH_BIAS) != 0u) {
+            d->_depthBias = s.depth_bias;
+            d->_depthBiasSlopeScale = s.depth_bias_slope;
+            d->_depthBiasClamp = s.depth_bias_clamp;
+        } else {
+            d->_depthBias = tmpl->_depthBias;
+            d->_depthBiasSlopeScale = tmpl->_depthBiasSlopeScale;
+            d->_depthBiasClamp = tmpl->_depthBiasClamp;
+        }
+        d->_barrierBeforeDraw = ((s.flags & PHX_ICB_FLAG_BARRIER) != 0u) ||
+                                (i == 0u && tmpl->_barrierBeforeDraw);
+        [outList addObject:d];
+    }
+    return 0;
+}
+
+/* M9C: Lazy-compile precompiled compute tessellator PSO from kPhxBlitExtMetallib. */
+struct PhxTessKernelParams {
+    uint32_t patch_count;
+    uint32_t instance_count;
+    uint32_t patch_start;
+    uint32_t base_instance;
+    uint32_t has_patch_idx_buf;
+    uint32_t has_indirect_args;
+    uint32_t factor_step_func;
+    uint32_t factor_inst_stride;
+    uint32_t partition_mode;
+    uint32_t output_winding_cw;
+    float max_factor;
+    float factor_scale;
+    uint32_t max_out_verts;
+    uint32_t pad0;
+    uint32_t pad1;
+    uint32_t pad2;
+};
+static_assert(sizeof(PhxTessKernelParams) == 64u, "PhxTessKernelParams must be 64 bytes");
+
+static PhxMTLComputePipelineState *phx_get_tess_pso(PhxMTLDevice *dev, bool isTri) {
+    if (!dev) return nil;
+    NSString *key = isTri ? @"phx_tess_tri_kernel" : @"phx_tess_quad_kernel";
+    id cached = phx_get_ext_aux_pso(dev, key);
+    if (cached && [cached isKindOfClass:[PhxMTLComputePipelineState class]]) {
+        return static_cast<PhxMTLComputePipelineState *>(cached);
+    }
+    if (!phx_ensure_ext_blit_kernels(dev)) return nil;
+    id<MTLLibrary> lib = nil;
+    pthread_mutex_lock(&dev->_lock);
+    lib = dev->_blitExtLib;
+    pthread_mutex_unlock(&dev->_lock);
+    if (!lib) return nil;
+
+    id hit = phx_get_ext_aux_pso(dev, key);
+    if (hit && [hit isKindOfClass:[PhxMTLComputePipelineState class]]) {
+        return static_cast<PhxMTLComputePipelineState *>(hit);
+    }
+
+    id<MTLFunction> fn = [lib newFunctionWithName:key];
+    if (!fn) return nil;
+    NSError *err = nil;
+    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
+    if (!pso || ![pso isKindOfClass:[PhxMTLComputePipelineState class]]) {
+        if (phx_diag_level() >= 1) {
+            phx_diag_log("M9C tess PSO %s compile failed: %s",
+                         key.UTF8String, err ? err.localizedDescription.UTF8String : "nil");
+        }
+        return nil;
+    }
+    phx_set_ext_aux_pso(dev, key, pso);
+    return static_cast<PhxMTLComputePipelineState *>(pso);
+}
+
+static int phx_prepare_patch_draws(PhxMTLDevice *dev,
+                                   PhxExecCtx &ctx,
+                                   NSArray<PhxRenderDrawCmd *> *draws,
+                                   NSString **outErr) {
+    bool anyPatch = false;
+    for (PhxRenderDrawCmd *d in draws) {
+        if (d->_isPatchDraw) {
+            anyPatch = true;
+            break;
+        }
+    }
+    if (!anyPatch) return 0;
+
+    pm4_cmdbuf_t tcb{};
+    uint64_t tib_va = 0u;
+    bool tcb_open = false;
+
+    for (PhxRenderDrawCmd *d in draws) {
+        if (!d->_isPatchDraw) continue;
+        PhxMTLRenderPipelineState *pso = d->_pso;
+        if (!pso || (pso->_vs.patch_type != 1u && pso->_vs.patch_type != 2u)) {
+            if (outErr) *outErr = @"drawPatches requires a [[patch(quad/triangle, N)]] vertex shader";
+            return EINVAL;
+        }
+        if (!d->_tessFactorBuffer || !d->_tessFactorBuffer->_bo ||
+            d->_tessFactorOffset >= d->_tessFactorBuffer->_length) {
+            if (outErr) *outErr = @"drawPatches missing valid tessellation factor buffer";
+            return EINVAL;
+        }
+
+        if (!d->_isIndirect &&
+            (d->_patchCount > UINT32_MAX || d->_instanceCount > UINT32_MAX ||
+             d->_patchStart > UINT32_MAX || d->_baseInstance > UINT32_MAX)) {
+            if (outErr) *outErr = @"drawPatches counts exceed 32-bit range";
+            return EINVAL;
+        }
+        uint32_t patchCount = static_cast<uint32_t>(d->_patchCount);
+        uint32_t instCount  = static_cast<uint32_t>(d->_instanceCount);
+        uint32_t patchStart = static_cast<uint32_t>(d->_patchStart);
+        uint32_t baseInst   = static_cast<uint32_t>(d->_baseInstance);
+        uint64_t indArgsVa  = 0ull;
+        uint64_t indArgsLen = 0ull;
+
+        if (d->_isIndirect) {
+            PhxMTLBuffer *ib = d->_indirectBuffer;
+            uint64_t indEnd = 0ull;
+            if (!ib || !ib->_bo || (d->_indirectOffset & 3u) != 0u ||
+                !add_u64_checked(d->_indirectOffset, sizeof(MTLDrawPatchIndirectArguments), &indEnd) ||
+                indEnd > ib->_length) {
+                if (outErr) *outErr = @"indirect drawPatches invalid indirectBuffer range";
+                return EINVAL;
+            }
+            if (tcb_open && tcb.len_dw > 0u) {
+                int src = ctx.submit_async(PHX_AMDGPU_HW_IP_GFX, tib_va, &tcb, nullptr);
+                if (src != 0) return src;
+                tcb_open = false;
+            }
+            if (ctx.last_seq != 0u) {
+                int wrc = ctx.wait_pending_slot();
+                if (wrc != 0) return wrc;
+            }
+            MTLDrawPatchIndirectArguments ia{};
+            uint8_t *cpu = phx_buf_cpu_ptr(ib);
+            if (cpu) {
+                memcpy(&ia, cpu + d->_indirectOffset, sizeof(ia));
+            } else {
+                void *stgCpu = nullptr;
+                uint64_t stgVa = 0u;
+                int arc = ctx.alloc_ring(16u, 16u, &stgCpu, &stgVa);
+                if (arc != 0) return arc;
+                pm4_cmdbuf_t rcb{};
+                uint64_t rib_va = 0u;
+                arc = ctx.begin_ib_slot(&rcb, &rib_va);
+                if (arc != 0) return arc;
+                int erc = pm4_emit_acquire_mem_gfx11(&rcb, GFX11_GCR_CNTL_COMPUTE_ALL);
+                if (erc == 0) {
+                    erc = pm4_emit_dma_data_copy(&rcb, phx_va_canonical(stgVa),
+                                                 phx_va_canonical(phx_buf_gpu_va(ib, d->_indirectOffset)),
+                                                 static_cast<uint32_t>(sizeof(ia)));
+                }
+                if (erc == 0) {
+                    erc = pm4_emit_acquire_mem_gfx11(&rcb, GFX11_GCR_CNTL_COMPUTE_ALL);
+                }
+                if (erc != 0) return -erc;
+                arc = ctx.submit_and_wait(PHX_AMDGPU_HW_IP_GFX, rib_va, &rcb);
+                if (arc != 0) return arc;
+                memcpy(&ia, stgCpu, sizeof(ia));
+            }
+            patchCount = ia.patchCount;
+            instCount  = ia.instanceCount;
+            patchStart = ia.patchStart;
+            baseInst   = ia.baseInstance;
+            d->_patchCount = patchCount;
+            indArgsVa = phx_va_canonical(phx_buf_gpu_va(ib, d->_indirectOffset));
+            indArgsLen = ib->_length - d->_indirectOffset;
+        }
+
+        const uint64_t totalPatches = static_cast<uint64_t>(patchCount) * static_cast<uint64_t>(instCount);
+        if (totalPatches == 0ull) {
+            d->_tessSkipped = YES;
+            continue;
+        }
+        if (totalPatches > UINT32_MAX) {
+            if (outErr) *outErr = @"drawPatches total patch*instance count exceeds 32-bit range";
+            return EINVAL;
+        }
+
+        const bool isTri = (pso->_vs.patch_type == 2u);
+        PhxMTLComputePipelineState *tessPso = phx_get_tess_pso(dev, isTri);
+        if (!tessPso) {
+            if (outErr) *outErr = @"failed to load builtin compute tessellator PSO";
+            return EIO;
+        }
+
+        const uint64_t maxF = std::max<uint64_t>(1ull, std::min<uint64_t>(64ull, pso->_maxTessellationFactor));
+        const uint64_t perPatchVerts = isTri
+                                           ? (5ull * maxF * maxF + 12ull * maxF + 9ull)
+                                           : (6ull * maxF * maxF + 12ull * maxF + 6ull);
+        uint64_t wantVerts = 0ull;
+        if (!mul_u64_checked(totalPatches, perPatchVerts, &wantVerts) || wantVerts > 1048576ull) {
+            wantVerts = 1048576ull;
+        }
+        const uint32_t maxOutVerts = static_cast<uint32_t>(wantVerts);
+        const uint64_t vbBytes = (static_cast<uint64_t>(maxOutVerts) * 32ull + 4095ull) & ~4095ull;
+
+        phx_bo_t *outVb = nullptr;
+        int brc = phx_bo_alloc(dev->_dev, vbBytes, 4096ull,
+                               PHX_AMDGPU_GEM_DOMAIN_GTT, 0u, 0u, 0u, &outVb);
+        if (brc == ENOMEM || brc == ENOSPC) {
+            [dev phxDrainCachesForBoPressure];
+            brc = phx_bo_alloc(dev->_dev, vbBytes, 4096ull,
+                               PHX_AMDGPU_GEM_DOMAIN_GTT, 0u, 0u, 0u, &outVb);
+        }
+        if (brc != 0 || !outVb) {
+            if (outErr) *outErr = @"failed to allocate tessellation vertex scratch BO";
+            return brc ? brc : ENOMEM;
+        }
+        ctx.extra_bos.push_back(outVb);
+
+        void *drawArgsCpu = nullptr;
+        uint64_t drawArgsVa = 0u;
+        int rc = ctx.alloc_ring(16u, 16u, &drawArgsCpu, &drawArgsVa);
+        if (rc != 0) return rc;
+        uint32_t initArgs[4] = { 0u, 1u, 0u, 0u };
+        memcpy(drawArgsCpu, initArgs, sizeof(initArgs));
+
+        PhxTessKernelParams kp{};
+        kp.patch_count        = patchCount;
+        kp.instance_count     = instCount;
+        kp.patch_start        = patchStart;
+        kp.base_instance      = baseInst;
+        kp.has_patch_idx_buf  = (d->_patchIndexBuffer && d->_patchIndexBuffer->_bo) ? 1u : 0u;
+        kp.has_indirect_args  = d->_isIndirect ? 1u : 0u;
+        kp.factor_step_func   = static_cast<uint32_t>(pso->_tessFactorStepFunction);
+        kp.factor_inst_stride = static_cast<uint32_t>(d->_tessFactorInstanceStride);
+        kp.partition_mode     = static_cast<uint32_t>(pso->_tessPartitionMode);
+        kp.output_winding_cw  = (pso->_tessOutputWindingOrder == MTLWindingClockwise) ? 1u : 0u;
+        kp.max_factor         = static_cast<float>(maxF);
+        kp.factor_scale       = pso->_tessFactorScaleEnabled ? d->_tessFactorScale : 1.0f;
+        kp.max_out_verts      = maxOutVerts;
+
+        void *paramCpu = nullptr;
+        uint64_t paramVa = 0u;
+        rc = ctx.alloc_ring(sizeof(kp), 16u, &paramCpu, &paramVa);
+        if (rc != 0) return rc;
+        memcpy(paramCpu, &kp, sizeof(kp));
+
+        void *rtblCpu = nullptr;
+        uint64_t rtblVa = 0u;
+        rc = ctx.alloc_ring(PHX_RES_TABLE_MIN_BYTES, 256u, &rtblCpu, &rtblVa);
+        if (rc != 0) return rc;
+        memset(rtblCpu, 0, PHX_RES_TABLE_MIN_BYTES);
+        uint64_t *tbl64 = static_cast<uint64_t *>(rtblCpu);
+
+        const uint64_t factorVa = phx_va_canonical(phx_buf_gpu_va(d->_tessFactorBuffer, d->_tessFactorOffset));
+        const uint64_t factorLen = d->_tessFactorBuffer->_length - d->_tessFactorOffset;
+        uint64_t patchIdxVa = phx_va_canonical(paramVa);
+        uint64_t patchIdxLen = sizeof(kp);
+        if (kp.has_patch_idx_buf) {
+            if (d->_patchIndexBufferOffset >= d->_patchIndexBuffer->_length) {
+                if (outErr) *outErr = @"patchIndexBufferOffset out of bounds";
+                return EINVAL;
+            }
+            patchIdxVa = phx_va_canonical(phx_buf_gpu_va(d->_patchIndexBuffer, d->_patchIndexBufferOffset));
+            patchIdxLen = d->_patchIndexBuffer->_length - d->_patchIndexBufferOffset;
+        }
+        if (indArgsVa == 0ull) {
+            indArgsVa = phx_va_canonical(paramVa);
+            indArgsLen = sizeof(kp);
+        }
+
+        tbl64[0] = phx_va_canonical(paramVa); tbl64[32] = sizeof(kp);
+        tbl64[1] = factorVa;                  tbl64[33] = factorLen;
+        tbl64[2] = patchIdxVa;                tbl64[34] = patchIdxLen;
+        tbl64[3] = indArgsVa;                 tbl64[35] = indArgsLen;
+        tbl64[4] = phx_va_canonical(outVb->gpu_va); tbl64[36] = outVb->size;
+        tbl64[5] = phx_va_canonical(drawArgsVa);    tbl64[37] = 16u;
+
+        const uint32_t tgX = 32u;
+        const uint32_t gridX = static_cast<uint32_t>((totalPatches + tgX - 1ull) / tgX);
+        const phx_compiled_shader_t *sh = nullptr;
+        uint64_t isaVa = 0ull;
+        NSError *varErr = nil;
+        if (![tessPso phxVariantForWGX:tgX y:1u z:1u outShader:&sh outIsaVa:&isaVa error:&varErr] ||
+            !sh || isaVa == 0ull) {
+            if (outErr) *outErr = @"failed to obtain tessellator compute shader variant";
+            return EIO;
+        }
+
+        if (!tcb_open || (tcb.cap_dw - tcb.len_dw < 128u)) {
+            if (tcb_open && tcb.len_dw > 0u) {
+                rc = ctx.submit_async(PHX_AMDGPU_HW_IP_GFX, tib_va, &tcb, nullptr);
+                if (rc != 0) return rc;
+            }
+            rc = ctx.begin_ib_slot(&tcb, &tib_va);
+            if (rc != 0) return rc;
+            int aerc = pm4_emit_acquire_mem_gfx11(&tcb, GFX11_GCR_CNTL_COMPUTE_ALL);
+            if (aerc != 0) return -aerc;
+            tcb_open = true;
+        }
+
+        gfx11_compute_state_t cst{};
+        cst.pgm_va = isaVa;
+        cst.pgm_rsrc1 = sh->rsrc1;
+        cst.pgm_rsrc2 = sh->rsrc2;
+        cst.pgm_rsrc3 = sh->rsrc3;
+        cst.num_thread_x = tgX;
+        cst.num_thread_y = 1u;
+        cst.num_thread_z = 1u;
+        cst.emit_static_mgmt = true;
+        cst.cu_en_se0 = 0xFFFFFFFFu;
+        cst.user_data[0] = static_cast<uint32_t>(phx_va_canonical(rtblVa) & 0xFFFFFFFFu);
+        cst.user_data[1] = static_cast<uint32_t>(phx_va_canonical(rtblVa) >> 32);
+        cst.num_user_data = 2u;
+        if (sh->user_sgpr_count >= 5u) {
+            cst.user_data[2] = gridX;
+            cst.user_data[3] = 1u;
+            cst.user_data[4] = 1u;
+            cst.num_user_data = 5u;
+        }
+        uint32_t dispInit = GFX11_TEST_KERNEL_DISPATCH_INITIATOR;
+        if (sh->wave_size == 64u) dispInit &= ~GFX11_CDI_CS_W32_EN;
+
+        int erc = pm4_emit_compute_state(&tcb, &cst);
+        if (erc == 0) erc = pm4_emit_dispatch_direct(&tcb, gridX, 1u, 1u, dispInit);
+        if (erc == 0) erc = pm4_emit_cs_partial_flush(&tcb);
+        if (erc == 0) erc = pm4_emit_acquire_mem_gfx11(&tcb, GFX11_GCR_CNTL_COMPUTE_ALL);
+        if (erc != 0) return -erc;
+
+        d->_tessOutVertsVA = phx_va_canonical(outVb->gpu_va);
+        d->_tessMaxOutVerts = maxOutVerts;
+        d->_tessIndirectDrawVA = phx_va_canonical(drawArgsVa);
+        d->_primType = MTLPrimitiveTypeTriangle;
+    }
+
+    if (tcb_open && tcb.len_dw > 0u) {
+        int rc = ctx.submit_async(PHX_AMDGPU_HW_IP_GFX, tib_va, &tcb, nullptr);
+        if (rc != 0) return rc;
+    }
+    return 0;
+}
+
+static int phx_prepare_mesh_draws(PhxMTLDevice *dev,
+                                  PhxExecCtx &ctx,
+                                  NSArray<PhxRenderDrawCmd *> *draws,
+                                  NSString **outErr) {
+    bool anyMesh = false;
+    for (PhxRenderDrawCmd *d in draws) {
+        if (d->_isMeshDraw) {
+            anyMesh = true;
+            break;
+        }
+    }
+    if (!anyMesh) return 0;
+
+    for (PhxRenderDrawCmd *d in draws) {
+        if (!d->_isMeshDraw) continue;
+        PhxMTLRenderPipelineState *pso = d->_pso;
+        if (!pso || !pso->_isMeshPipeline) {
+            if (outErr) *outErr = @"drawMesh requires a mesh render pipeline state";
+            return EINVAL;
+        }
+        if (d->_threadsPerMeshTG.width == 0u || d->_threadsPerMeshTG.height == 0u ||
+            d->_threadsPerMeshTG.depth == 0u ||
+            d->_threadsPerMeshTG.width > 256u || d->_threadsPerMeshTG.height > 256u ||
+            d->_threadsPerMeshTG.depth > 256u) {
+            if (outErr) *outErr = @"threadsPerMeshThreadgroup must be 1..256 on GFX11";
+            return EINVAL;
+        }
+        const uint64_t mProd = static_cast<uint64_t>(d->_threadsPerMeshTG.width) *
+                               static_cast<uint64_t>(d->_threadsPerMeshTG.height) *
+                               static_cast<uint64_t>(d->_threadsPerMeshTG.depth);
+        if (mProd == 0ull || mProd > 256ull) {
+            if (outErr) *outErr = @"threadsPerMeshThreadgroup must be 1..256 on GFX11";
+            return EINVAL;
+        }
+
+        if (!pso->_objFn) {
+            if (!d->_isIndirect) {
+                uint64_t gx = d->_meshGridDim.width;
+                uint64_t gy = d->_meshGridDim.height;
+                uint64_t gz = d->_meshGridDim.depth;
+                if (d->_isMeshThreads) {
+                    /* Metal spec: without an object shader, drawMeshThreads rounds DOWN. */
+                    gx /= d->_threadsPerMeshTG.width;
+                    gy /= d->_threadsPerMeshTG.height;
+                    gz /= d->_threadsPerMeshTG.depth;
+                }
+                if (gx == 0ull || gy == 0ull || gz == 0ull) {
+                    d->_meshSkipped = YES;
+                    continue;
+                }
+                if (gx > UINT32_MAX || gy > UINT32_MAX || gz > UINT32_MAX) {
+                    if (outErr) *outErr = @"mesh grid dimensions exceed 32-bit range";
+                    return EINVAL;
+                }
+                d->_meshResolvedGrid[0] = static_cast<uint32_t>(gx);
+                d->_meshResolvedGrid[1] = static_cast<uint32_t>(gy);
+                d->_meshResolvedGrid[2] = static_cast<uint32_t>(gz);
+            }
+            continue;
+        }
+
+        /* Object + Mesh pipeline: run Object shader as a GFX11 Compute pre-pass. */
+        const uint64_t otx = d->_threadsPerObjTG.width;
+        const uint64_t oty = d->_threadsPerObjTG.height;
+        const uint64_t otz = d->_threadsPerObjTG.depth;
+        if (otx == 0ull || oty == 0ull || otz == 0ull ||
+            otx > 1024ull || oty > 1024ull || otz > 1024ull ||
+            (otx * oty * otz) > 1024ull) {
+            if (outErr) *outErr = @"threadsPerObjectThreadgroup must be 1..1024";
+            return EINVAL;
+        }
+
+        uint32_t gx = 0u, gy = 0u, gz = 0u;
+        uint32_t partX = 0u, partY = 0u, partZ = 0u;
+        bool usePartialTG = false;
+        if (d->_isIndirect) {
+            PhxMTLBuffer *ib = d->_indirectBuffer;
+            uint64_t indEnd = 0ull;
+            if (!ib || !ib->_bo || (d->_indirectOffset & 3u) != 0u ||
+                !add_u64_checked(d->_indirectOffset, sizeof(MTLDispatchThreadgroupsIndirectArguments), &indEnd) ||
+                indEnd > ib->_length) {
+                if (outErr) *outErr = @"indirect drawMesh invalid indirectBuffer range";
+                return EINVAL;
+            }
+            if (ctx.last_seq != 0u) {
+                int wrc = ctx.wait_pending_slot();
+                if (wrc != 0) return wrc;
+            }
+            MTLDispatchThreadgroupsIndirectArguments ia{};
+            uint8_t *cpu = phx_buf_cpu_ptr(ib);
+            if (cpu) {
+                memcpy(&ia, cpu + d->_indirectOffset, sizeof(ia));
+            } else {
+                void *stgCpu = nullptr;
+                uint64_t stgVa = 0u;
+                int arc = ctx.alloc_ring(16u, 16u, &stgCpu, &stgVa);
+                if (arc != 0) return arc;
+                pm4_cmdbuf_t rcb{};
+                uint64_t rib_va = 0u;
+                arc = ctx.begin_ib_slot(&rcb, &rib_va);
+                if (arc != 0) return arc;
+                int erc = pm4_emit_acquire_mem_gfx11(&rcb, GFX11_GCR_CNTL_COMPUTE_ALL);
+                if (erc == 0) {
+                    erc = pm4_emit_dma_data_copy(&rcb, phx_va_canonical(stgVa),
+                                                 phx_va_canonical(phx_buf_gpu_va(ib, d->_indirectOffset)),
+                                                 static_cast<uint32_t>(sizeof(ia)));
+                }
+                if (erc == 0) erc = pm4_emit_acquire_mem_gfx11(&rcb, GFX11_GCR_CNTL_COMPUTE_ALL);
+                if (erc != 0) return -erc;
+                arc = ctx.submit_and_wait(PHX_AMDGPU_HW_IP_GFX, rib_va, &rcb);
+                if (arc != 0) return arc;
+                memcpy(&ia, stgCpu, sizeof(ia));
+            }
+            gx = ia.threadgroupsPerGrid[0];
+            gy = ia.threadgroupsPerGrid[1];
+            gz = ia.threadgroupsPerGrid[2];
+        } else if (d->_isMeshThreads) {
+            if (d->_meshGridDim.width == 0u || d->_meshGridDim.height == 0u || d->_meshGridDim.depth == 0u) {
+                d->_meshSkipped = YES;
+                continue;
+            }
+            const uint64_t cgx = ((d->_meshGridDim.width  - 1ull) / otx) + 1ull;
+            const uint64_t cgy = ((d->_meshGridDim.height - 1ull) / oty) + 1ull;
+            const uint64_t cgz = ((d->_meshGridDim.depth  - 1ull) / otz) + 1ull;
+            if (cgx > UINT32_MAX || cgy > UINT32_MAX || cgz > UINT32_MAX) {
+                if (outErr) *outErr = @"object grid dimensions exceed 32-bit range";
+                return EINVAL;
+            }
+            gx = static_cast<uint32_t>(cgx);
+            gy = static_cast<uint32_t>(cgy);
+            gz = static_cast<uint32_t>(cgz);
+            const uint32_t remX = static_cast<uint32_t>(d->_meshGridDim.width  % otx);
+            const uint32_t remY = static_cast<uint32_t>(d->_meshGridDim.height % oty);
+            const uint32_t remZ = static_cast<uint32_t>(d->_meshGridDim.depth  % otz);
+            usePartialTG = (remX != 0u || remY != 0u || remZ != 0u);
+            if (usePartialTG) {
+                /* GFX11 PARTIAL_TG_EN requires non-zero partial count on every axis. */
+                partX = remX ? remX : static_cast<uint32_t>(otx);
+                partY = remY ? remY : static_cast<uint32_t>(oty);
+                partZ = remZ ? remZ : static_cast<uint32_t>(otz);
+            }
+        } else {
+            if (d->_meshGridDim.width > UINT32_MAX || d->_meshGridDim.height > UINT32_MAX ||
+                d->_meshGridDim.depth > UINT32_MAX) {
+                if (outErr) *outErr = @"object grid dimensions exceed 32-bit range";
+                return EINVAL;
+            }
+            gx = static_cast<uint32_t>(d->_meshGridDim.width);
+            gy = static_cast<uint32_t>(d->_meshGridDim.height);
+            gz = static_cast<uint32_t>(d->_meshGridDim.depth);
+        }
+
+        uint64_t totalObjTGs = 0ull;
+        if (!mul_u64_checked(gx, gy, &totalObjTGs) || !mul_u64_checked(totalObjTGs, gz, &totalObjTGs)) {
+            if (outErr) *outErr = @"object grid threadgroup count overflow";
+            return EINVAL;
+        }
+        if (totalObjTGs == 0ull) {
+            d->_meshSkipped = YES;
+            continue;
+        }
+        if (totalObjTGs > 65536ull) {
+            if (outErr) *outErr = @"object grid exceeds 65536 threadgroups";
+            return ENOTSUP;
+        }
+
+        const phx_compiled_shader_t *objSh = nullptr;
+        uint64_t objVa = 0ull;
+        NSError *varErr = nil;
+        if (![pso phxObjVariantForWGX:static_cast<uint32_t>(otx)
+                                    y:static_cast<uint32_t>(oty)
+                                    z:static_cast<uint32_t>(otz)
+                               outObj:&objSh
+                                outVa:&objVa
+                                error:&varErr] ||
+            !objSh || objVa == 0ull) {
+            if (outErr) *outErr = varErr ? varErr.localizedDescription : @"failed compiling object shader variant";
+            return EIO;
+        }
+
+        uint64_t totalLds = objSh->lds_bytes;
+        for (uint32_t ti = 0u; ti < PHX_GFX_MAX_BUF_SLOTS; ++ti) {
+            if (d->_objTgMemLengths[ti] > 0u) {
+                totalLds = (totalLds + 15ull) & ~15ull;
+                if (!add_u64_checked(totalLds, static_cast<uint64_t>(d->_objTgMemLengths[ti]), &totalLds) ||
+                    totalLds > 65536ull) {
+                    if (outErr) *outErr = @"object threadgroup memory exceeds 64 KiB LDS limit";
+                    return ENOTSUP;
+                }
+            }
+        }
+        const uint32_t ldsAlloc = static_cast<uint32_t>((totalLds + 1023ull) & ~1023ull) / 512u;
+        const uint32_t rsrc2WithLds = (objSh->rsrc2 & ~(0x1FFu << 15)) | GFX11_RSRC2_LDS_SIZE(ldsAlloc);
+
+        if (objSh->scratch_bytes_per_wave > 0u) {
+            const uint32_t needWaveBytes = (objSh->scratch_bytes_per_wave + 255u) & ~255u;
+            if (needWaveBytes > PHX_MAX_SCRATCH_BYTES_PER_WAVE) {
+                if (outErr) *outErr = @"object shader scratch exceeds limit";
+                return ENOTSUP;
+            }
+            if (!dev->_computeScratchBo || needWaveBytes > dev->_computeScratchWaveBytes) {
+                if (ctx.last_seq != 0u) {
+                    int wrc = ctx.wait_pending_slot();
+                    if (wrc != 0) return wrc;
+                }
+                if (dev->_computeScratchBo) {
+                    int drc = ctx.drain_all_slots();
+                    if (drc != 0) {
+                        [dev phxQuarantineBo:dev->_computeScratchBo];
+                        dev->_computeScratchBo = nullptr;
+                        dev->_computeScratchWaveBytes = 0u;
+                        return drc;
+                    }
+                }
+                const uint64_t boBytes = (static_cast<uint64_t>(kPhxPhoenixScratchWaves) * needWaveBytes + 4095ull) & ~4095ull;
+                phx_bo_t *newScratch = nullptr;
+                int src = phx_bo_alloc(dev->_dev, boBytes, 4096ull, PHX_AMDGPU_GEM_DOMAIN_GTT, 0u, 0u, 0u, &newScratch);
+                if (src != 0 || !newScratch) {
+                    if (outErr) *outErr = @"failed to allocate object shader scratch BO";
+                    return src ? src : ENOMEM;
+                }
+                if (dev->_computeScratchBo) phx_bo_free(dev->_dev, dev->_computeScratchBo);
+                dev->_computeScratchBo = newScratch;
+                dev->_computeScratchWaveBytes = needWaveBytes;
+            }
+        }
+
+        if (pso->_payloadMemoryLength > 32768u) {
+            if (outErr) *outErr = @"object->mesh payloadMemoryLength exceeds 32 KiB limit";
+            return ENOTSUP;
+        }
+        const uint32_t rawPayload = static_cast<uint32_t>(std::max<NSUInteger>(pso->_payloadMemoryLength, 256u));
+        const uint32_t payloadStride = (rawPayload + 255u) & ~255u;
+        const uint64_t payloadBoBytes = (totalObjTGs * static_cast<uint64_t>(payloadStride) + 4095ull) & ~4095ull;
+        const uint64_t gridBoBytes = (totalObjTGs * 16ull + 4095ull) & ~4095ull;
+
+        phx_bo_t *payloadBo = nullptr;
+        int brc = phx_bo_alloc(dev->_dev, payloadBoBytes, 4096ull,
+                               PHX_AMDGPU_GEM_DOMAIN_GTT, 0u, 0u, 0u, &payloadBo);
+        if (brc == ENOMEM || brc == ENOSPC) {
+            [dev phxDrainCachesForBoPressure];
+            brc = phx_bo_alloc(dev->_dev, payloadBoBytes, 4096ull,
+                               PHX_AMDGPU_GEM_DOMAIN_GTT, 0u, 0u, 0u, &payloadBo);
+        }
+        if (brc != 0 || !payloadBo) {
+            if (outErr) *outErr = @"failed to allocate object->mesh payload BO";
+            return brc ? brc : ENOMEM;
+        }
+        ctx.extra_bos.push_back(payloadBo);
+
+        phx_bo_t *gridBo = nullptr;
+        brc = phx_bo_alloc(dev->_dev, gridBoBytes, 4096ull,
+                           PHX_AMDGPU_GEM_DOMAIN_GTT, PHX_AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED, 1u, 0u, &gridBo);
+        if (brc != 0 || !gridBo || !gridBo->cpu_ptr) {
+            if (gridBo) phx_bo_free(dev->_dev, gridBo);
+            if (outErr) *outErr = @"failed to allocate object mesh_grid_properties BO";
+            return brc ? brc : ENOMEM;
+        }
+        memset(gridBo->cpu_ptr, 0, static_cast<size_t>(totalObjTGs * 16ull));
+        ctx.extra_bos.push_back(gridBo);
+
+        uint32_t objTexWriteMask[PHX_GFX_IMAGE_MASK_WORDS] = {};
+        for (uint32_t bi = 0u; bi < objSh->num_bindings && bi < PHX_MAX_SHADER_BINDINGS; ++bi) {
+            if (objSh->bindings[bi].kind == PHX_BIND_TEXTURE &&
+                (objSh->bindings[bi].access_flags & 2u) != 0u &&
+                objSh->bindings[bi].metal_index < PHX_GFX_MAX_TEX_SLOTS) {
+                phx_tex_mask_set(objTexWriteMask, objSh->bindings[bi].metal_index);
+            }
+        }
+
+        phx_mesh_info_t objInfo{};
+        objInfo.payload_va = phx_va_canonical(payloadBo->gpu_va);
+        objInfo.grid_out_va = phx_va_canonical(gridBo->gpu_va);
+        objInfo.payload_stride = payloadStride;
+
+        uint64_t objRtblVa = 0u;
+        int rc = phx_populate_gfx_res_table(ctx,
+                                            d->_objBuffers, d->_objTextures, d->_objSamplers,
+                                            d->_objSampLod,
+                                            objSh->inline_sampler_srds,
+                                            objSh->num_inline_samplers,
+                                            PHX_USAGE_CS_READ | PHX_USAGE_CS_WRITE,
+                                            PHX_USAGE_CS_READ | PHX_USAGE_CS_WRITE,
+                                            objTexWriteMask,
+                                            /*write_attr_srd=*/false,
+                                            0u, 0u,
+                                            nullptr, nullptr, nullptr, 0u,
+                                            &objRtblVa,
+                                            reinterpret_cast<const phx_tess_info_t *>(&objInfo));
+        if (rc != 0) {
+            if (outErr) *outErr = @"failed to populate object shader resource table";
+            return rc;
+        }
+
+        pm4_cmdbuf_t ocb{};
+        uint64_t oib_va = 0u;
+        rc = ctx.begin_ib_slot(&ocb, &oib_va);
+        if (rc != 0) return rc;
+        int erc = pm4_emit_acquire_mem_gfx11(&ocb, GFX11_GCR_CNTL_COMPUTE_ALL);
+        gfx11_compute_state_t cst{};
+        cst.pgm_va = objVa;
+        cst.pgm_rsrc1 = objSh->rsrc1;
+        cst.pgm_rsrc2 = rsrc2WithLds;
+        cst.pgm_rsrc3 = objSh->rsrc3;
+        cst.num_thread_x = static_cast<uint32_t>(otx);
+        cst.num_thread_y = static_cast<uint32_t>(oty);
+        cst.num_thread_z = static_cast<uint32_t>(otz);
+        cst.partial_thread_x = partX;
+        cst.partial_thread_y = partY;
+        cst.partial_thread_z = partZ;
+        cst.emit_static_mgmt = true;
+        cst.cu_en_se0 = 0xFFFFFFFFu;
+        cst.user_data[0] = static_cast<uint32_t>(objRtblVa & 0xFFFFFFFFu);
+        cst.user_data[1] = static_cast<uint32_t>(objRtblVa >> 32);
+        cst.num_user_data = 2u;
+        if (objSh->user_sgpr_count >= 5u) {
+            cst.user_data[2] = gx;
+            cst.user_data[3] = gy;
+            cst.user_data[4] = gz;
+            cst.num_user_data = 5u;
+        }
+        if (objSh->scratch_bytes_per_wave > 0u) {
+            cst.scratch_va = dev->_computeScratchBo->gpu_va;
+            cst.tmpring_size =
+                GFX11_TMPRING_WAVES(kPhxPhoenixScratchWaves) |
+                GFX11_TMPRING_WAVESIZE(dev->_computeScratchWaveBytes >> 8u);
+        }
+        uint32_t dispInit = GFX11_TEST_KERNEL_DISPATCH_INITIATOR;
+        if (objSh->wave_size == 64u) dispInit &= ~GFX11_CDI_CS_W32_EN;
+        if (usePartialTG) dispInit |= GFX11_CDI_PARTIAL_TG_EN;
+
+        if (erc == 0) erc = pm4_emit_compute_state(&ocb, &cst);
+        if (erc == 0) erc = pm4_emit_dispatch_direct(&ocb, gx, gy, gz, dispInit);
+        if (erc == 0) erc = pm4_emit_cs_partial_flush(&ocb);
+        if (erc == 0) erc = pm4_emit_acquire_mem_gfx11(&ocb, GFX11_GCR_CNTL_COMPUTE_ALL);
+        if (erc != 0) return -erc;
+
+        rc = ctx.submit_and_wait(PHX_AMDGPU_HW_IP_GFX, oib_va, &ocb);
+        if (rc != 0) {
+            if (outErr) *outErr = [NSString stringWithFormat:@"object shader dispatch failed (%d)", rc];
+            return rc;
+        }
+
+        const uint32_t *gridOut = static_cast<const uint32_t *>(gridBo->cpu_ptr);
+        std::vector<PhxMeshSubDispatch> subs;
+        for (uint32_t oz = 0u; oz < gz; ++oz) {
+            for (uint32_t oy = 0u; oy < gy; ++oy) {
+                for (uint32_t ox = 0u; ox < gx; ++ox) {
+                    const uint64_t oid = static_cast<uint64_t>(ox) +
+                                         static_cast<uint64_t>(gx) * (static_cast<uint64_t>(oy) +
+                                                                      static_cast<uint64_t>(gy) * oz);
+                    const uint32_t mx = gridOut[oid * 4u + 0u];
+                    const uint32_t my = gridOut[oid * 4u + 1u];
+                    const uint32_t mz = gridOut[oid * 4u + 2u];
+                    if (mx > 0u && my > 0u && mz > 0u) {
+                        PhxMeshSubDispatch sd{};
+                        sd.payloadVa = phx_va_canonical(payloadBo->gpu_va + oid * static_cast<uint64_t>(payloadStride));
+                        sd.ox = ox; sd.oy = oy; sd.oz = oz;
+                        sd.mx = mx; sd.my = my; sd.mz = mz;
+                        subs.push_back(sd);
+                    }
+                }
+            }
+        }
+        if (subs.empty()) {
+            d->_meshSkipped = YES;
+        } else {
+            d->_meshSubDispatches = [NSData dataWithBytes:subs.data()
+                                                   length:subs.size() * sizeof(PhxMeshSubDispatch)];
+            d->_meshPayloadStride = payloadStride;
+        }
+    }
+    return 0;
 }
 
 /* --------------------------------------------------------------------------
@@ -3546,7 +4717,32 @@ static const void *const kPhxExecQueueSpecificKey = &kPhxExecQueueSpecificKey;
         }
     }
 
-    for (PhxComputeDispatchCmd *cmd in batch->_dispatches) {
+    NSMutableArray<PhxComputeDispatchCmd *> *workList =
+        [NSMutableArray arrayWithArray:batch->_dispatches];
+    for (NSUInteger wi = 0u; wi < workList.count; ++wi) {
+        PhxComputeDispatchCmd *cmd = workList[wi];
+        if (cmd->_isIcbExec) {
+            /* Drain any prior GPU writes (in this encoder or earlier batches) before reading ICB. */
+            int frc = flush_compute_ib(/*sync=*/true);
+            if (frc != 0) return frc;
+            uint32_t loc = 0u, len = 0u;
+            int rrc = phx_read_icb_exec_range(ctx, cmd->_icb, cmd->_icbRange,
+                                              cmd->_icbRangeBuf, cmd->_icbRangeOff,
+                                              &loc, &len, outErr);
+            if (rrc != 0) return rrc;
+            if (len > 0u) {
+                NSMutableArray<PhxComputeDispatchCmd *> *expanded = [NSMutableArray arrayWithCapacity:len];
+                int erc = phx_expand_compute_icb(self->_device, cmd, loc, len, expanded, outErr);
+                if (erc != 0) return erc;
+                if (expanded.count > 0u) {
+                    /* Retain expanded PSOs/bindings on batch until after commit waits for GPU seq. */
+                    [batch->_usedResources addObjectsFromArray:expanded];
+                    NSIndexSet *iset = [NSIndexSet indexSetWithIndexesInRange:NSMakeRange(wi + 1u, expanded.count)];
+                    [workList insertObjects:expanded atIndexes:iset];
+                }
+            }
+            continue;
+        }
         PhxMTLComputePipelineState *pso = cmd->_pso;
         if (!pso || pso->_isaAlloc.gpu_va == 0ull) {
             if (outErr) *outErr = @"compute dispatch missing pipeline state or ISA VA";
@@ -3992,10 +5188,14 @@ static const void *const kPhxExecQueueSpecificKey = &kPhxExecQueueSpecificKey;
 
         int erc = 0;
         if (ib_dispatches > 0u) {
-            /* Keep unified 2 MiB GL2 hot across consecutive dispatches in the same IB. */
+            /* Keep unified 2 MiB GL2 hot across consecutive dispatches in the same IB,
+             * escalating to full GL2 flush on explicit barriers (e.g. ICB setBarrier). */
             erc = pm4_emit_cs_partial_flush(&cb);
             if (erc == 0) {
-                erc = pm4_emit_acquire_mem_gfx11(&cb, GFX11_GCR_CNTL_COMPUTE_L1_ONLY);
+                erc = pm4_emit_acquire_mem_gfx11(
+                    &cb,
+                    cmd->_barrierBeforeDispatch ? GFX11_GCR_CNTL_COMPUTE_ALL
+                                                : GFX11_GCR_CNTL_COMPUTE_L1_ONLY);
             }
         }
         const bool same_state =
@@ -4081,6 +5281,99 @@ static const void *const kPhxExecQueueSpecificKey = &kPhxExecQueueSpecificKey;
                       ctx:(PhxExecCtx &)ctx
           dirtyShadowOuts:(NSMutableSet<PhxMTLTexture *> *)dirtyShadowOuts
                    errMsg:(NSString **)outErr {
+    /* M9A: Expand any ICB executions before starting the render pass IB.
+     * Wait for prior GPU batches so GPU-encoded ICB slots & Private rangeBufs are coherent. */
+    NSArray<PhxRenderDrawCmd *> *drawsToRun = batch->_draws;
+    if (batch->_hasIcbExec && batch->_draws.count > 0u) {
+        if (ctx.last_seq != 0u) {
+            int wrc = ctx.wait_pending_slot();
+            if (wrc != 0) return wrc;
+        }
+        NSMutableArray<PhxRenderDrawCmd *> *expanded =
+            [NSMutableArray arrayWithCapacity:batch->_draws.count];
+        for (PhxRenderDrawCmd *d in batch->_draws) {
+            if (!d->_isIcbExec) {
+                [expanded addObject:d];
+            } else {
+                uint32_t loc = 0u, len = 0u;
+                int rrc = phx_read_icb_exec_range(ctx, d->_icb, d->_icbRange,
+                                                  d->_icbRangeBuf, d->_icbRangeOff,
+                                                  &loc, &len, outErr);
+                if (rrc != 0) return rrc;
+                if (len > 0u) {
+                    int erc2 = phx_expand_render_icb(self->_device, d, loc, len, expanded, outErr);
+                    if (erc2 != 0) return erc2;
+                }
+            }
+        }
+        /* Retain expanded PSOs/DSSs on batch until after commit waits for GPU completion. */
+        if (expanded.count > 0u) {
+            [batch->_usedResources addObjectsFromArray:expanded];
+        }
+        drawsToRun = expanded;
+    }
+
+    /* Pre-sync any dirty parent buffers or shadow textures read by pre-pass tess/object shaders. */
+    if (batch->_hasPatchDraw || batch->_hasMeshDraw || batch->_hasIcbExec) {
+        if (dirtyShadowOuts.count > 0u) {
+            NSMutableArray<PhxMTLTexture *> *preFlushes = nil;
+            auto check_pre_buf = [&](PhxMTLBuffer *b) {
+                if (!b) return;
+                for (PhxMTLTexture *st in dirtyShadowOuts) {
+                    if (st->_bufferShadow && st->_parentBuffer == b) {
+                        if (!preFlushes) preFlushes = [NSMutableArray array];
+                        if (![preFlushes containsObject:st]) [preFlushes addObject:st];
+                    }
+                }
+            };
+            for (PhxRenderDrawCmd *d in drawsToRun) {
+                if (d->_isPatchDraw) {
+                    check_pre_buf(d->_tessFactorBuffer);
+                    check_pre_buf(d->_patchIndexBuffer);
+                    check_pre_buf(d->_indirectBuffer);
+                }
+                if (d->_isMeshDraw) {
+                    for (uint32_t bi = 0u; bi < PHX_GFX_MAX_BUF_SLOTS; ++bi) {
+                        if (d->_objBuffers[bi]) check_pre_buf(d->_objBuffers[bi]->_buffer);
+                    }
+                    check_pre_buf(d->_indirectBuffer);
+                }
+            }
+            if (preFlushes.count > 0u) {
+                if (ctx.last_seq != 0u) {
+                    int wrc = ctx.wait_pending_slot();
+                    if (wrc != 0) return wrc;
+                }
+                for (PhxMTLTexture *st in preFlushes) {
+                    [st phxSyncToParentBuffer];
+                    [dirtyShadowOuts removeObject:st];
+                }
+            }
+        }
+        for (PhxRenderDrawCmd *d in drawsToRun) {
+            if (!d->_isMeshDraw) continue;
+            for (uint32_t ti = 0u; ti < PHX_GFX_MAX_TEX_SLOTS; ++ti) {
+                PhxMTLTexture *ot = d->_objTextures[ti];
+                if (ot && ot->_iosurfaceShadow) [ot phxSyncFromIOSurfaceIfNeeded];
+                if (ot && ot->_bufferShadow && ![dirtyShadowOuts containsObject:[ot phxSyncRoot]]) {
+                    [ot phxSyncFromParentBuffer];
+                }
+            }
+        }
+    }
+
+    /* M9C: Run pre-pass compute tessellation for any patch draws before opening the render pass IB. */
+    if (batch->_hasPatchDraw || batch->_hasIcbExec) {
+        int trc = phx_prepare_patch_draws(self->_device, ctx, drawsToRun, outErr);
+        if (trc != 0) return trc;
+    }
+
+    /* M9D: Run pre-pass Object shaders (and resolve mesh grid dims) before opening the render pass IB. */
+    if (batch->_hasMeshDraw) {
+        int mrc = phx_prepare_mesh_draws(self->_device, ctx, drawsToRun, outErr);
+        if (mrc != 0) return mrc;
+    }
+
     bool has_any_color = false;
     uint32_t max_mrt_count = 0u;
     for (uint32_t i = 0u; i < 8u; ++i) {
@@ -4467,10 +5760,12 @@ static const void *const kPhxExecQueueSpecificKey = &kPhxExecQueueSpecificKey;
                     }
                 }
             };
-            for (PhxRenderDrawCmd *draw in batch->_draws) {
+            for (PhxRenderDrawCmd *draw in drawsToRun) {
                 for (uint32_t bi = 0u; bi < PHX_GFX_MAX_BUF_SLOTS; ++bi) {
                     if (draw->_vsBuffers[bi]) check_rp_buf(draw->_vsBuffers[bi]->_buffer);
                     if (draw->_fsBuffers[bi]) check_rp_buf(draw->_fsBuffers[bi]->_buffer);
+                    if (draw->_objBuffers[bi]) check_rp_buf(draw->_objBuffers[bi]->_buffer);
+                    if (draw->_meshBuffers[bi]) check_rp_buf(draw->_meshBuffers[bi]->_buffer);
                 }
                 if (draw->_indexBuffer) check_rp_buf(draw->_indexBuffer);
                 if (draw->_indirectBuffer) check_rp_buf(draw->_indirectBuffer);
@@ -4517,12 +5812,16 @@ static const void *const kPhxExecQueueSpecificKey = &kPhxExecQueueSpecificKey;
             [seenBufShadowIn addObject:root];
             [cpuShadowIns addObject:t];
         };
-        for (PhxRenderDrawCmd *draw in batch->_draws) {
+        for (PhxRenderDrawCmd *draw in drawsToRun) {
             for (uint32_t ti = 0u; ti < PHX_GFX_MAX_TEX_SLOTS; ++ti) {
                 enqueue_shadow_in(draw->_vsTextures[ti], /*skipRtMatch=*/true);
                 enqueue_shadow_in(draw->_fsTextures[ti], /*skipRtMatch=*/true);
+                enqueue_shadow_in(draw->_objTextures[ti], /*skipRtMatch=*/true);
+                enqueue_shadow_in(draw->_meshTextures[ti], /*skipRtMatch=*/true);
                 enqueue_buf_shadow_in(draw->_vsTextures[ti]);
                 enqueue_buf_shadow_in(draw->_fsTextures[ti]);
+                enqueue_buf_shadow_in(draw->_objTextures[ti]);
+                enqueue_buf_shadow_in(draw->_meshTextures[ti]);
             }
         }
         for (id res in batch->_usedResources) {
@@ -5060,7 +6359,7 @@ static const void *const kPhxExecQueueSpecificKey = &kPhxExecQueueSpecificKey;
 
     const uint32_t numMrts = max_mrt_count ? max_mrt_count : 1u;
 
-    if (batch->_draws.count > 0u) {
+    if (drawsToRun.count > 0u) {
         /* Reserve room for pass setup (~660 dw with MRT8+MSAA) + first draw (~360 dw) + flush. */
         if (cb.cap_dw - cb.len_dw < 1040u) {
             int erc = pm4_emit_gfx_flush_cb_db(&cb);
@@ -5171,7 +6470,8 @@ static const void *const kPhxExecQueueSpecificKey = &kPhxExecQueueSpecificKey;
             if (a == b) return true;
             if (!a || !b) return false;
             if (a->_buffer != b->_buffer || a->_offset != b->_offset ||
-                a->_attributeStride != b->_attributeStride) return false;
+                a->_attributeStride != b->_attributeStride ||
+                a->_rawGpuVA != b->_rawGpuVA || a->_rawGpuSize != b->_rawGpuSize) return false;
             if (a->_inlineBytes == b->_inlineBytes) return true;
             if (!a->_inlineBytes || !b->_inlineBytes) return false;
             return [a->_inlineBytes isEqualToData:b->_inlineBytes];
@@ -5209,9 +6509,16 @@ static const void *const kPhxExecQueueSpecificKey = &kPhxExecQueueSpecificKey;
         }
         uint32_t diag3DrawIdx = 0u;
 
-        for (PhxRenderDrawCmd *draw in batch->_draws) {
+        for (PhxRenderDrawCmd *draw in drawsToRun) {
+            if (draw->_isPatchDraw && draw->_tessSkipped) {
+                continue;
+            }
+            if (draw->_isMeshDraw && draw->_meshSkipped) {
+                continue;
+            }
             const NSUInteger drawCount = draw->_isIndexed ? draw->_indexCount : draw->_vertexCount;
-            if (!draw->_isIndirect && (drawCount == 0u || draw->_instanceCount == 0u)) {
+            if (!draw->_isPatchDraw && !draw->_isMeshDraw && !draw->_isIndirect &&
+                (drawCount == 0u || draw->_instanceCount == 0u)) {
                 continue;
             }
             PhxMTLRenderPipelineState *pso = draw->_pso;
@@ -5238,28 +6545,97 @@ static const void *const kPhxExecQueueSpecificKey = &kPhxExecQueueSpecificKey;
             }
             uint32_t prim_type = 0u;
             uint32_t num_verts_per_prim = 3u;
-            if (!map_primitive_type(draw->_primType, &prim_type, &num_verts_per_prim)) {
-                if (outErr) *outErr = @"unsupported MTLPrimitiveType";
-                return ENOTSUP;
-            }
-
             const phx_compiled_vs_t *vs = nullptr;
             uint64_t vsVa = 0ull;
             NSError *varErr = nil;
-            if (![pso phxVsVariantForNumVerts:num_verts_per_prim
-                                        outVs:&vs
-                                        outVa:&vsVa
-                                        error:&varErr] ||
-                !vs || vsVa == 0ull) {
-                if (outErr) {
-                    *outErr = varErr ? varErr.localizedDescription
-                                     : @"failed to specialize VS variant for primitive topology";
+            if (draw->_isMeshDraw) {
+                if (!pso->_isMeshPipeline) {
+                    if (outErr) *outErr = @"drawMesh requires a mesh render pipeline";
+                    return EINVAL;
                 }
-                return EIO;
+                if (![pso phxMeshVariantForWGX:static_cast<uint32_t>(draw->_threadsPerMeshTG.width)
+                                             y:static_cast<uint32_t>(draw->_threadsPerMeshTG.height)
+                                             z:static_cast<uint32_t>(draw->_threadsPerMeshTG.depth)
+                                         outMs:&vs
+                                         outVa:&vsVa
+                                         error:&varErr] ||
+                    !vs || vsVa == 0ull) {
+                    if (outErr) {
+                        *outErr = varErr ? varErr.localizedDescription
+                                         : @"failed to specialize mesh shader variant";
+                    }
+                    return EIO;
+                }
+            } else {
+                if (!map_primitive_type(draw->_primType, &prim_type, &num_verts_per_prim)) {
+                    if (outErr) *outErr = @"unsupported MTLPrimitiveType";
+                    return ENOTSUP;
+                }
+                if (![pso phxVsVariantForNumVerts:num_verts_per_prim
+                                            outVs:&vs
+                                            outVa:&vsVa
+                                            error:&varErr] ||
+                    !vs || vsVa == 0ull) {
+                    if (outErr) {
+                        *outErr = varErr ? varErr.localizedDescription
+                                         : @"failed to specialize VS variant for primitive topology";
+                    }
+                    return EIO;
+                }
             }
 
             uint64_t indirect_va = 0u;
-            if (draw->_isIndirect) {
+            phx_tess_info_t tessInfo{};
+            const phx_tess_info_t *tessInfoPtr = nullptr;
+            if (draw->_isMeshDraw) {
+                if (draw->_isIndirect && !pso->_objFn) {
+                    PhxMTLBuffer *indBuf = draw->_indirectBuffer;
+                    if (!indBuf || !indBuf->_bo) {
+                        if (outErr) *outErr = @"indirect mesh draw missing indirect buffer BO";
+                        return EINVAL;
+                    }
+                    if ((draw->_indirectOffset & 3u) != 0u) {
+                        if (outErr) *outErr = @"indirect mesh draw offset must be 4-byte aligned";
+                        return EINVAL;
+                    }
+                    uint64_t indEnd = 0u;
+                    if (!add_u64_checked(draw->_indirectOffset, 12ull, &indEnd) ||
+                        indEnd > indBuf->_length) {
+                        if (outErr) *outErr = @"indirect mesh draw buffer range out of bounds";
+                        return EINVAL;
+                    }
+                    indirect_va = phx_va_canonical(phx_buf_gpu_va(indBuf, draw->_indirectOffset));
+                    if (indBuf->_resId != 0u) {
+                        uint32_t bar = 0u;
+                        (void)phx_planner_transition(&ctx.planner, indBuf->_resId, PHX_USAGE_VS_READ, &bar);
+                    }
+                }
+            } else if (draw->_isPatchDraw) {
+                indirect_va = draw->_tessIndirectDrawVA;
+                tessInfo.tess_vb_va = draw->_tessOutVertsVA;
+                tessInfo.num_cp_per_patch = static_cast<uint32_t>(draw->_patchControlPointCount);
+                tessInfo.patch_count = static_cast<uint32_t>(draw->_patchCount);
+                tessInfo.max_tess_verts = draw->_tessMaxOutVerts;
+                if (draw->_isIndexed) {
+                    const uint32_t cpType = static_cast<uint32_t>(pso->_tessControlPointIndexType);
+                    if (cpType != 1u && cpType != 2u) {
+                        if (outErr) *outErr = @"drawIndexedPatches requires pipeline tessellationControlPointIndexType UInt16 or UInt32";
+                        return EINVAL;
+                    }
+                    PhxMTLBuffer *cpib = draw->_indexBuffer;
+                    const uint64_t idxSz = (cpType == 2u) ? 4ull : 2ull;
+                    if (!cpib || !cpib->_bo || (draw->_indexBufferOffset & (idxSz - 1ull)) != 0u ||
+                        draw->_indexBufferOffset > cpib->_length) {
+                        if (outErr) *outErr = @"drawIndexedPatches invalid controlPointIndexBuffer";
+                        return EINVAL;
+                    }
+                    tessInfo.cp_idx_va = phx_va_canonical(phx_buf_gpu_va(cpib, draw->_indexBufferOffset));
+                    tessInfo.cp_idx_type = cpType;
+                    const uint64_t cnt = (cpib->_length - draw->_indexBufferOffset) / idxSz;
+                    tessInfo.cp_idx_count = static_cast<uint32_t>(cnt > UINT32_MAX ? UINT32_MAX : cnt);
+                }
+                tessInfoPtr = &tessInfo;
+            } else if (draw->_isIndirect) {
                 PhxMTLBuffer *indBuf = draw->_indirectBuffer;
                 if (!indBuf || !indBuf->_bo) {
                     if (outErr) *outErr = @"indirect draw missing indirect buffer BO";
@@ -5293,36 +6669,45 @@ static const void *const kPhxExecQueueSpecificKey = &kPhxExecQueueSpecificKey;
             uint64_t index_va = 0u;
             uint32_t max_index_count = 0u;
             bool is_u32_idx = false;
-            if (draw->_isIndexed) {
-                PhxMTLBuffer *ibuf = draw->_indexBuffer;
-                if (!ibuf || !ibuf->_bo) {
-                    if (outErr) *outErr = @"drawIndexedPrimitives missing index buffer BO";
-                    return EINVAL;
-                }
+            if (draw->_isIndexed && !draw->_isPatchDraw) {
                 is_u32_idx = (draw->_indexType == MTLIndexTypeUInt32);
                 const uint64_t idx_sz = is_u32_idx ? 4ull : 2ull;
-                if ((draw->_indexBufferOffset & (idx_sz - 1ull)) != 0ull) {
-                    if (outErr) *outErr = @"indexBufferOffset is misaligned for index type";
-                    return EINVAL;
-                }
-                if (draw->_indexBufferOffset > ibuf->_length) {
-                    if (outErr) *outErr = @"index buffer offset out of bounds";
-                    return EINVAL;
-                }
-                if (!draw->_isIndirect) {
-                    uint64_t byte_need = 0u, byte_end = 0u;
-                    if (!mul_u64_checked(draw->_indexCount, idx_sz, &byte_need) ||
-                        !add_u64_checked(draw->_indexBufferOffset, byte_need, &byte_end) ||
-                        byte_end > ibuf->_length) {
-                        if (outErr) *outErr = @"index buffer range out of bounds";
+                if (draw->_rawIndexBufVA != 0ull) {
+                    if ((draw->_rawIndexBufVA & (idx_sz - 1ull)) != 0ull) {
+                        if (outErr) *outErr = @"ICB raw indexBuffer VA is misaligned for index type";
                         return EINVAL;
                     }
+                    index_va = phx_va_canonical(draw->_rawIndexBufVA);
+                    max_index_count = draw->_rawIndexMaxCount ? draw->_rawIndexMaxCount : 0x3FFFFFFFu;
+                } else {
+                    PhxMTLBuffer *ibuf = draw->_indexBuffer;
+                    if (!ibuf || !ibuf->_bo) {
+                        if (outErr) *outErr = @"drawIndexedPrimitives missing index buffer BO";
+                        return EINVAL;
+                    }
+                    if ((draw->_indexBufferOffset & (idx_sz - 1ull)) != 0ull) {
+                        if (outErr) *outErr = @"indexBufferOffset is misaligned for index type";
+                        return EINVAL;
+                    }
+                    if (draw->_indexBufferOffset > ibuf->_length) {
+                        if (outErr) *outErr = @"index buffer offset out of bounds";
+                        return EINVAL;
+                    }
+                    if (!draw->_isIndirect) {
+                        uint64_t byte_need = 0u, byte_end = 0u;
+                        if (!mul_u64_checked(draw->_indexCount, idx_sz, &byte_need) ||
+                            !add_u64_checked(draw->_indexBufferOffset, byte_need, &byte_end) ||
+                            byte_end > ibuf->_length) {
+                            if (outErr) *outErr = @"index buffer range out of bounds";
+                            return EINVAL;
+                        }
+                    }
+                    const uint64_t rem_bytes = ibuf->_length - draw->_indexBufferOffset;
+                    const uint64_t max_cnt = rem_bytes / idx_sz;
+                    max_index_count = static_cast<uint32_t>(
+                        max_cnt > UINT32_MAX ? UINT32_MAX : max_cnt);
+                    index_va = phx_va_canonical(phx_buf_gpu_va(ibuf, draw->_indexBufferOffset));
                 }
-                const uint64_t rem_bytes = ibuf->_length - draw->_indexBufferOffset;
-                const uint64_t max_cnt = rem_bytes / idx_sz;
-                max_index_count = static_cast<uint32_t>(
-                    max_cnt > UINT32_MAX ? UINT32_MAX : max_cnt);
-                index_va = phx_va_canonical(phx_buf_gpu_va(ibuf, draw->_indexBufferOffset));
             }
 
             /* Allocate or grow shared scratch BO BEFORE emitting any per-draw state into cb,
@@ -5628,12 +7013,18 @@ static const void *const kPhxExecQueueSpecificKey = &kPhxExecQueueSpecificKey;
                 }
             }
 
-            /* Separate VS and PS resource tables with consecutive-draw deduplication. */
+            /* Separate VS/Mesh and PS resource tables with consecutive-draw deduplication. */
+            const bool isObjMesh = (draw->_isMeshDraw && pso->_objFn != nil);
+            PhxBufferBinding *const *stageBufs = draw->_isMeshDraw ? draw->_meshBuffers : draw->_vsBuffers;
+            PhxMTLTexture *const *stageTexs = draw->_isMeshDraw ? draw->_meshTextures : draw->_vsTextures;
+            PhxMTLSamplerState *const *stageSamps = draw->_isMeshDraw ? draw->_meshSamplers : draw->_vsSamplers;
+            const PhxSamplerLodClamp *stageSampLods = draw->_isMeshDraw ? draw->_meshSampLod : draw->_vsSampLod;
             const uint32_t vs_num_inline =
                 (vs->num_inline_samplers < PHX_GFX_MAX_INLINE_SAMP_SLOTS)
                     ? vs->num_inline_samplers
                     : PHX_GFX_MAX_INLINE_SAMP_SLOTS;
-            bool same_vs_rtbl = has_prev_vs_rtbl && (vs_num_inline == prev_vs_num_inline);
+            bool same_vs_rtbl = has_prev_vs_rtbl && (vs_num_inline == prev_vs_num_inline) &&
+                                !draw->_isPatchDraw && !draw->_isMeshDraw;
             if (same_vs_rtbl && vs_num_inline > 0u) {
                 if (memcmp(prev_vs_inline_srds, vs->inline_sampler_srds,
                            static_cast<size_t>(vs_num_inline) * sizeof(uint32_t) * 4u) != 0) {
@@ -5642,7 +7033,7 @@ static const void *const kPhxExecQueueSpecificKey = &kPhxExecQueueSpecificKey;
             }
             if (same_vs_rtbl) {
                 for (uint32_t i = 0u; i < PHX_GFX_MAX_BUF_SLOTS; ++i) {
-                    if (!buf_binding_eq(prev_vs_bufs[i], draw->_vsBuffers[i])) {
+                    if (!buf_binding_eq(prev_vs_bufs[i], stageBufs[i])) {
                         same_vs_rtbl = false;
                         break;
                     }
@@ -5650,7 +7041,7 @@ static const void *const kPhxExecQueueSpecificKey = &kPhxExecQueueSpecificKey;
             }
             if (same_vs_rtbl) {
                 for (uint32_t i = 0u; i < PHX_GFX_MAX_TEX_SLOTS; ++i) {
-                    if (prev_vs_texs[i] != draw->_vsTextures[i]) {
+                    if (prev_vs_texs[i] != stageTexs[i]) {
                         same_vs_rtbl = false;
                         break;
                     }
@@ -5658,21 +7049,21 @@ static const void *const kPhxExecQueueSpecificKey = &kPhxExecQueueSpecificKey;
             }
             if (same_vs_rtbl) {
                 for (uint32_t i = 0u; i < PHX_GFX_MAX_SAMP_SLOTS; ++i) {
-                    if (prev_vs_samps[i] != draw->_vsSamplers[i]) {
+                    if (prev_vs_samps[i] != stageSamps[i]) {
                         same_vs_rtbl = false;
                         break;
                     }
                 }
             }
-            if (same_vs_rtbl && !phx_lod_clamps_eq(prev_vs_samp_lods, draw->_vsSampLod)) {
+            if (same_vs_rtbl && !phx_lod_clamps_eq(prev_vs_samp_lods, stageSampLods)) {
                 same_vs_rtbl = false;
             }
 
             uint64_t vs_rtbl_va = prev_vs_rtbl_va;
-            if (!same_vs_rtbl) {
+            if (!isObjMesh && !same_vs_rtbl) {
                 rc = phx_populate_gfx_res_table(ctx,
-                                                draw->_vsBuffers, draw->_vsTextures, draw->_vsSamplers,
-                                                draw->_vsSampLod,
+                                                stageBufs, stageTexs, stageSamps,
+                                                stageSampLods,
                                                 vs->inline_sampler_srds,
                                                 vs->num_inline_samplers,
                                                 PHX_USAGE_VS_READ, PHX_USAGE_VS_READ,
@@ -5680,17 +7071,18 @@ static const void *const kPhxExecQueueSpecificKey = &kPhxExecQueueSpecificKey;
                                                 /*write_attr_srd=*/true,
                                                 _device->_attrRingBo->gpu_va, kPhxAttrRingSize,
                                                 nullptr, nullptr, nullptr, 0u,
-                                                &vs_rtbl_va);
+                                                &vs_rtbl_va,
+                                                tessInfoPtr);
                 if (rc != 0) {
-                    if (outErr) *outErr = @"failed to populate VS resource table";
+                    if (outErr) *outErr = @"failed to populate VS/Mesh resource table";
                     return rc;
                 }
-                has_prev_vs_rtbl = true;
+                has_prev_vs_rtbl = (!draw->_isPatchDraw && !draw->_isMeshDraw);
                 prev_vs_rtbl_va = vs_rtbl_va;
-                for (uint32_t i = 0u; i < PHX_GFX_MAX_BUF_SLOTS; ++i) prev_vs_bufs[i] = draw->_vsBuffers[i];
-                for (uint32_t i = 0u; i < PHX_GFX_MAX_TEX_SLOTS; ++i) prev_vs_texs[i] = draw->_vsTextures[i];
-                for (uint32_t i = 0u; i < PHX_GFX_MAX_SAMP_SLOTS; ++i) prev_vs_samps[i] = draw->_vsSamplers[i];
-                memcpy(prev_vs_samp_lods, draw->_vsSampLod, sizeof(prev_vs_samp_lods));
+                for (uint32_t i = 0u; i < PHX_GFX_MAX_BUF_SLOTS; ++i) prev_vs_bufs[i] = stageBufs[i];
+                for (uint32_t i = 0u; i < PHX_GFX_MAX_TEX_SLOTS; ++i) prev_vs_texs[i] = stageTexs[i];
+                for (uint32_t i = 0u; i < PHX_GFX_MAX_SAMP_SLOTS; ++i) prev_vs_samps[i] = stageSamps[i];
+                memcpy(prev_vs_samp_lods, stageSampLods, sizeof(prev_vs_samp_lods));
                 prev_vs_num_inline = vs_num_inline;
                 if (vs_num_inline > 0u) {
                     memcpy(prev_vs_inline_srds, vs->inline_sampler_srds,
@@ -5805,31 +7197,45 @@ static const void *const kPhxExecQueueSpecificKey = &kPhxExecQueueSpecificKey;
             gs.wave32 = true;
             gs.passthrough = false;
             gs.passthrough_no_msg = false;
+            gs.is_mesh = vs->is_mesh;
+            gs.spi_shader_idx_format = vs->spi_shader_idx_format;
+            gs.spi_shader_gs_meshlet_dim = vs->spi_shader_gs_meshlet_dim;
+            gs.spi_shader_gs_meshlet_exp_alloc = vs->spi_shader_gs_meshlet_exp_alloc;
             gs.user_data[0] = static_cast<uint32_t>(vs_rtbl_va & 0xFFFFFFFFu);
             gs.user_data[1] = static_cast<uint32_t>(vs_rtbl_va >> 32);
             uint32_t ud = 2u;
             uint32_t vtxSgpr = 0u;
             uint32_t instSgpr = 0u;
-            if (vs->uses_base_vertex) {
-                if (draw->_isIndirect) {
-                    vtxSgpr = GFX11_REG_SPI_SHADER_USER_DATA_GS_0 + ud * 4u;
-                    ud++;
-                } else {
-                    const uint32_t bv = draw->_isIndexed
-                                            ? static_cast<uint32_t>(static_cast<int32_t>(draw->_baseVertex))
-                                            : static_cast<uint32_t>(draw->_vertexStart);
-                    gs.user_data[ud++] = bv;
+            const bool useIndirectDraw = (draw->_isIndirect || draw->_isPatchDraw);
+            if (draw->_isMeshDraw) {
+                if (!isObjMesh && !draw->_isIndirect && vs->uses_grid_size) {
+                    gs.user_data[ud++] = draw->_meshResolvedGrid[0];
+                    gs.user_data[ud++] = draw->_meshResolvedGrid[1];
+                    gs.user_data[ud++] = draw->_meshResolvedGrid[2];
                 }
-            }
-            if (vs->uses_base_instance) {
-                if (draw->_isIndirect) {
-                    instSgpr = GFX11_REG_SPI_SHADER_USER_DATA_GS_0 + ud * 4u;
-                    ud++;
-                } else {
-                    gs.user_data[ud++] = static_cast<uint32_t>(draw->_baseInstance);
+                gs.num_user_data = isObjMesh ? 0u : ud;
+            } else {
+                if (vs->uses_base_vertex) {
+                    if (useIndirectDraw) {
+                        vtxSgpr = GFX11_REG_SPI_SHADER_USER_DATA_GS_0 + ud * 4u;
+                        ud++;
+                    } else {
+                        const uint32_t bv = draw->_isIndexed
+                                                ? static_cast<uint32_t>(static_cast<int32_t>(draw->_baseVertex))
+                                                : static_cast<uint32_t>(draw->_vertexStart);
+                        gs.user_data[ud++] = bv;
+                    }
                 }
+                if (vs->uses_base_instance) {
+                    if (useIndirectDraw) {
+                        instSgpr = GFX11_REG_SPI_SHADER_USER_DATA_GS_0 + ud * 4u;
+                        ud++;
+                    } else {
+                        gs.user_data[ud++] = static_cast<uint32_t>(draw->_baseInstance);
+                    }
+                }
+                gs.num_user_data = useIndirectDraw ? 2u : ud;
             }
-            gs.num_user_data = draw->_isIndirect ? 2u : ud;
 
             gfx11_ps_state_t ps_st{};
             ps_st.pgm_va = pso->_psAlloc.gpu_va;
@@ -5865,7 +7271,7 @@ static const void *const kPhxExecQueueSpecificKey = &kPhxExecQueueSpecificKey;
                         texAliasesActiveRt = true;
                         break;
                     }
-                    PhxMTLTexture *vt = draw->_vsTextures[ti];
+                    PhxMTLTexture *vt = stageTexs[ti];
                     if (vt && (vt == rt || [vt phxSyncRoot] == rtRoot)) {
                         texAliasesActiveRt = true;
                         break;
@@ -5968,7 +7374,124 @@ static const void *const kPhxExecQueueSpecificKey = &kPhxExecQueueSpecificKey;
                 diag3DrawIdx++;
             }
             if (erc == 0) {
-                if (draw->_isIndirect) {
+                if (draw->_isMeshDraw) {
+                    if (isObjMesh) {
+                        const PhxMeshSubDispatch *subs =
+                            static_cast<const PhxMeshSubDispatch *>(draw->_meshSubDispatches.bytes);
+                        const size_t nSubs = draw->_meshSubDispatches.length / sizeof(PhxMeshSubDispatch);
+                        for (size_t si = 0u; si < nSubs && erc == 0; ++si) {
+                            if (cb.cap_dw - cb.len_dw < 96u) {
+                                erc = pm4_emit_gfx_flush_cb_db(&cb);
+                                if (erc != 0) break;
+                                rc = ctx.submit_async(PHX_AMDGPU_HW_IP_GFX, ib_va, &cb, nullptr);
+                                if (rc != 0) return rc;
+                                rc = ctx.begin_ib_slot(&cb, &ib_va);
+                                if (rc != 0) return rc;
+                                erc = pm4_emit_acquire_mem_gfx11(&cb, GFX11_GCR_CNTL_COMPUTE_ALL);
+                                if (erc == 0) erc = emit_pass_setup(&cb);
+                                if (erc == 0) erc = emit_custom_viewport(&cb, vp);
+                                if (erc == 0) erc = emit_custom_scissor(&cb, cur_sc, rt_w, rt_h);
+                                if (erc == 0) erc = emit_raster_mode_cntl(&cb, cur_cull, cur_winding, cur_fill_mode, cur_depth_bias_en);
+                                if (erc == 0 && cur_depth_bias_en) erc = emit_depth_bias(&cb, cur_depth_bias, cur_depth_slope, cur_depth_clamp, dTex);
+                                if (erc == 0) erc = pm4_emit_gfx11_blend_state_mrt(&cb, cur_bs, cur_bs_mrts);
+                                if (erc == 0) erc = pm4_emit_gfx11_rbplus_state_mrt(&cb, cur_rbp, cur_rbp_mrts, cur_rbplus_spi_fmt);
+                                if (erc == 0) erc = pm4_emit_gfx11_depth_stencil_state(&cb, &cur_ds);
+                                if (erc == 0) erc = pm4_emit_gfx11_ngg_state(&cb, &gs);
+                                if (erc == 0) erc = pm4_emit_gfx11_ps_state(&cb, &ps_st);
+                                if (erc == 0 && needScratchWaveBytes > 0u && _device->_computeScratchBo) {
+                                    const uint64_t sva = phx_va_canonical(_device->_computeScratchBo->gpu_va);
+                                    const uint32_t tmpring3[3] = {
+                                        GFX11_TMPRING_WAVES(kPhxPhoenixScratchWaves) |
+                                            GFX11_TMPRING_WAVESIZE(_device->_computeScratchWaveBytes / 256u),
+                                        static_cast<uint32_t>(sva >> 8),
+                                        static_cast<uint32_t>((sva >> 40) & 0xFFu),
+                                    };
+                                    erc = pm4_emit_set_context_reg(&cb, GFX11_REG_SPI_TMPRING_SIZE, tmpring3, 3u);
+                                    cur_gfx_scratch_wave_bytes = _device->_computeScratchWaveBytes;
+                                } else {
+                                    cur_gfx_scratch_wave_bytes = 0u;
+                                }
+                                if (erc == 0 && cur_dual_quad_disable) {
+                                    const uint32_t cbCtrlVal =
+                                        GFX11_CB_CTRL_MODE(GFX11_CB_MODE_NORMAL) |
+                                        GFX11_CB_CTRL_ROP3(GFX11_CB_ROP3_COPY) |
+                                        GFX11_CB_CTRL_DISABLE_DUAL_QUAD;
+                                    erc = pm4_emit_set_context_reg_1(&cb, GFX11_REG_CB_COLOR_CONTROL, cbCtrlVal);
+                                }
+                                if (erc == 0 && (cur_rast_kill || cur_depth_clip != MTLDepthClipModeClip)) {
+                                    const uint32_t clipVal =
+                                        GFX11_CLIP_CNTL_DX_CLIP_SPACE_DEF |
+                                        GFX11_CLIP_CNTL_DX_LINEAR_ATTR_CLIP_ENA |
+                                        (cur_rast_kill ? GFX11_CLIP_CNTL_DX_RASTERIZATION_KILL : 0u) |
+                                        (cur_depth_clip == MTLDepthClipModeClamp
+                                             ? (GFX11_CLIP_CNTL_ZCLIP_NEAR_DISABLE | GFX11_CLIP_CNTL_ZCLIP_FAR_DISABLE)
+                                             : 0u);
+                                    erc = pm4_emit_set_context_reg_1(&cb, GFX11_REG_PA_CL_CLIP_CNTL, clipVal);
+                                }
+                                if (erc == 0 && cur_a2c) {
+                                    const uint32_t a2mVal =
+                                        GFX11_DB_ALPHA_TO_MASK_ENABLE |
+                                        GFX11_DB_ALPHA_TO_MASK_OFFSET0(3u) |
+                                        GFX11_DB_ALPHA_TO_MASK_OFFSET1(1u) |
+                                        GFX11_DB_ALPHA_TO_MASK_OFFSET2(0u) |
+                                        GFX11_DB_ALPHA_TO_MASK_OFFSET3(2u) |
+                                        GFX11_DB_ALPHA_TO_MASK_OFFSET_ROUND;
+                                    erc = pm4_emit_set_context_reg_1(&cb, GFX11_REG_DB_ALPHA_TO_MASK, a2mVal);
+                                }
+                                if (erc != 0) break;
+                            }
+                            phx_mesh_info_t mi{};
+                            mi.payload_va = subs[si].payloadVa;
+                            mi.payload_stride = draw->_meshPayloadStride;
+                            mi.obj_tg_pos[0] = subs[si].ox;
+                            mi.obj_tg_pos[1] = subs[si].oy;
+                            mi.obj_tg_pos[2] = subs[si].oz;
+                            uint64_t subRtblVa = 0u;
+                            rc = phx_populate_gfx_res_table(ctx,
+                                                            stageBufs, stageTexs, stageSamps,
+                                                            stageSampLods,
+                                                            vs->inline_sampler_srds,
+                                                            vs->num_inline_samplers,
+                                                            PHX_USAGE_VS_READ, PHX_USAGE_VS_READ,
+                                                            vs->image_write_mask,
+                                                            /*write_attr_srd=*/true,
+                                                            _device->_attrRingBo->gpu_va, kPhxAttrRingSize,
+                                                            nullptr, nullptr, nullptr, 0u,
+                                                            &subRtblVa,
+                                                            reinterpret_cast<const phx_tess_info_t *>(&mi));
+                            if (rc != 0) {
+                                if (outErr) *outErr = @"failed to populate object->mesh sub-dispatch resource table";
+                                return rc;
+                            }
+                            uint32_t subUd[5] = {
+                                static_cast<uint32_t>(subRtblVa & 0xFFFFFFFFu),
+                                static_cast<uint32_t>(subRtblVa >> 32),
+                                subs[si].mx, subs[si].my, subs[si].mz
+                            };
+                            const uint32_t subNumUd = vs->uses_grid_size ? 5u : 2u;
+                            erc = pm4_emit_set_sh_reg(&cb, GFX11_REG_SPI_SHADER_USER_DATA_GS_0, subUd, subNumUd);
+                            if (erc == 0) {
+                                erc = pm4_emit_gfx11_dispatch_mesh_direct(&cb, subs[si].mx, subs[si].my, subs[si].mz);
+                            }
+                        }
+                        cur_gs_num_ud = 0u;
+                    } else if (draw->_isIndirect) {
+                        const uint32_t xyzSgpr = vs->uses_grid_size
+                                                     ? (GFX11_REG_SPI_SHADER_USER_DATA_GS_0 + 2u * 4u)
+                                                     : 0u;
+                        erc = pm4_emit_gfx11_dispatch_mesh_indirect(&cb, indirect_va, xyzSgpr);
+                        cur_gs_num_ud = 0u;
+                    } else {
+                        erc = pm4_emit_gfx11_dispatch_mesh_direct(&cb,
+                                                                  draw->_meshResolvedGrid[0],
+                                                                  draw->_meshResolvedGrid[1],
+                                                                  draw->_meshResolvedGrid[2]);
+                    }
+                } else if (draw->_isPatchDraw) {
+                    erc = pm4_emit_gfx11_draw_indirect_ex(
+                        &cb, prim_type, indirect_va, vtxSgpr, instSgpr);
+                    cur_gs_num_ud = 0u;
+                } else if (draw->_isIndirect) {
                     if (draw->_isIndexed) {
                         erc = pm4_emit_gfx11_draw_indexed_indirect_ex(
                             &cb, prim_type, is_u32_idx, index_va, max_index_count,
@@ -7594,6 +9117,59 @@ static const void *const kPhxExecQueueSpecificKey = &kPhxExecQueueSpecificKey;
             __asm__ __volatile__("sfence" ::: "memory");
             break;
         }
+
+        case PhxBlitOpResetIcb: {
+            PhxMTLIndirectCommandBuffer *icb = op->_dstIcb;
+            if (!icb || !icb->_slotBo) {
+                if (outErr) *outErr = @"resetCommandsInBuffer missing ICB BO";
+                return EINVAL;
+            }
+            const NSUInteger loc = op->_icbRange.location;
+            const NSUInteger len = op->_icbRange.length;
+            if (loc >= icb->_size || len == 0u) break;
+            const NSUInteger cnt = (len > icb->_size - loc) ? (icb->_size - loc) : len;
+            const uint64_t dstVa = phx_va_canonical(icb->_slotBo->gpu_va + PHX_ICB_HEADER_BYTES +
+                                                    static_cast<uint64_t>(loc) * PHX_ICB_SLOT_SIZE);
+            const uint64_t bytes = static_cast<uint64_t>(cnt) * PHX_ICB_SLOT_SIZE;
+            rc = ensure_ib();
+            if (rc != 0) return rc;
+            rc = ctx.dma_fill_chunked(&cb, &ib_va, PHX_AMDGPU_HW_IP_GFX, dstVa, 0u, bytes);
+            if (rc != 0) {
+                if (outErr) *outErr = @"resetCommandsInBuffer DMA fill failed";
+                return rc;
+            }
+            break;
+        }
+
+        case PhxBlitOpCopyIcb: {
+            PhxMTLIndirectCommandBuffer *srcIcb = op->_srcIcb;
+            PhxMTLIndirectCommandBuffer *dstIcb = op->_dstIcb;
+            if (!srcIcb || !srcIcb->_slotBo || !dstIcb || !dstIcb->_slotBo) {
+                if (outErr) *outErr = @"copyCommandsInBuffer missing ICB BO";
+                return EINVAL;
+            }
+            const NSUInteger srcLoc = op->_icbRange.location;
+            const NSUInteger dstLoc = op->_icbDstIndex;
+            const NSUInteger len = op->_icbRange.length;
+            if (len == 0u || srcLoc >= srcIcb->_size || dstLoc >= dstIcb->_size) break;
+            NSUInteger cnt = len;
+            if (cnt > srcIcb->_size - srcLoc) cnt = srcIcb->_size - srcLoc;
+            if (cnt > dstIcb->_size - dstLoc) cnt = dstIcb->_size - dstLoc;
+            if (cnt == 0u) break;
+            const uint64_t srcVa = phx_va_canonical(srcIcb->_slotBo->gpu_va + PHX_ICB_HEADER_BYTES +
+                                                    static_cast<uint64_t>(srcLoc) * PHX_ICB_SLOT_SIZE);
+            const uint64_t dstVa = phx_va_canonical(dstIcb->_slotBo->gpu_va + PHX_ICB_HEADER_BYTES +
+                                                    static_cast<uint64_t>(dstLoc) * PHX_ICB_SLOT_SIZE);
+            const uint64_t bytes = static_cast<uint64_t>(cnt) * PHX_ICB_SLOT_SIZE;
+            rc = ensure_ib();
+            if (rc != 0) return rc;
+            rc = ctx.dma_copy_chunked(&cb, &ib_va, dstVa, srcVa, bytes);
+            if (rc != 0) {
+                if (outErr) *outErr = @"copyCommandsInBuffer DMA copy failed";
+                return rc;
+            }
+            break;
+        }
         }
     }
 
@@ -7615,6 +9191,1127 @@ static const void *const kPhxExecQueueSpecificKey = &kPhxExecQueueSpecificKey;
              op->_kind == PhxBlitOpGenerateMipmaps) &&
             op->_dstTex && (op->_dstTex->_iosurfaceShadow || op->_dstTex->_bufferShadow)) {
             [dirtyShadowOuts addObject:[op->_dstTex phxSyncRoot]];
+        }
+    }
+    return 0;
+}
+
+/* --------------------------------------------------------------------------
+ * M9E: Hardware Ray Tracing GPU Compute BVH4 Builder & AS Operations
+ *      (100% precompiled kernels from kPhxBlitExtMetallib — ZERO runtime metalfe)
+ * -------------------------------------------------------------------------- */
+static PhxMTLComputePipelineState *phx_get_bvh_pso(PhxMTLDevice *dev, NSString *kernelName) {
+    if (!dev || !kernelName) return nil;
+    id cached = phx_get_ext_aux_pso(dev, kernelName);
+    if (cached && [cached isKindOfClass:[PhxMTLComputePipelineState class]]) {
+        return static_cast<PhxMTLComputePipelineState *>(cached);
+    }
+    if (!phx_ensure_ext_blit_kernels(dev)) return nil;
+    id<MTLLibrary> lib = nil;
+    pthread_mutex_lock(&dev->_lock);
+    lib = dev->_blitExtLib;
+    pthread_mutex_unlock(&dev->_lock);
+    if (!lib) return nil;
+
+    id hit = phx_get_ext_aux_pso(dev, kernelName);
+    if (hit && [hit isKindOfClass:[PhxMTLComputePipelineState class]]) {
+        return static_cast<PhxMTLComputePipelineState *>(hit);
+    }
+
+    id<MTLFunction> fn = [lib newFunctionWithName:kernelName];
+    if (!fn) return nil;
+    NSError *err = nil;
+    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
+    if (!pso || ![pso isKindOfClass:[PhxMTLComputePipelineState class]]) {
+        if (phx_diag_level() >= 1) {
+            phx_diag_log("M9E BVH PSO %s compile failed: %s",
+                         kernelName.UTF8String,
+                         err ? err.localizedDescription.UTF8String : "nil");
+        }
+        return nil;
+    }
+    phx_set_ext_aux_pso(dev, kernelName, pso);
+    return static_cast<PhxMTLComputePipelineState *>(pso);
+}
+
+static int phx_bvh_emit_dispatch(PhxMTLDevice *dev,
+                                 PhxExecCtx &ctx,
+                                 pm4_cmdbuf_t &cb,
+                                 uint64_t &ibVa,
+                                 bool &cbOpen,
+                                 NSString *kernelName,
+                                 const uint64_t *bufVas,
+                                 const uint64_t *bufLens,
+                                 uint32_t nBufs,
+                                 uint32_t gridX,
+                                 uint32_t tgX,
+                                 NSString **outErr) {
+    if (gridX == 0u || tgX == 0u) return 0;
+    PhxMTLComputePipelineState *pso = phx_get_bvh_pso(dev, kernelName);
+    if (!pso) {
+        if (outErr) *outErr = [NSString stringWithFormat:@"M9E missing BVH PSO: %@", kernelName];
+        return ENOTSUP;
+    }
+    const phx_compiled_shader_t *sh = nullptr;
+    uint64_t isaVa = 0ull;
+    NSError *verr = nil;
+    if (![pso phxVariantForWGX:tgX y:1u z:1u outShader:&sh outIsaVa:&isaVa error:&verr] ||
+        !sh || isaVa == 0ull) {
+        if (outErr) *outErr = [NSString stringWithFormat:@"M9E BVH variant failed: %@", kernelName];
+        return EIO;
+    }
+
+    void *rtblCpu = nullptr;
+    uint64_t rtblVa = 0ull;
+    int rc = ctx.alloc_ring(PHX_RES_TABLE_MIN_BYTES, 256u, &rtblCpu, &rtblVa);
+    if (rc != 0) return rc;
+    memset(rtblCpu, 0, PHX_RES_TABLE_MIN_BYTES);
+    uint64_t *tbl64 = static_cast<uint64_t *>(rtblCpu);
+    for (uint32_t i = 0u; i < nBufs && i < 32u; ++i) {
+        tbl64[i] = phx_va_canonical(bufVas[i]);
+        tbl64[32u + i] = bufLens[i];
+    }
+
+    if (!cbOpen || (cb.cap_dw - cb.len_dw < 128u)) {
+        if (cbOpen && cb.len_dw > 0u) {
+            rc = ctx.submit_async(PHX_AMDGPU_HW_IP_GFX, ibVa, &cb, nullptr);
+            if (rc != 0) return rc;
+        }
+        rc = ctx.begin_ib_slot(&cb, &ibVa);
+        if (rc != 0) return rc;
+        int erc = pm4_emit_acquire_mem_gfx11(&cb, GFX11_GCR_CNTL_COMPUTE_ALL);
+        if (erc != 0) return -erc;
+        cbOpen = true;
+    }
+
+    gfx11_compute_state_t cst{};
+    cst.pgm_va = isaVa;
+    cst.pgm_rsrc1 = sh->rsrc1;
+    cst.pgm_rsrc2 = sh->rsrc2;
+    cst.pgm_rsrc3 = sh->rsrc3;
+    cst.num_thread_x = tgX;
+    cst.num_thread_y = 1u;
+    cst.num_thread_z = 1u;
+    cst.emit_static_mgmt = true;
+    cst.cu_en_se0 = 0xFFFFFFFFu;
+    cst.user_data[0] = static_cast<uint32_t>(phx_va_canonical(rtblVa) & 0xFFFFFFFFu);
+    cst.user_data[1] = static_cast<uint32_t>(phx_va_canonical(rtblVa) >> 32);
+    cst.num_user_data = 2u;
+    if (sh->user_sgpr_count >= 5u) {
+        cst.user_data[2] = gridX;
+        cst.user_data[3] = 1u;
+        cst.user_data[4] = 1u;
+        cst.num_user_data = 5u;
+    }
+    uint32_t dispInit = GFX11_TEST_KERNEL_DISPATCH_INITIATOR;
+    if (sh->wave_size == 64u) dispInit &= ~GFX11_CDI_CS_W32_EN;
+
+    int erc = pm4_emit_compute_state(&cb, &cst);
+    if (erc == 0) erc = pm4_emit_dispatch_direct(&cb, gridX, 1u, 1u, dispInit);
+    if (erc == 0) erc = pm4_emit_cs_partial_flush(&cb);
+    if (erc == 0) erc = pm4_emit_acquire_mem_gfx11(&cb, GFX11_GCR_CNTL_COMPUTE_ALL);
+    return (erc == 0) ? 0 : -erc;
+}
+
+static int phx_bvh_build_tree_gpu(PhxMTLDevice *dev,
+                                  PhxExecCtx &ctx,
+                                  pm4_cmdbuf_t &cb,
+                                  uint64_t &ibVa,
+                                  bool &cbOpen,
+                                  uint64_t asVa,
+                                  uint64_t asSize,
+                                  uint64_t boundsVa,
+                                  uint64_t pingVa,
+                                  uint64_t pingBytes,
+                                  uint64_t pongVa,
+                                  uint64_t pongBytes,
+                                  uint32_t totalLeaves,
+                                  uint32_t totalBoxes,
+                                  uint32_t asType,
+                                  uint32_t leafStride,
+                                  bool doMortonSort,
+                                  NSString **outErr) {
+    /* 1. Optional Morton code sort (LBVH spatial ordering for >4 leaves, <=16384 leaves) */
+    if (doMortonSort && totalLeaves > 4u && totalLeaves <= 16384u) {
+        uint32_t paddedN = 1u;
+        while (paddedN < totalLeaves) paddedN <<= 1u;
+
+        PhxBvhMortonParams mp{ totalLeaves, paddedN, { 0u, 0u } };
+        void *mpCpu = nullptr;
+        uint64_t mpVa = 0ull;
+        int rc = ctx.alloc_ring(sizeof(mp), 16u, &mpCpu, &mpVa);
+        if (rc != 0) return rc;
+        memcpy(mpCpu, &mp, sizeof(mp));
+
+        uint64_t sbVas[3]  = { mpVa, pingVa, boundsVa };
+        uint64_t sbLens[3] = { sizeof(mp), pingBytes, 64ull };
+        rc = phx_bvh_emit_dispatch(dev, ctx, cb, ibVa, cbOpen,
+                                   @"phx_bvh_scene_bounds", sbVas, sbLens, 3u, 1u, 64u, outErr);
+        if (rc != 0) return rc;
+
+        uint64_t mkVas[3]  = { mpVa, boundsVa, pingVa };
+        uint64_t mkLens[3] = { sizeof(mp), 64ull, pingBytes };
+        rc = phx_bvh_emit_dispatch(dev, ctx, cb, ibVa, cbOpen,
+                                   @"phx_bvh_morton_keys", mkVas, mkLens, 3u,
+                                   (paddedN + 63u) / 64u, 64u, outErr);
+        if (rc != 0) return rc;
+
+        for (uint32_t k = 2u; k <= paddedN; k <<= 1u) {
+            for (uint32_t j = k >> 1u; j > 0u; j >>= 1u) {
+                PhxBvhBitonicParams bp{ paddedN, k, j, 0u };
+                void *bpCpu = nullptr;
+                uint64_t bpVa = 0ull;
+                rc = ctx.alloc_ring(sizeof(bp), 16u, &bpCpu, &bpVa);
+                if (rc != 0) return rc;
+                memcpy(bpCpu, &bp, sizeof(bp));
+                uint64_t bsVas[2]  = { bpVa, pingVa };
+                uint64_t bsLens[2] = { sizeof(bp), pingBytes };
+                rc = phx_bvh_emit_dispatch(dev, ctx, cb, ibVa, cbOpen,
+                                           @"phx_bvh_bitonic_step", bsVas, bsLens, 2u,
+                                           (paddedN + 63u) / 64u, 64u, outErr);
+                if (rc != 0) return rc;
+            }
+        }
+    }
+
+    /* 2. Bottom-up 4-ary BOX32 reduction levels (root always at box_base_idx == 0 -> node_id 5) */
+    uint32_t lvlIn[16]{};
+    uint32_t lvlOut[16]{};
+    uint32_t boxBase[16]{};
+    uint32_t numLvls = 0u;
+
+    if (totalLeaves == 0u) {
+        lvlIn[0] = 0u;
+        lvlOut[0] = 1u;
+        numLvls = 1u;
+    } else {
+        uint32_t cur = totalLeaves;
+        do {
+            uint32_t parents = (cur + 3u) >> 2u;
+            if (parents == 0u) parents = 1u;
+            lvlIn[numLvls] = cur;
+            lvlOut[numLvls] = parents;
+            ++numLvls;
+            cur = parents;
+        } while (cur > 1u && numLvls < 16u);
+    }
+
+    boxBase[numLvls - 1u] = 0u;
+    uint32_t cursor = 1u;
+    for (int l = static_cast<int>(numLvls) - 2; l >= 0; --l) {
+        boxBase[l] = cursor;
+        cursor += lvlOut[l];
+    }
+
+    uint64_t curInVa = pingVa, curInBytes = pingBytes;
+    uint64_t curOutVa = pongVa, curOutBytes = pongBytes;
+    for (uint32_t l = 0u; l < numLvls; ++l) {
+        PhxBvhReduceParams rp{};
+        rp.in_count     = lvlIn[l];
+        rp.out_count    = lvlOut[l];
+        rp.box_base_idx = boxBase[l];
+        rp.is_root      = (l + 1u == numLvls) ? 1u : 0u;
+        rp.as_type      = asType;
+        rp.total_leaves = totalLeaves;
+        rp.total_boxes  = totalBoxes;
+        rp.leaf_stride  = leafStride;
+
+        void *rpCpu = nullptr;
+        uint64_t rpVa = 0ull;
+        int rc = ctx.alloc_ring(sizeof(rp), 16u, &rpCpu, &rpVa);
+        if (rc != 0) return rc;
+        memcpy(rpCpu, &rp, sizeof(rp));
+
+        uint64_t rdVas[4]  = { rpVa, curInVa, curOutVa, asVa };
+        uint64_t rdLens[4] = { sizeof(rp), curInBytes, curOutBytes, asSize };
+        const uint32_t tgX = (lvlOut[l] <= 32u) ? 32u : 64u;
+        const uint32_t gridX = (lvlOut[l] + tgX - 1u) / tgX;
+        rc = phx_bvh_emit_dispatch(dev, ctx, cb, ibVa, cbOpen,
+                                   @"phx_bvh_reduce_level", rdVas, rdLens, 4u,
+                                   gridX, tgX, outErr);
+        if (rc != 0) return rc;
+        std::swap(curInVa, curOutVa);
+        std::swap(curInBytes, curOutBytes);
+    }
+    return 0;
+}
+
+- (int)phxExecAccelStructBatch:(PhxAccelStructBatch *)batch
+                           ctx:(PhxExecCtx &)ctx
+                        errMsg:(NSString **)outErr {
+    if (!batch || batch->_ops.count == 0u) return 0;
+
+    pm4_cmdbuf_t cb{};
+    uint64_t ibVa = 0ull;
+    bool cbOpen = false;
+    int rc = 0;
+
+    for (PhxAccelStructOp *op in batch->_ops) {
+        if (op->_kind == PhxAccelOpBuild || op->_kind == PhxAccelOpRefit) {
+            const bool isRefit = (op->_kind == PhxAccelOpRefit);
+            PhxMTLAccelerationStructure *dstAS = op->_dstAS ? op->_dstAS : op->_srcAS;
+            MTLAccelerationStructureDescriptor *desc = op->_descriptor;
+            if (!dstAS || !dstAS->_bo || !desc) {
+                if (outErr) *outErr = @"M9E build/refit: missing acceleration structure or descriptor";
+                rc = EINVAL;
+                break;
+            }
+            const uint64_t asVa = [dstAS phxGpuVA];
+            const uint64_t asSize = static_cast<uint64_t>(dstAS->_size);
+            const MTLAccelerationStructureSizes reqSz = phx_rt_calc_sizes(desc);
+            if (asSize < reqSz.accelerationStructureSize) {
+                if (outErr) *outErr = @"M9E acceleration structure allocation too small for descriptor";
+                rc = EINVAL;
+                break;
+            }
+
+            /* Resolve scratch buffer (caller scratch or ctx.extra_bos transient fallback) */
+            uint64_t scratchBaseVa = 0ull;
+            uint64_t scratchAvail = 0ull;
+            if (op->_scratchBuffer && op->_scratchBuffer->_bo &&
+                op->_scratchOffset < op->_scratchBuffer->_length) {
+                scratchBaseVa = phx_buf_gpu_va(op->_scratchBuffer, op->_scratchOffset);
+                scratchAvail = static_cast<uint64_t>(op->_scratchBuffer->_length - op->_scratchOffset);
+            }
+            if (scratchAvail < reqSz.buildScratchBufferSize) {
+                phx_bo_t *tScratch = nullptr;
+                rc = phx_alloc_mtl_bo_for_device(_device, reqSz.buildScratchBufferSize, 4096ull,
+                                                 MTLStorageModePrivate, 0u, false, &tScratch);
+                if (rc != 0 || !tScratch) {
+                    if (tScratch) phx_bo_free(_device->_dev, tScratch);
+                    if (outErr) *outErr = @"M9E failed to allocate transient BVH scratch BO";
+                    rc = ENOMEM;
+                    break;
+                }
+                ctx.extra_bos.push_back(tScratch);
+                scratchBaseVa = phx_va_canonical(tScratch->gpu_va);
+                scratchAvail = tScratch->size;
+            }
+
+            if ([desc isKindOfClass:[MTLPrimitiveAccelerationStructureDescriptor class]]) {
+                MTLPrimitiveAccelerationStructureDescriptor *pd =
+                    static_cast<MTLPrimitiveAccelerationStructureDescriptor *>(desc);
+                uint64_t totalLeaves64 = 0ull;
+                for (MTLAccelerationStructureGeometryDescriptor *gd in pd.geometryDescriptors) {
+                    uint64_t add = 0ull;
+                    if ([gd isKindOfClass:[MTLAccelerationStructureTriangleGeometryDescriptor class]]) {
+                        add = static_cast<uint64_t>(
+                            static_cast<MTLAccelerationStructureTriangleGeometryDescriptor *>(gd).triangleCount);
+                    } else if ([gd isKindOfClass:[MTLAccelerationStructureBoundingBoxGeometryDescriptor class]]) {
+                        add = static_cast<uint64_t>(
+                            static_cast<MTLAccelerationStructureBoundingBoxGeometryDescriptor *>(gd).boundingBoxCount);
+                    }
+                    if (add > PHX_BVH_MAX_LEAVES || totalLeaves64 > PHX_BVH_MAX_LEAVES - add) {
+                        if (outErr) *outErr = @"M9E BLAS primitive count exceeds 16M limit";
+                        rc = EINVAL;
+                        break;
+                    }
+                    totalLeaves64 += add;
+                }
+                if (rc != 0) break;
+                const uint32_t totalLeaves = static_cast<uint32_t>(totalLeaves64);
+                const uint32_t totalBoxes = phx_bvh4_box_count(totalLeaves);
+                const uint32_t leafByteOff = PHX_BVH_HEADER_BYTES + totalBoxes * PHX_BVH_BOX32_BYTES;
+
+                uint32_t paddedN = (totalLeaves > 0u) ? totalLeaves : 1u;
+                if (totalLeaves > 4u && totalLeaves <= 16384u) {
+                    uint32_t p2 = 1u;
+                    while (p2 < totalLeaves) p2 <<= 1u;
+                    paddedN = p2;
+                }
+                const uint64_t boundsVa = scratchBaseVa;
+                const uint64_t pingVa   = scratchBaseVa + 64ull;
+                const uint64_t pingBytes = ((static_cast<uint64_t>(paddedN) * sizeof(PhxBvhBuildPrim)) + 63ull) & ~63ull;
+                const uint64_t pongNeed = ((((static_cast<uint64_t>(paddedN) + 3ull) >> 2u) ?: 1ull) * sizeof(PhxBvhBuildPrim) + 63ull) & ~63ull;
+                if (scratchAvail < 64ull + pingBytes + pongNeed) {
+                    if (outErr) *outErr = @"M9E BLAS scratch buffer too small";
+                    rc = EINVAL;
+                    break;
+                }
+                const uint64_t pongVa   = pingVa + pingBytes;
+                const uint64_t pongBytes = scratchAvail - 64ull - pingBytes;
+
+                uint32_t baseLeaf = 0u;
+                uint32_t geomIdx = 0u;
+                for (MTLAccelerationStructureGeometryDescriptor *gd in pd.geometryDescriptors) {
+                    const uint32_t gidFlags = (geomIdx & 0x0FFFFFFFu) |
+                                              (gd.opaque ? PHX_BVH_GEOM_FLAG_OPAQUE : 0u);
+                    const uint32_t iftOff = static_cast<uint32_t>(gd.intersectionFunctionTableOffset);
+
+                    if ([gd isKindOfClass:[MTLAccelerationStructureTriangleGeometryDescriptor class]]) {
+                        MTLAccelerationStructureTriangleGeometryDescriptor *td =
+                            static_cast<MTLAccelerationStructureTriangleGeometryDescriptor *>(gd);
+                        const uint32_t tcnt = static_cast<uint32_t>(td.triangleCount);
+                        if (tcnt > 0u) {
+                            PhxMTLBuffer *vbuf = [td.vertexBuffer isKindOfClass:[PhxMTLBuffer class]]
+                                                     ? static_cast<PhxMTLBuffer *>(td.vertexBuffer) : nil;
+                            if (!vbuf || !vbuf->_bo || td.vertexBufferOffset >= vbuf->_length) {
+                                if (outErr) *outErr = @"M9E triangle geometry missing valid vertexBuffer";
+                                rc = EINVAL;
+                                break;
+                            }
+                            uint32_t vfmt = 0u;
+                            uint32_t defStride = 12u;
+                            switch (td.vertexFormat) {
+                            case MTLAttributeFormatFloat4: vfmt = 1u; defStride = 16u; break;
+                            case MTLAttributeFormatHalf3:  vfmt = 2u; defStride = 6u;  break;
+                            case MTLAttributeFormatHalf4:  vfmt = 3u; defStride = 8u;  break;
+                            default:                       vfmt = 0u; defStride = 12u; break;
+                            }
+                            const uint32_t vstride = td.vertexStride ? static_cast<uint32_t>(td.vertexStride) : defStride;
+
+                            PhxMTLBuffer *ibuf = [td.indexBuffer isKindOfClass:[PhxMTLBuffer class]]
+                                                     ? static_cast<PhxMTLBuffer *>(td.indexBuffer) : nil;
+                            uint32_t itype = 0u;
+                            uint64_t idxBufVa = phx_buf_gpu_va(vbuf, td.vertexBufferOffset);
+                            uint64_t idxBufLen = static_cast<uint64_t>(vbuf->_length - td.vertexBufferOffset);
+                            if (ibuf && ibuf->_bo && td.indexBufferOffset < ibuf->_length) {
+                                itype = (td.indexType == MTLIndexTypeUInt16) ? 1u : 2u;
+                                idxBufVa = phx_buf_gpu_va(ibuf, td.indexBufferOffset);
+                                idxBufLen = static_cast<uint64_t>(ibuf->_length - td.indexBufferOffset);
+                            }
+
+                            PhxMTLBuffer *xbuf = [td.transformationMatrixBuffer isKindOfClass:[PhxMTLBuffer class]]
+                                                     ? static_cast<PhxMTLBuffer *>(td.transformationMatrixBuffer) : nil;
+                            uint32_t hasXform = 0u;
+                            uint32_t rowMajor = 0u;
+                            uint64_t xbVa = idxBufVa;
+                            uint64_t xbLen = idxBufLen;
+                            if (xbuf && xbuf->_bo && td.transformationMatrixBufferOffset < xbuf->_length) {
+                                hasXform = 1u;
+                                xbVa = phx_buf_gpu_va(xbuf, td.transformationMatrixBufferOffset);
+                                xbLen = static_cast<uint64_t>(xbuf->_length - td.transformationMatrixBufferOffset);
+                                if ([td respondsToSelector:@selector(transformationMatrixLayout)] &&
+                                    td.transformationMatrixLayout == MTLMatrixLayoutRowMajor) {
+                                    rowMajor = 1u;
+                                }
+                            }
+
+                            PhxBvhEmitTriParams tp{};
+                            tp.tri_count         = tcnt;
+                            tp.base_leaf_idx     = baseLeaf;
+                            tp.leaf_byte_offset  = leafByteOff;
+                            tp.vtx_stride        = vstride;
+                            tp.vtx_fmt           = vfmt;
+                            tp.idx_type          = itype;
+                            tp.geom_id_and_flags = gidFlags;
+                            tp.ift_offset        = iftOff;
+                            tp.has_xform         = hasXform;
+                            tp.xform_row_major   = rowMajor;
+
+                            void *tpCpu = nullptr;
+                            uint64_t tpVa = 0ull;
+                            rc = ctx.alloc_ring(sizeof(tp), 16u, &tpCpu, &tpVa);
+                            if (rc != 0) break;
+                            memcpy(tpCpu, &tp, sizeof(tp));
+
+                            uint64_t bVas[6] = {
+                                tpVa,
+                                phx_buf_gpu_va(vbuf, td.vertexBufferOffset),
+                                idxBufVa,
+                                xbVa,
+                                asVa,
+                                pingVa
+                            };
+                            uint64_t bLens[6] = {
+                                sizeof(tp),
+                                static_cast<uint64_t>(vbuf->_length - td.vertexBufferOffset),
+                                idxBufLen,
+                                xbLen,
+                                asSize,
+                                pingBytes
+                            };
+                            rc = phx_bvh_emit_dispatch(_device, ctx, cb, ibVa, cbOpen,
+                                                       @"phx_bvh_emit_tri_leaves", bVas, bLens, 6u,
+                                                       (tcnt + 63u) / 64u, 64u, outErr);
+                            if (rc != 0) break;
+                            baseLeaf += tcnt;
+                        }
+                    } else if ([gd isKindOfClass:[MTLAccelerationStructureBoundingBoxGeometryDescriptor class]]) {
+                        MTLAccelerationStructureBoundingBoxGeometryDescriptor *bd =
+                            static_cast<MTLAccelerationStructureBoundingBoxGeometryDescriptor *>(gd);
+                        const uint32_t bcnt = static_cast<uint32_t>(bd.boundingBoxCount);
+                        if (bcnt > 0u) {
+                            PhxMTLBuffer *abuf = [bd.boundingBoxBuffer isKindOfClass:[PhxMTLBuffer class]]
+                                                     ? static_cast<PhxMTLBuffer *>(bd.boundingBoxBuffer) : nil;
+                            if (!abuf || !abuf->_bo || bd.boundingBoxBufferOffset >= abuf->_length) {
+                                if (outErr) *outErr = @"M9E bounding box geometry missing valid buffer";
+                                rc = EINVAL;
+                                break;
+                            }
+                            PhxBvhEmitAabbParams ap{};
+                            ap.aabb_count        = bcnt;
+                            ap.base_leaf_idx     = baseLeaf;
+                            ap.leaf_byte_offset  = leafByteOff;
+                            ap.aabb_stride       = bd.boundingBoxStride ? static_cast<uint32_t>(bd.boundingBoxStride) : 24u;
+                            ap.geom_id_and_flags = gidFlags;
+                            ap.ift_offset        = iftOff;
+
+                            void *apCpu = nullptr;
+                            uint64_t apVa = 0ull;
+                            rc = ctx.alloc_ring(sizeof(ap), 16u, &apCpu, &apVa);
+                            if (rc != 0) break;
+                            memcpy(apCpu, &ap, sizeof(ap));
+
+                            uint64_t bVas[4] = {
+                                apVa,
+                                phx_buf_gpu_va(abuf, bd.boundingBoxBufferOffset),
+                                asVa,
+                                pingVa
+                            };
+                            uint64_t bLens[4] = {
+                                sizeof(ap),
+                                static_cast<uint64_t>(abuf->_length - bd.boundingBoxBufferOffset),
+                                asSize,
+                                pingBytes
+                            };
+                            rc = phx_bvh_emit_dispatch(_device, ctx, cb, ibVa, cbOpen,
+                                                       @"phx_bvh_emit_aabb_leaves", bVas, bLens, 4u,
+                                                       (bcnt + 63u) / 64u, 64u, outErr);
+                            if (rc != 0) break;
+                            baseLeaf += bcnt;
+                        }
+                    }
+                    ++geomIdx;
+                }
+                if (rc != 0) break;
+
+                rc = phx_bvh_build_tree_gpu(_device, ctx, cb, ibVa, cbOpen,
+                                            asVa, asSize, boundsVa,
+                                            pingVa, pingBytes, pongVa, pongBytes,
+                                            totalLeaves, totalBoxes,
+                                            PHX_BVH_TYPE_BLAS, PHX_BVH_TRI_BYTES,
+                                            !isRefit, outErr);
+                if (rc != 0) break;
+
+            } else if ([desc isKindOfClass:[MTLInstanceAccelerationStructureDescriptor class]] ||
+                       [desc isKindOfClass:[MTLIndirectInstanceAccelerationStructureDescriptor class]]) {
+                const bool isIndirect = [desc isKindOfClass:[MTLIndirectInstanceAccelerationStructureDescriptor class]];
+                PhxMTLBuffer *instBuf = nil;
+                NSUInteger instBufOff = 0u;
+                NSUInteger instStride = 0u;
+                uint32_t instCount = 0u;
+                uint32_t descType = 0u;
+                uint32_t rowMajor = 0u;
+                NSArray<id<MTLAccelerationStructure>> *blasList = nil;
+
+                if (!isIndirect) {
+                    MTLInstanceAccelerationStructureDescriptor *id_d =
+                        static_cast<MTLInstanceAccelerationStructureDescriptor *>(desc);
+                    if (id_d.instanceCount > PHX_BVH_MAX_LEAVES) {
+                        if (outErr) *outErr = @"M9E TLAS instanceCount exceeds 16M limit";
+                        rc = EINVAL;
+                        break;
+                    }
+                    instBuf = [id_d.instanceDescriptorBuffer isKindOfClass:[PhxMTLBuffer class]]
+                                  ? static_cast<PhxMTLBuffer *>(id_d.instanceDescriptorBuffer) : nil;
+                    instBufOff = id_d.instanceDescriptorBufferOffset;
+                    instStride = id_d.instanceDescriptorStride;
+                    instCount = static_cast<uint32_t>(id_d.instanceCount);
+                    blasList = id_d.instancedAccelerationStructures;
+                    if (id_d.instanceDescriptorType == MTLAccelerationStructureInstanceDescriptorTypeUserID) {
+                        descType = 1u;
+                    } else if (id_d.instanceDescriptorType == MTLAccelerationStructureInstanceDescriptorTypeIndirect) {
+                        descType = 3u;
+                    }
+                    if ([id_d respondsToSelector:@selector(instanceTransformationMatrixLayout)] &&
+                        id_d.instanceTransformationMatrixLayout == MTLMatrixLayoutRowMajor) {
+                        rowMajor = 1u;
+                    }
+                } else {
+                    MTLIndirectInstanceAccelerationStructureDescriptor *iid =
+                        static_cast<MTLIndirectInstanceAccelerationStructureDescriptor *>(desc);
+                    if (iid.maxInstanceCount > PHX_BVH_MAX_LEAVES) {
+                        if (outErr) *outErr = @"M9E indirect TLAS maxInstanceCount exceeds 16M limit";
+                        rc = EINVAL;
+                        break;
+                    }
+                    instBuf = [iid.instanceDescriptorBuffer isKindOfClass:[PhxMTLBuffer class]]
+                                  ? static_cast<PhxMTLBuffer *>(iid.instanceDescriptorBuffer) : nil;
+                    instBufOff = iid.instanceDescriptorBufferOffset;
+                    instStride = iid.instanceDescriptorStride;
+                    descType = 3u;
+                    if ([iid respondsToSelector:@selector(instanceTransformationMatrixLayout)] &&
+                        iid.instanceTransformationMatrixLayout == MTLMatrixLayoutRowMajor) {
+                        rowMajor = 1u;
+                    }
+                    /* Read GPU-written instanceCount if buffer supplied */
+                    PhxMTLBuffer *cntBuf = [iid.instanceCountBuffer isKindOfClass:[PhxMTLBuffer class]]
+                                               ? static_cast<PhxMTLBuffer *>(iid.instanceCountBuffer) : nil;
+                    uint64_t cntEnd = 0ull;
+                    if (cntBuf && cntBuf->_bo &&
+                        add_u64_checked(iid.instanceCountBufferOffset, 4ull, &cntEnd) &&
+                        cntEnd <= cntBuf->_length) {
+                        if (cbOpen && cb.len_dw > 0u) {
+                            rc = ctx.submit_async(PHX_AMDGPU_HW_IP_GFX, ibVa, &cb, nullptr);
+                            cbOpen = false;
+                            if (rc != 0) break;
+                        }
+                        if (ctx.last_seq != 0u) {
+                            rc = ctx.wait_pending_slot();
+                            if (rc != 0) break;
+                        }
+                        if (cntBuf->_bo->cpu_ptr) {
+                            uint32_t c32 = 0u;
+                            memcpy(&c32, static_cast<const uint8_t *>(cntBuf->_bo->cpu_ptr) +
+                                             cntBuf->_boOffset + iid.instanceCountBufferOffset, 4u);
+                            instCount = std::min<uint32_t>(c32, static_cast<uint32_t>(iid.maxInstanceCount));
+                        } else {
+                            void *stgCpu = nullptr;
+                            uint64_t stgVa = 0ull;
+                            rc = ctx.alloc_ring(16u, 16u, &stgCpu, &stgVa);
+                            if (rc != 0) break;
+                            pm4_cmdbuf_t scb{};
+                            uint64_t sibVa = 0ull;
+                            rc = ctx.begin_ib_slot(&scb, &sibVa);
+                            if (rc != 0) break;
+                            int erc = pm4_emit_dma_data_copy(&scb, phx_va_canonical(stgVa),
+                                                             phx_buf_gpu_va(cntBuf, iid.instanceCountBufferOffset), 4u);
+                            if (erc == 0) erc = pm4_emit_acquire_mem_gfx11(&scb, GFX11_GCR_CNTL_COMPUTE_ALL);
+                            if (erc != 0) { rc = -erc; break; }
+                            rc = ctx.submit_and_wait(PHX_AMDGPU_HW_IP_GFX, sibVa, &scb);
+                            if (rc != 0) break;
+                            uint32_t c32 = 0u;
+                            memcpy(&c32, stgCpu, 4u);
+                            instCount = std::min<uint32_t>(c32, static_cast<uint32_t>(iid.maxInstanceCount));
+                        }
+                    } else {
+                        instCount = static_cast<uint32_t>(iid.maxInstanceCount);
+                    }
+                }
+
+                if (instStride == 0u) {
+                    if (descType == 1u) instStride = sizeof(MTLAccelerationStructureUserIDInstanceDescriptor);
+                    else if (descType == 3u) instStride = sizeof(MTLIndirectAccelerationStructureInstanceDescriptor);
+                    else instStride = sizeof(MTLAccelerationStructureInstanceDescriptor);
+                }
+
+                const uint32_t totalBoxes = phx_bvh4_box_count(instCount);
+                const uint32_t leafByteOff = PHX_BVH_HEADER_BYTES + totalBoxes * PHX_BVH_BOX32_BYTES;
+                uint32_t paddedN = (instCount > 0u) ? instCount : 1u;
+                if (instCount > 4u && instCount <= 16384u) {
+                    uint32_t p2 = 1u;
+                    while (p2 < instCount) p2 <<= 1u;
+                    paddedN = p2;
+                }
+                const uint64_t boundsVa = scratchBaseVa;
+                const uint64_t pingVa   = scratchBaseVa + 64ull;
+                const uint64_t pingBytes = ((static_cast<uint64_t>(paddedN) * sizeof(PhxBvhBuildPrim)) + 63ull) & ~63ull;
+                const uint64_t pongNeed = ((((static_cast<uint64_t>(paddedN) + 3ull) >> 2u) ?: 1ull) * sizeof(PhxBvhBuildPrim) + 63ull) & ~63ull;
+                if (scratchAvail < 64ull + pingBytes + pongNeed) {
+                    if (outErr) *outErr = @"M9E TLAS scratch buffer too small";
+                    rc = EINVAL;
+                    break;
+                }
+                const uint64_t pongVa   = pingVa + pingBytes;
+                const uint64_t pongBytes = scratchAvail - 64ull - pingBytes;
+
+                /* Populate GPU-synchronized BLAS summary table via CP-DMA (handles same-CB BLAS+TLAS!) */
+                const uint32_t blasCnt = blasList ? static_cast<uint32_t>(blasList.count) : 0u;
+                const uint64_t tblBytes = std::max<uint64_t>(sizeof(PhxBvhBlasSummary),
+                                                             static_cast<uint64_t>(blasCnt) * sizeof(PhxBvhBlasSummary));
+                void *tblCpu = nullptr;
+                uint64_t tblVa = 0ull;
+                if (tblBytes <= 65536ull) {
+                    rc = ctx.alloc_ring(static_cast<uint32_t>(tblBytes), 64u, &tblCpu, &tblVa);
+                    if (rc != 0) break;
+                } else {
+                    phx_bo_t *tTbl = nullptr;
+                    rc = phx_alloc_mtl_bo_for_device(_device, tblBytes, 4096ull,
+                                                     MTLStorageModeShared, 0u, true, &tTbl);
+                    if (rc != 0 || !tTbl || !tTbl->cpu_ptr) {
+                        if (tTbl) phx_bo_free(_device->_dev, tTbl);
+                        rc = ENOMEM;
+                        break;
+                    }
+                    ctx.extra_bos.push_back(tTbl);
+                    tblCpu = tTbl->cpu_ptr;
+                    tblVa = phx_va_canonical(tTbl->gpu_va);
+                }
+                memset(tblCpu, 0, tblBytes);
+                PhxBvhBlasSummary *sumArr = static_cast<PhxBvhBlasSummary *>(tblCpu);
+
+                for (uint32_t k = 0u; k < blasCnt; ++k) {
+                    id<MTLAccelerationStructure> bObj = blasList[k];
+                    if (![bObj isKindOfClass:[PhxMTLAccelerationStructure class]]) {
+                        sumArr[k].root_node_id = PHX_BVH_INVALID_NODE;
+                        continue;
+                    }
+                    PhxMTLAccelerationStructure *bas = static_cast<PhxMTLAccelerationStructure *>(bObj);
+                    const uint64_t bva = [bas phxGpuVA];
+                    sumArr[k].blas_va = bva;
+                    sumArr[k].bvh_offset = PHX_BVH_HEADER_BYTES;
+                    sumArr[k].root_node_id = PHX_BVH_INVALID_NODE;
+                    if (bva != 0ull) {
+                        if (!cbOpen || (cb.cap_dw - cb.len_dw < 64u)) {
+                            if (cbOpen && cb.len_dw > 0u) {
+                                rc = ctx.submit_async(PHX_AMDGPU_HW_IP_GFX, ibVa, &cb, nullptr);
+                                if (rc != 0) break;
+                            }
+                            rc = ctx.begin_ib_slot(&cb, &ibVa);
+                            if (rc != 0) break;
+                            cbOpen = true;
+                        }
+                        const uint64_t dstEntryVa = phx_va_canonical(tblVa + static_cast<uint64_t>(k) * sizeof(PhxBvhBlasSummary));
+                        /* Copy header.bvh_offset (+8) & header.root_node_id (+12) -> summary +8 (8B) */
+                        int erc = pm4_emit_dma_data_copy(&cb, dstEntryVa + 8ull, bva + 8ull, 8u);
+                        /* Copy header.root_aabb[6] (+40) -> summary +16 (24B) */
+                        if (erc == 0) erc = pm4_emit_dma_data_copy(&cb, dstEntryVa + 16ull, bva + 40ull, 24u);
+                        if (erc != 0) { rc = -erc; break; }
+                    }
+                }
+                if (rc != 0) break;
+                if (blasCnt > 0u && cbOpen) {
+                    int erc = pm4_emit_acquire_mem_gfx11(&cb, GFX11_GCR_CNTL_COMPUTE_ALL);
+                    if (erc != 0) { rc = -erc; break; }
+                }
+
+                if (instCount > 0u) {
+                    if (!instBuf || !instBuf->_bo || instBufOff >= instBuf->_length) {
+                        if (outErr) *outErr = @"M9E TLAS missing valid instanceDescriptorBuffer";
+                        rc = EINVAL;
+                        break;
+                    }
+                    PhxBvhEmitInstParams ip{};
+                    ip.inst_count       = instCount;
+                    ip.leaf_byte_offset = leafByteOff;
+                    ip.desc_stride      = static_cast<uint32_t>(instStride);
+                    ip.desc_type        = descType;
+                    ip.xform_row_major  = rowMajor;
+                    ip.blas_table_count = blasCnt;
+
+                    void *ipCpu = nullptr;
+                    uint64_t ipVa = 0ull;
+                    rc = ctx.alloc_ring(sizeof(ip), 16u, &ipCpu, &ipVa);
+                    if (rc != 0) break;
+                    memcpy(ipCpu, &ip, sizeof(ip));
+
+                    uint64_t bVas[5] = {
+                        ipVa,
+                        phx_buf_gpu_va(instBuf, instBufOff),
+                        tblVa,
+                        asVa,
+                        pingVa
+                    };
+                    uint64_t bLens[5] = {
+                        sizeof(ip),
+                        static_cast<uint64_t>(instBuf->_length - instBufOff),
+                        tblBytes,
+                        asSize,
+                        pingBytes
+                    };
+                    rc = phx_bvh_emit_dispatch(_device, ctx, cb, ibVa, cbOpen,
+                                               @"phx_bvh_emit_inst_leaves", bVas, bLens, 5u,
+                                               (instCount + 63u) / 64u, 64u, outErr);
+                    if (rc != 0) break;
+                }
+
+                rc = phx_bvh_build_tree_gpu(_device, ctx, cb, ibVa, cbOpen,
+                                            asVa, asSize, boundsVa,
+                                            pingVa, pingBytes, pongVa, pongBytes,
+                                            instCount, totalBoxes,
+                                            PHX_BVH_TYPE_TLAS, PHX_BVH_INST_BYTES,
+                                            !isRefit, outErr);
+                if (rc != 0) break;
+            }
+        } else if (op->_kind == PhxAccelOpCopy) {
+            if (!op->_srcAS || !op->_srcAS->_bo || !op->_dstAS || !op->_dstAS->_bo) {
+                rc = EINVAL;
+                break;
+            }
+            const uint64_t copySz = std::min<uint64_t>(op->_srcAS->_size, op->_dstAS->_size);
+            if (copySz > 0ull) {
+                if (!cbOpen) {
+                    rc = ctx.begin_ib_slot(&cb, &ibVa);
+                    if (rc != 0) break;
+                    cbOpen = true;
+                }
+                rc = ctx.dma_copy_chunked(&cb, &ibVa, [op->_dstAS phxGpuVA], [op->_srcAS phxGpuVA], copySz);
+                if (rc != 0) break;
+                int erc = pm4_emit_acquire_mem_gfx11(&cb, GFX11_GCR_CNTL_COMPUTE_ALL);
+                if (erc != 0) { rc = -erc; break; }
+            }
+        } else if (op->_kind == PhxAccelOpWriteCompactedSize) {
+            if (!op->_srcAS || !op->_srcAS->_bo || !op->_sizeBuffer || !op->_sizeBuffer->_bo) {
+                rc = EINVAL;
+                break;
+            }
+            const uint32_t szBytes = (op->_sizeDataType == MTLDataTypeULong) ? 8u : 4u;
+            uint64_t szEnd = 0ull;
+            if (!add_u64_checked(op->_sizeOffset, szBytes, &szEnd) || szEnd > op->_sizeBuffer->_length) {
+                rc = EINVAL;
+                break;
+            }
+            if (!cbOpen || (cb.cap_dw - cb.len_dw < 32u)) {
+                if (cbOpen && cb.len_dw > 0u) {
+                    rc = ctx.submit_async(PHX_AMDGPU_HW_IP_GFX, ibVa, &cb, nullptr);
+                    if (rc != 0) break;
+                }
+                rc = ctx.begin_ib_slot(&cb, &ibVa);
+                if (rc != 0) break;
+                cbOpen = true;
+            }
+            /* Header +16 stores uint64_t compacted_size (little-endian: low 32 bits match uint32_t!) */
+            int erc = pm4_emit_dma_data_copy(&cb,
+                                             phx_buf_gpu_va(op->_sizeBuffer, op->_sizeOffset),
+                                             [op->_srcAS phxGpuVA] + 16ull,
+                                             szBytes);
+            if (erc == 0) erc = pm4_emit_acquire_mem_gfx11(&cb, GFX11_GCR_CNTL_COMPUTE_ALL);
+            if (erc != 0) { rc = -erc; break; }
+        } else if (op->_kind == PhxAccelOpCopyAndCompact) {
+            if (!op->_srcAS || !op->_srcAS->_bo || !op->_dstAS || !op->_dstAS->_bo) {
+                rc = EINVAL;
+                break;
+            }
+            if (cbOpen && cb.len_dw > 0u) {
+                rc = ctx.submit_async(PHX_AMDGPU_HW_IP_GFX, ibVa, &cb, nullptr);
+                cbOpen = false;
+                if (rc != 0) break;
+            }
+            if (ctx.last_seq != 0u) {
+                rc = ctx.wait_pending_slot();
+                if (rc != 0) break;
+            }
+            uint64_t compSz = op->_srcAS->_size;
+            if (op->_srcAS->_bo->cpu_ptr) {
+                const PhxAccelStructHeader *hdr = reinterpret_cast<const PhxAccelStructHeader *>(
+                    static_cast<const uint8_t *>(op->_srcAS->_bo->cpu_ptr) + op->_srcAS->_boOffset);
+                if (hdr->magic == PHX_BVH_MAGIC && hdr->compacted_size >= PHX_BVH_HEADER_BYTES) {
+                    compSz = hdr->compacted_size;
+                }
+            } else {
+                void *stgCpu = nullptr;
+                uint64_t stgVa = 0ull;
+                rc = ctx.alloc_ring(16u, 16u, &stgCpu, &stgVa);
+                if (rc != 0) break;
+                pm4_cmdbuf_t scb{};
+                uint64_t sibVa = 0ull;
+                rc = ctx.begin_ib_slot(&scb, &sibVa);
+                if (rc != 0) break;
+                int erc = pm4_emit_dma_data_copy(&scb, phx_va_canonical(stgVa),
+                                                 [op->_srcAS phxGpuVA] + 16ull, 8u);
+                if (erc == 0) erc = pm4_emit_acquire_mem_gfx11(&scb, GFX11_GCR_CNTL_COMPUTE_ALL);
+                if (erc != 0) { rc = -erc; break; }
+                rc = ctx.submit_and_wait(PHX_AMDGPU_HW_IP_GFX, sibVa, &scb);
+                if (rc != 0) break;
+                uint64_t c64 = 0ull;
+                memcpy(&c64, stgCpu, 8u);
+                if (c64 >= PHX_BVH_HEADER_BYTES) compSz = c64;
+            }
+            const uint64_t copySz = std::min<uint64_t>(compSz,
+                                                       std::min<uint64_t>(op->_srcAS->_size, op->_dstAS->_size));
+            if (copySz > 0ull) {
+                rc = ctx.begin_ib_slot(&cb, &ibVa);
+                if (rc != 0) break;
+                cbOpen = true;
+                rc = ctx.dma_copy_chunked(&cb, &ibVa, [op->_dstAS phxGpuVA], [op->_srcAS phxGpuVA], copySz);
+                if (rc != 0) break;
+                int erc = pm4_emit_acquire_mem_gfx11(&cb, GFX11_GCR_CNTL_COMPUTE_ALL);
+                if (erc != 0) { rc = -erc; break; }
+            }
+        }
+    }
+
+    if (rc == 0 && cbOpen && cb.len_dw > 0u) {
+        int erc = pm4_emit_cs_partial_flush(&cb);
+        if (erc == 0) erc = pm4_emit_acquire_mem_gfx11(&cb, GFX11_GCR_CNTL_COMPUTE_ALL);
+        if (erc != 0) {
+            rc = -erc;
+        } else {
+            rc = ctx.submit_async(PHX_AMDGPU_HW_IP_GFX, ibVa, &cb, nullptr);
+        }
+    }
+    return rc;
+}
+
+- (int)phxExecResourceStateBatch:(PhxResourceStateBatch *)batch
+                             ctx:(PhxExecCtx &)ctx
+                          errMsg:(NSString **)outErr {
+    if (!batch || batch->_ops.count == 0u) return 0;
+    /* Drain ALL submit slots across queues before unmapping or recycling sparse PRT pages. */
+    int drc = ctx.drain_all_slots();
+    if (drc != 0) return drc;
+    phx_bo_t *zeroBo = [_device phxEnsureSparseZeroBo];
+    if (!zeroBo) {
+        if (outErr) *outErr = @"failed to allocate sparse zero page BO";
+        return ENOMEM;
+    }
+
+    auto compute_tile_index = [](PhxMTLTexture *tex, uint32_t slice, uint32_t lvl,
+                                 uint32_t tx, uint32_t ty, uint32_t tz,
+                                 uint32_t *outIdx) -> bool {
+        if (!tex || !tex->_isSparse || lvl >= tex->_sparseLayout.color.num_levels) return false;
+        const phx_sparse_layout_t &sl = tex->_sparseLayout;
+        const uint32_t totalSlices = static_cast<uint32_t>([tex phxTotalSlices]);
+        if (slice >= totalSlices) return false;
+        const uint64_t sliceOff = static_cast<uint64_t>(slice) * sl.color.slice_size;
+        const uint64_t lvlOff = sl.prt_level_offset[lvl];
+        const uint32_t pitchBlks = sl.prt_level_pitch[lvl] ? sl.prt_level_pitch[lvl] : sl.color.pitch_pixels;
+        const uint32_t twb = sl.tile_width_blks ? sl.tile_width_blks : 1u;
+        const uint32_t thb = sl.tile_height_blks ? sl.tile_height_blks : 1u;
+        const uint32_t tdb = sl.tile_depth_blks ? sl.tile_depth_blks : 1u;
+        const uint32_t mwBlks = (sl.color.mips[lvl].width + sl.color.blk_w - 1u) / sl.color.blk_w;
+        const uint32_t mhBlks = (sl.color.mips[lvl].height + sl.color.blk_h - 1u) / sl.color.blk_h;
+        const uint32_t md = sl.color.mips[lvl].depth ? sl.color.mips[lvl].depth : 1u;
+        const uint32_t tilesX = std::max(1u, (std::max(pitchBlks, mwBlks) + twb - 1u) / twb);
+        const uint32_t tilesY = std::max(1u, (mhBlks + thb - 1u) / thb);
+        const uint32_t tilesZ = std::max(1u, (md + tdb - 1u) / tdb);
+        if (tx >= tilesX || ty >= tilesY || tz >= tilesZ) return false;
+        const uint64_t tileByteOff = sliceOff + lvlOff +
+                                     (static_cast<uint64_t>(tz * tilesY + ty) * tilesX + tx) *
+                                         PHX_SPARSE_TILE_BYTES;
+        const uint64_t idx64 = tileByteOff / PHX_SPARSE_TILE_BYTES;
+        if (idx64 >= tex->_sparseTileCount) return false;
+        *outIdx = static_cast<uint32_t>(idx64);
+        return true;
+    };
+
+    auto apply_tile_mode = [&](PhxMTLTexture *tex, uint32_t ti, MTLSparseTextureMappingMode mode) -> int {
+        if (!tex || !tex->_isSparse || !tex->_sparseTiles || ti >= tex->_sparseTileCount || !tex->_heap || !tex->_heap->_bo) {
+            return EINVAL;
+        }
+        PhxSparseTileEntry &e = tex->_sparseTiles[ti];
+        const uint64_t tva = tex->_gpuVA + static_cast<uint64_t>(ti) * PHX_SPARSE_TILE_BYTES;
+        if (mode == MTLSparseTextureMappingModeMap) {
+            if (e.isMapped) return 0;
+            const uint32_t hSlot = [tex->_heap phxAllocSparseTile];
+            if (hSlot == UINT32_MAX) {
+                return 0;
+            }
+            const uint64_t hOff = static_cast<uint64_t>(hSlot) * PHX_SPARSE_TILE_BYTES;
+            int urc = phx_va_unmap_bo_range(_device->_dev, e.mappedHandle, tva, e.mappedOffset, PHX_SPARSE_TILE_BYTES);
+            if (urc != 0) {
+                [tex->_heap phxFreeSparseTile:hSlot];
+                return urc;
+            }
+            int mrc = phx_va_map_bo_range(_device->_dev, tex->_heap->_bo->handle, tva, hOff, PHX_SPARSE_TILE_BYTES, 0u);
+            if (mrc != 0) {
+                (void)phx_va_map_bo_range(_device->_dev, zeroBo->handle, tva, 0ull, PHX_SPARSE_TILE_BYTES, 0u);
+                [tex->_heap phxFreeSparseTile:hSlot];
+                return mrc;
+            }
+            e.mappedHandle = tex->_heap->_bo->handle;
+            e.mappedOffset = hOff;
+            e.heapTileIdx = hSlot;
+            e.isMapped = true;
+        } else {
+            if (!e.isMapped) return 0;
+            int urc = phx_va_unmap_bo_range(_device->_dev, e.mappedHandle, tva, e.mappedOffset, PHX_SPARSE_TILE_BYTES);
+            if (urc != 0) return urc;
+            const uint32_t oldSlot = e.heapTileIdx;
+            int mrc = phx_va_map_bo_range(_device->_dev, zeroBo->handle, tva, 0ull, PHX_SPARSE_TILE_BYTES, 0u);
+            [tex->_heap phxFreeSparseTile:oldSlot];
+            e.mappedHandle = (mrc == 0) ? zeroBo->handle : 0u;
+            e.mappedOffset = 0ull;
+            e.heapTileIdx = UINT32_MAX;
+            e.isMapped = false;
+            if (mrc != 0) return mrc;
+        }
+        return 0;
+    };
+
+    auto level_tile_dims = [](PhxMTLTexture *tex, uint32_t lvl,
+                              uint32_t *outX, uint32_t *outY, uint32_t *outZ) {
+        const phx_sparse_layout_t &sl = tex->_sparseLayout;
+        const uint32_t pitchBlks = sl.prt_level_pitch[lvl] ? sl.prt_level_pitch[lvl] : sl.color.pitch_pixels;
+        const uint32_t twb = sl.tile_width_blks ? sl.tile_width_blks : 1u;
+        const uint32_t thb = sl.tile_height_blks ? sl.tile_height_blks : 1u;
+        const uint32_t tdb = sl.tile_depth_blks ? sl.tile_depth_blks : 1u;
+        const uint32_t mwBlks = (sl.color.mips[lvl].width + sl.color.blk_w - 1u) / sl.color.blk_w;
+        const uint32_t mhBlks = (sl.color.mips[lvl].height + sl.color.blk_h - 1u) / sl.color.blk_h;
+        const uint32_t md = sl.color.mips[lvl].depth ? sl.color.mips[lvl].depth : 1u;
+        *outX = std::max(1u, (std::max(pitchBlks, mwBlks) + twb - 1u) / twb);
+        *outY = std::max(1u, (mhBlks + thb - 1u) / thb);
+        *outZ = std::max(1u, (md + tdb - 1u) / tdb);
+    };
+
+    auto apply_region = [&](PhxMTLTexture *tex, MTLSparseTextureMappingMode mode,
+                            MTLRegion r, uint32_t lvl, uint32_t slice) -> int {
+        if (!tex || !tex->_isSparse) return 0;
+        const phx_sparse_layout_t &sl = tex->_sparseLayout;
+        const uint32_t totalSlices = static_cast<uint32_t>([tex phxTotalSlices]);
+        if (lvl >= sl.color.num_levels || slice >= totalSlices) return 0;
+        if (lvl >= sl.first_mip_in_tail) {
+            const uint64_t tailOff = (static_cast<uint64_t>(slice) * sl.color.slice_size +
+                                      sl.prt_level_offset[sl.first_mip_in_tail]) &
+                                     ~(PHX_SPARSE_TILE_BYTES - 1ull);
+            const uint64_t firstTile64 = tailOff / PHX_SPARSE_TILE_BYTES;
+            if (firstTile64 >= tex->_sparseTileCount) return 0;
+            const uint32_t firstTile = static_cast<uint32_t>(firstTile64);
+            const uint32_t tailTiles = static_cast<uint32_t>(
+                std::max<uint64_t>(1ull, sl.tail_size_bytes / PHX_SPARSE_TILE_BYTES));
+            for (uint32_t k = 0u; k < tailTiles && (firstTile + k) < tex->_sparseTileCount; ++k) {
+                int rc = apply_tile_mode(tex, firstTile + k, mode);
+                if (rc != 0) return rc;
+            }
+            return 0;
+        }
+        uint32_t tilesX = 1u, tilesY = 1u, tilesZ = 1u;
+        level_tile_dims(tex, lvl, &tilesX, &tilesY, &tilesZ);
+        if (r.origin.x >= tilesX || r.origin.y >= tilesY || r.origin.z >= tilesZ) return 0;
+        const uint32_t nx = static_cast<uint32_t>(std::min<NSUInteger>(r.size.width,  tilesX - r.origin.x));
+        const uint32_t ny = static_cast<uint32_t>(std::min<NSUInteger>(r.size.height, tilesY - r.origin.y));
+        const uint32_t nz = static_cast<uint32_t>(std::min<NSUInteger>(r.size.depth,  tilesZ - r.origin.z));
+        for (uint32_t dz = 0u; dz < nz; ++dz) {
+            for (uint32_t dy = 0u; dy < ny; ++dy) {
+                for (uint32_t dx = 0u; dx < nx; ++dx) {
+                    uint32_t ti = 0u;
+                    if (compute_tile_index(tex, slice, lvl,
+                                           static_cast<uint32_t>(r.origin.x) + dx,
+                                           static_cast<uint32_t>(r.origin.y) + dy,
+                                           static_cast<uint32_t>(r.origin.z) + dz,
+                                           &ti)) {
+                        int rc = apply_tile_mode(tex, ti, mode);
+                        if (rc != 0) return rc;
+                    }
+                }
+            }
+        }
+        return 0;
+    };
+
+    for (PhxResourceStateOp *op in batch->_ops) {
+        if (op->_kind == PhxResourceStateOpUpdateDirect) {
+            int rc = apply_region(op->_texture, op->_mode, op->_region,
+                                  static_cast<uint32_t>(op->_mipLevel),
+                                  static_cast<uint32_t>(op->_slice));
+            if (rc != 0) {
+                if (outErr) *outErr = [NSString stringWithFormat:@"sparse texture mapping update failed (%d)", rc];
+                return rc;
+            }
+        } else if (op->_kind == PhxResourceStateOpUpdateIndirect) {
+            PhxMTLBuffer *ib = op->_indirectBuffer;
+            uint64_t indEnd = 0ull;
+            if (!ib || !ib->_bo ||
+                !add_u64_checked(op->_indirectOffset, 4ull, &indEnd) ||
+                indEnd > ib->_length) {
+                if (outErr) *outErr = @"sparse indirect mapping buffer invalid";
+                return EINVAL;
+            }
+            std::vector<uint8_t> tmp;
+            const uint8_t *base = phx_buf_cpu_ptr(ib);
+            size_t avail = static_cast<size_t>(ib->_length - op->_indirectOffset);
+            if (!base) {
+                const size_t capRead = std::min<size_t>(avail, 4u + 256u * sizeof(MTLMapIndirectArguments));
+                void *stgCpu = nullptr;
+                uint64_t stgVa = 0ull;
+                int arc = ctx.alloc_ring(capRead, 16u, &stgCpu, &stgVa);
+                if (arc != 0) return arc;
+                pm4_cmdbuf_t rcb{};
+                uint64_t rib_va = 0ull;
+                arc = ctx.begin_ib_slot(&rcb, &rib_va);
+                if (arc != 0) return arc;
+                int erc = pm4_emit_acquire_mem_gfx11(&rcb, GFX11_GCR_CNTL_COMPUTE_ALL);
+                if (erc == 0) {
+                    erc = pm4_emit_dma_data_copy(&rcb, phx_va_canonical(stgVa),
+                                                 phx_va_canonical(phx_buf_gpu_va(ib, op->_indirectOffset)),
+                                                 static_cast<uint32_t>(capRead));
+                }
+                if (erc == 0) erc = pm4_emit_acquire_mem_gfx11(&rcb, GFX11_GCR_CNTL_COMPUTE_ALL);
+                if (erc != 0) return -erc;
+                arc = ctx.submit_and_wait(PHX_AMDGPU_HW_IP_GFX, rib_va, &rcb);
+                if (arc != 0) return arc;
+                tmp.assign(static_cast<const uint8_t *>(stgCpu),
+                           static_cast<const uint8_t *>(stgCpu) + capRead);
+                base = tmp.data();
+                avail = capRead;
+            } else {
+                base += op->_indirectOffset;
+            }
+            uint32_t numMappings = 0u;
+            memcpy(&numMappings, base, 4u);
+            const size_t maxFit = (avail - 4u) / sizeof(MTLMapIndirectArguments);
+            if (numMappings > maxFit) numMappings = static_cast<uint32_t>(maxFit);
+            for (uint32_t mi = 0u; mi < numMappings; ++mi) {
+                MTLMapIndirectArguments a{};
+                memcpy(&a, base + 4u + static_cast<size_t>(mi) * sizeof(a), sizeof(a));
+                MTLRegion r = MTLRegionMake3D(a.regionOriginX, a.regionOriginY, a.regionOriginZ,
+                                              a.regionSizeWidth, a.regionSizeHeight, a.regionSizeDepth);
+                int rc = apply_region(op->_texture, op->_mode, r, a.mipMapLevel, a.sliceId);
+                if (rc != 0) {
+                    if (outErr) *outErr = [NSString stringWithFormat:@"sparse indirect mapping failed (%d)", rc];
+                    return rc;
+                }
+            }
+        } else if (op->_kind == PhxResourceStateOpMove) {
+            PhxMTLTexture *st = op->_texture;
+            PhxMTLTexture *dt = op->_dstTexture;
+            if (!st || !dt || !st->_isSparse || !dt->_isSparse || st->_heap != dt->_heap ||
+                !st->_heap || !st->_heap->_bo ||
+                op->_mipLevel >= st->_sparseLayout.color.num_levels ||
+                op->_dstLevel >= dt->_sparseLayout.color.num_levels) {
+                continue;
+            }
+            uint32_t stx = 1u, sty = 1u, stz = 1u, dtx = 1u, dty = 1u, dtz = 1u;
+            level_tile_dims(st, static_cast<uint32_t>(op->_mipLevel), &stx, &sty, &stz);
+            level_tile_dims(dt, static_cast<uint32_t>(op->_dstLevel), &dtx, &dty, &dtz);
+            if (op->_region.origin.x >= stx || op->_region.origin.y >= sty || op->_region.origin.z >= stz ||
+                op->_dstOrigin.x >= dtx || op->_dstOrigin.y >= dty || op->_dstOrigin.z >= dtz) {
+                continue;
+            }
+            const uint32_t mx = static_cast<uint32_t>(std::min<NSUInteger>(
+                op->_region.size.width, std::min<NSUInteger>(stx - op->_region.origin.x, dtx - op->_dstOrigin.x)));
+            const uint32_t my = static_cast<uint32_t>(std::min<NSUInteger>(
+                op->_region.size.height, std::min<NSUInteger>(sty - op->_region.origin.y, dty - op->_dstOrigin.y)));
+            const uint32_t mz = static_cast<uint32_t>(std::min<NSUInteger>(
+                op->_region.size.depth, std::min<NSUInteger>(stz - op->_region.origin.z, dtz - op->_dstOrigin.z)));
+            for (uint32_t dz = 0u; dz < mz; ++dz) {
+                for (uint32_t dy = 0u; dy < my; ++dy) {
+                    for (uint32_t dx = 0u; dx < mx; ++dx) {
+                        uint32_t sti = 0u, dti = 0u;
+                        if (!compute_tile_index(st, static_cast<uint32_t>(op->_slice),
+                                                static_cast<uint32_t>(op->_mipLevel),
+                                                static_cast<uint32_t>(op->_region.origin.x) + dx,
+                                                static_cast<uint32_t>(op->_region.origin.y) + dy,
+                                                static_cast<uint32_t>(op->_region.origin.z) + dz,
+                                                &sti) ||
+                            !compute_tile_index(dt, static_cast<uint32_t>(op->_dstSlice),
+                                                static_cast<uint32_t>(op->_dstLevel),
+                                                static_cast<uint32_t>(op->_dstOrigin.x) + dx,
+                                                static_cast<uint32_t>(op->_dstOrigin.y) + dy,
+                                                static_cast<uint32_t>(op->_dstOrigin.z) + dz,
+                                                &dti)) {
+                            continue;
+                        }
+                        PhxSparseTileEntry &se = st->_sparseTiles[sti];
+                        PhxSparseTileEntry &de = dt->_sparseTiles[dti];
+                        if (!se.isMapped || de.isMapped) continue;
+                        const uint64_t sva = st->_gpuVA + static_cast<uint64_t>(sti) * PHX_SPARSE_TILE_BYTES;
+                        const uint64_t dva = dt->_gpuVA + static_cast<uint64_t>(dti) * PHX_SPARSE_TILE_BYTES;
+                        const uint32_t movedSlot = se.heapTileIdx;
+                        const uint64_t movedOff = se.mappedOffset;
+                        const uint32_t movedHandle = se.mappedHandle;
+                        int rc = phx_va_unmap_bo_range(_device->_dev, movedHandle, sva, movedOff, PHX_SPARSE_TILE_BYTES);
+                        if (rc != 0) return rc;
+                        rc = phx_va_map_bo_range(_device->_dev, zeroBo->handle, sva, 0ull, PHX_SPARSE_TILE_BYTES, 0u);
+                        se.mappedHandle = (rc == 0) ? zeroBo->handle : 0u;
+                        se.mappedOffset = 0ull;
+                        se.heapTileIdx = UINT32_MAX;
+                        se.isMapped = false;
+                        if (rc != 0) {
+                            [st->_heap phxFreeSparseTile:movedSlot];
+                            return rc;
+                        }
+                        rc = phx_va_unmap_bo_range(_device->_dev, de.mappedHandle, dva, de.mappedOffset, PHX_SPARSE_TILE_BYTES);
+                        if (rc != 0) {
+                            [st->_heap phxFreeSparseTile:movedSlot];
+                            return rc;
+                        }
+                        rc = phx_va_map_bo_range(_device->_dev, movedHandle, dva, movedOff, PHX_SPARSE_TILE_BYTES, 0u);
+                        if (rc != 0) {
+                            (void)phx_va_map_bo_range(_device->_dev, zeroBo->handle, dva, 0ull, PHX_SPARSE_TILE_BYTES, 0u);
+                            de.mappedHandle = zeroBo->handle;
+                            de.mappedOffset = 0ull;
+                            [st->_heap phxFreeSparseTile:movedSlot];
+                            return rc;
+                        }
+                        de.mappedHandle = movedHandle;
+                        de.mappedOffset = movedOff;
+                        de.heapTileIdx = movedSlot;
+                        de.isMapped = true;
+                    }
+                }
+            }
         }
     }
     return 0;
@@ -7854,6 +10551,9 @@ static void phx_collect_written_iosurfaces(NSArray *batchesToRun,
             }
             schedCopy = [self->_scheduledHandlers copy];
             [self->_scheduledHandlers removeAllObjects];
+            if (schedCopy.count == 0u) {
+                self->_schedHandlersDone = true;
+            }
             pthread_cond_broadcast(&self->_doneCond);
             pthread_mutex_unlock(&self->_stateLock);
             if (schedCopy.count > 0u) {
@@ -7861,17 +10561,34 @@ static void phx_collect_written_iosurfaces(NSArray *batchesToRun,
                  * handler calling [cb waitUntilCompleted] or waiting on a sibling CB
                  * on the same queue cannot self-deadlock. Track with a fresh local group
                  * (retained by value in the block) so completedHandlers still run strictly
-                 * after scheduledHandlers. */
-                dispatch_queue_t compQ = self->_queue ? [self->_queue completionQueue] : nil;
+                 * after scheduledHandlers, and waitUntilScheduled waits for _schedHandlersDone
+                 * (matching Apple _MTLCommandBuffer._scheduledCallbacksDone).
+                 * IMPORTANT: bind local strong cbSelf so the nested ObjC block captures a
+                 * retained PhxMTLCommandBuffer* by value rather than referencing this C++
+                 * lambda's [&] capture after execQueue's block returns! */
+                PhxMTLCommandBuffer *cbSelf = self;
+                dispatch_queue_t compQ = cbSelf->_queue ? [cbSelf->_queue completionQueue] : nil;
                 dispatch_queue_t schedQ = compQ ?: dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
                 dispatch_group_t g = dispatch_group_create();
                 schedGroup = g;
                 dispatch_group_enter(g);
                 dispatch_async(schedQ, ^{
-                    for (MTLCommandBufferHandler h in schedCopy) {
-                        h(self);
+                    pthread_mutex_lock(&cbSelf->_stateLock);
+                    cbSelf->_schedHandlerThread = pthread_self();
+                    cbSelf->_hasSchedHandlerThread = true;
+                    pthread_mutex_unlock(&cbSelf->_stateLock);
+                    @try {
+                        for (MTLCommandBufferHandler h in schedCopy) {
+                            h(cbSelf);
+                        }
+                    } @finally {
+                        pthread_mutex_lock(&cbSelf->_stateLock);
+                        cbSelf->_hasSchedHandlerThread = false;
+                        cbSelf->_schedHandlersDone = true;
+                        pthread_cond_broadcast(&cbSelf->_doneCond);
+                        pthread_mutex_unlock(&cbSelf->_stateLock);
+                        dispatch_group_leave(g);
                     }
-                    dispatch_group_leave(g);
                 });
             }
         };
@@ -7958,6 +10675,14 @@ static void phx_collect_written_iosurfaces(NSArray *batchesToRun,
                                                         ctx:ctx
                                             dirtyShadowOuts:dirtyShadowOuts
                                                      errMsg:&errMsg];
+                            } else if ([gb isKindOfClass:[PhxResourceStateBatch class]]) {
+                                rc = [self phxExecResourceStateBatch:gb
+                                                                 ctx:ctx
+                                                              errMsg:&errMsg];
+                            } else if ([gb isKindOfClass:[PhxAccelStructBatch class]]) {
+                                rc = [self phxExecAccelStructBatch:gb
+                                                               ctx:ctx
+                                                            errMsg:&errMsg];
                             }
                             ++bi;
                         }
@@ -8156,6 +10881,7 @@ static void phx_collect_written_iosurfaces(NSArray *batchesToRun,
 
         NSArray<MTLCommandBufferHandler> *lateSchedCopy = nil;
         NSArray<MTLCommandBufferHandler> *compCopy = nil;
+        bool needTailDispatch = false;
         pthread_mutex_lock(&self->_stateLock);
         if (self->_kernelStartTime == 0.0) {
             self->_kernelStartTime = kStart;
@@ -8177,21 +10903,65 @@ static void phx_collect_written_iosurfaces(NSArray *batchesToRun,
         compCopy = [self->_completedHandlers copy];
         [self->_scheduledHandlers removeAllObjects];
         [self->_completedHandlers removeAllObjects];
+        const bool schedStillPending = (schedGroup != nil && !self->_schedHandlersDone);
+        needTailDispatch = (lateSchedCopy.count > 0u || compCopy.count > 0u || schedStillPending);
+        if (!needTailDispatch) {
+            self->_schedHandlersDone = true;
+            self->_compHandlersDone = true;
+        } else if (lateSchedCopy.count == 0u && !schedStillPending) {
+            self->_schedHandlersDone = true;
+        }
+        /* Broadcast so any re-entrant waitUntilCompleted from a running scheduledHandler
+         * observes Completed/Error immediately, while external callers of waitUntilCompleted
+         * remain blocked until _compHandlersDone is set after all completion handlers finish
+         * (matching Apple _MTLCommandBuffer._completedCallbacksDone and preventing stack UAR
+         * when callers capture stack references in addCompletedHandler: + waitUntilCompleted). */
         pthread_cond_broadcast(&self->_doneCond);
         pthread_mutex_unlock(&self->_stateLock);
         if (self->_device) {
             [self->_device phxTrackCbFinish];
         }
 
-        if (lateSchedCopy.count > 0u || compCopy.count > 0u) {
-            dispatch_queue_t compQ = _queue ? [_queue completionQueue] : nil;
+        if (needTailDispatch) {
+            PhxMTLCommandBuffer *cbSelf = self;
+            dispatch_queue_t compQ = cbSelf->_queue ? [cbSelf->_queue completionQueue] : nil;
             dispatch_queue_t targetQ = compQ ?: dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
             dispatch_block_t runTail = ^{
-                for (MTLCommandBufferHandler h in lateSchedCopy) {
-                    h(self);
-                }
-                for (MTLCommandBufferHandler h in compCopy) {
-                    h(self);
+                @try {
+                    if (lateSchedCopy.count > 0u) {
+                        pthread_mutex_lock(&cbSelf->_stateLock);
+                        cbSelf->_schedHandlerThread = pthread_self();
+                        cbSelf->_hasSchedHandlerThread = true;
+                        pthread_mutex_unlock(&cbSelf->_stateLock);
+                        @try {
+                            for (MTLCommandBufferHandler h in lateSchedCopy) {
+                                h(cbSelf);
+                            }
+                        } @finally {
+                            pthread_mutex_lock(&cbSelf->_stateLock);
+                            cbSelf->_hasSchedHandlerThread = false;
+                            cbSelf->_schedHandlersDone = true;
+                            pthread_cond_broadcast(&cbSelf->_doneCond);
+                            pthread_mutex_unlock(&cbSelf->_stateLock);
+                        }
+                    }
+                    if (compCopy.count > 0u) {
+                        pthread_mutex_lock(&cbSelf->_stateLock);
+                        cbSelf->_compHandlerThread = pthread_self();
+                        cbSelf->_hasCompHandlerThread = true;
+                        pthread_mutex_unlock(&cbSelf->_stateLock);
+                        for (MTLCommandBufferHandler h in compCopy) {
+                            h(cbSelf);
+                        }
+                    }
+                } @finally {
+                    pthread_mutex_lock(&cbSelf->_stateLock);
+                    cbSelf->_hasSchedHandlerThread = false;
+                    cbSelf->_hasCompHandlerThread = false;
+                    cbSelf->_schedHandlersDone = true;
+                    cbSelf->_compHandlersDone = true;
+                    pthread_cond_broadcast(&cbSelf->_doneCond);
+                    pthread_mutex_unlock(&cbSelf->_stateLock);
                 }
             };
             if (schedGroup) {
@@ -8253,6 +11023,7 @@ static void phx_collect_written_iosurfaces(NSArray *batchesToRun,
     PhxSamplerLodClamp _sampLod[PHX_GFX_MAX_SAMP_SLOTS];
     NSUInteger _tgMemLengths[PHX_MAX_BUF_SLOTS];
     NSString *_label;
+    BOOL _pendingBarrier;
     BOOL _ended;
 }
 
@@ -8294,6 +11065,47 @@ static void phx_collect_written_iosurfaces(NSArray *batchesToRun,
     if (index >= PHX_MAX_BUF_SLOTS) return;
     if (_buffers[index]) {
         _buffers[index]->_offset = offset;
+    }
+}
+
+- (void)setAccelerationStructure:(nullable id<MTLAccelerationStructure>)accelerationStructure
+                   atBufferIndex:(NSUInteger)bufferIndex {
+    if (bufferIndex >= PHX_MAX_BUF_SLOTS) return;
+    if (accelerationStructure && [accelerationStructure isKindOfClass:[PhxMTLAccelerationStructure class]]) {
+        PhxMTLAccelerationStructure *as = static_cast<PhxMTLAccelerationStructure *>(accelerationStructure);
+        PhxBufferBinding *b = [[PhxBufferBinding alloc] init];
+        b->_rawGpuVA = [as phxGpuVA];
+        b->_rawGpuSize = static_cast<uint64_t>(as->_size);
+        b->_retainedObj = as;
+        _buffers[bufferIndex] = b;
+    } else {
+        _buffers[bufferIndex] = nil;
+    }
+}
+
+- (void)setIntersectionFunctionTable:(nullable id<MTLIntersectionFunctionTable>)intersectionFunctionTable
+                       atBufferIndex:(NSUInteger)bufferIndex {
+    if (bufferIndex >= PHX_MAX_BUF_SLOTS) return;
+    if (intersectionFunctionTable && [intersectionFunctionTable isKindOfClass:[PhxMTLIntersectionFunctionTable class]]) {
+        PhxMTLIntersectionFunctionTable *ift = static_cast<PhxMTLIntersectionFunctionTable *>(intersectionFunctionTable);
+        PhxBufferBinding *b = [[PhxBufferBinding alloc] init];
+        b->_rawGpuVA = [ift phxGpuVA];
+        b->_rawGpuSize = ift->_bo ? ift->_bo->size : 4096ull;
+        b->_retainedObj = ift;
+        _buffers[bufferIndex] = b;
+    } else {
+        _buffers[bufferIndex] = nil;
+    }
+}
+
+- (void)setIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __nullable [__nonnull])intersectionFunctionTables
+                      withBufferRange:(NSRange)range {
+    if (range.location >= PHX_MAX_BUF_SLOTS) return;
+    const NSUInteger maxN = PHX_MAX_BUF_SLOTS - range.location;
+    const NSUInteger n = (range.length < maxN) ? range.length : maxN;
+    for (NSUInteger i = 0u; i < n; ++i) {
+        [self setIntersectionFunctionTable:(intersectionFunctionTables ? intersectionFunctionTables[i] : nil)
+                             atBufferIndex:(range.location + i)];
     }
 }
 
@@ -8521,6 +11333,8 @@ static void phx_collect_written_iosurfaces(NSArray *batchesToRun,
     cmd->_gridDim = grid;
     cmd->_threadsPerTG = tg;
     cmd->_isDispatchThreads = isThreads;
+    cmd->_barrierBeforeDispatch = _pendingBarrier;
+    _pendingBarrier = NO;
     for (uint32_t i = 0u; i < PHX_MAX_BUF_SLOTS; ++i) {
         if (_buffers[i]) {
             cmd->_buffers[i] = [_buffers[i] phxCopy];
@@ -8575,6 +11389,8 @@ static void phx_collect_written_iosurfaces(NSArray *batchesToRun,
                                ? static_cast<PhxMTLBuffer *>(indirectBuffer)
                                : nil;
     cmd->_indirectOffset = indirectBufferOffset;
+    cmd->_barrierBeforeDispatch = _pendingBarrier;
+    _pendingBarrier = NO;
     for (uint32_t i = 0u; i < PHX_MAX_BUF_SLOTS; ++i) {
         if (_buffers[i]) {
             cmd->_buffers[i] = [_buffers[i] phxCopy];
@@ -8591,14 +11407,64 @@ static void phx_collect_written_iosurfaces(NSArray *batchesToRun,
     [_batch->_dispatches addObject:cmd];
 }
 
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer
+                      withRange:(NSRange)executionRange {
+    if (_ended || ![indirectCommandBuffer isKindOfClass:[PhxMTLIndirectCommandBuffer class]]) return;
+    PhxComputeDispatchCmd *cmd = [[PhxComputeDispatchCmd alloc] init];
+    cmd->_isIcbExec = YES;
+    cmd->_icb = static_cast<PhxMTLIndirectCommandBuffer *>(indirectCommandBuffer);
+    cmd->_icbRange = executionRange;
+    cmd->_pso = _pso;
+    cmd->_barrierBeforeDispatch = _pendingBarrier;
+    _pendingBarrier = NO;
+    for (uint32_t i = 0u; i < PHX_MAX_BUF_SLOTS; ++i) {
+        if (_buffers[i]) cmd->_buffers[i] = [_buffers[i] phxCopy];
+        cmd->_tgMemLengths[i] = _tgMemLengths[i];
+    }
+    for (uint32_t i = 0u; i < PHX_GFX_MAX_TEX_SLOTS; ++i) cmd->_textures[i] = _textures[i];
+    for (uint32_t i = 0u; i < PHX_GFX_MAX_SAMP_SLOTS; ++i) {
+        cmd->_samplers[i] = _samplers[i];
+        cmd->_sampLod[i] = _sampLod[i];
+    }
+    [_batch->_dispatches addObject:cmd];
+}
+
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer
+                 indirectBuffer:(id<MTLBuffer>)indirectRangeBuffer
+           indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+    if (_ended || ![indirectCommandBuffer isKindOfClass:[PhxMTLIndirectCommandBuffer class]]) return;
+    PhxComputeDispatchCmd *cmd = [[PhxComputeDispatchCmd alloc] init];
+    cmd->_isIcbExec = YES;
+    cmd->_icb = static_cast<PhxMTLIndirectCommandBuffer *>(indirectCommandBuffer);
+    cmd->_icbRangeBuf = [indirectRangeBuffer isKindOfClass:[PhxMTLBuffer class]]
+                            ? static_cast<PhxMTLBuffer *>(indirectRangeBuffer)
+                            : nil;
+    cmd->_icbRangeOff = indirectBufferOffset;
+    cmd->_pso = _pso;
+    cmd->_barrierBeforeDispatch = _pendingBarrier;
+    _pendingBarrier = NO;
+    for (uint32_t i = 0u; i < PHX_MAX_BUF_SLOTS; ++i) {
+        if (_buffers[i]) cmd->_buffers[i] = [_buffers[i] phxCopy];
+        cmd->_tgMemLengths[i] = _tgMemLengths[i];
+    }
+    for (uint32_t i = 0u; i < PHX_GFX_MAX_TEX_SLOTS; ++i) cmd->_textures[i] = _textures[i];
+    for (uint32_t i = 0u; i < PHX_GFX_MAX_SAMP_SLOTS; ++i) {
+        cmd->_samplers[i] = _samplers[i];
+        cmd->_sampLod[i] = _sampLod[i];
+    }
+    [_batch->_dispatches addObject:cmd];
+}
+
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope {
     (void)scope;
+    if (!_ended) _pendingBarrier = YES;
 }
 
 - (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained *)resources
                              count:(NSUInteger)count {
     (void)resources;
     (void)count;
+    if (!_ended) _pendingBarrier = YES;
 }
 
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
@@ -8672,6 +11538,15 @@ static void phx_collect_written_iosurfaces(NSArray *batchesToRun,
     PhxMTLSamplerState *_fsSamplers[PHX_GFX_MAX_SAMP_SLOTS];
     PhxSamplerLodClamp _vsSampLod[PHX_GFX_MAX_SAMP_SLOTS];
     PhxSamplerLodClamp _fsSampLod[PHX_GFX_MAX_SAMP_SLOTS];
+    PhxBufferBinding *_objBuffers[PHX_GFX_MAX_BUF_SLOTS];
+    PhxMTLTexture *_objTextures[PHX_GFX_MAX_TEX_SLOTS];
+    PhxMTLSamplerState *_objSamplers[PHX_GFX_MAX_SAMP_SLOTS];
+    PhxSamplerLodClamp _objSampLod[PHX_GFX_MAX_SAMP_SLOTS];
+    NSUInteger _objTgMemLengths[PHX_GFX_MAX_BUF_SLOTS];
+    PhxBufferBinding *_meshBuffers[PHX_GFX_MAX_BUF_SLOTS];
+    PhxMTLTexture *_meshTextures[PHX_GFX_MAX_TEX_SLOTS];
+    PhxMTLSamplerState *_meshSamplers[PHX_GFX_MAX_SAMP_SLOTS];
+    PhxSamplerLodClamp _meshSampLod[PHX_GFX_MAX_SAMP_SLOTS];
     BOOL _hasBlendColor;
     float _blendColor[4];
     PhxMTLDepthStencilState *_depthStencilState;
@@ -8688,6 +11563,10 @@ static void phx_collect_written_iosurfaces(NSArray *batchesToRun,
     float _depthBias;
     float _depthBiasSlopeScale;
     float _depthBiasClamp;
+    PhxMTLBuffer *_tessFactorBuffer;
+    NSUInteger _tessFactorOffset;
+    NSUInteger _tessFactorInstanceStride;
+    float _tessFactorScale;
     BOOL _pendingBarrier;
     NSString *_label;
     BOOL _ended;
@@ -8723,6 +11602,7 @@ static void phx_collect_written_iosurfaces(NSArray *batchesToRun,
         _frontFacingWinding = MTLWindingClockwise;
         _triangleFillMode = MTLTriangleFillModeFill;
         _depthClipMode = MTLDepthClipModeClip;
+        _tessFactorScale = 1.0f;
         if (desc) {
             _batch->_renderTargetArrayLength = desc.renderTargetArrayLength;
             _batch->_renderTargetWidth = desc.renderTargetWidth;
@@ -8878,6 +11758,106 @@ static void phx_collect_written_iosurfaces(NSArray *batchesToRun,
 - (void)setFragmentBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
     if (index >= PHX_GFX_MAX_BUF_SLOTS) return;
     if (_fsBuffers[index]) _fsBuffers[index]->_offset = offset;
+}
+
+static PhxBufferBinding *phx_make_as_binding(id<MTLAccelerationStructure> asObj) {
+    if (!asObj || ![asObj isKindOfClass:[PhxMTLAccelerationStructure class]]) return nil;
+    PhxMTLAccelerationStructure *as = static_cast<PhxMTLAccelerationStructure *>(asObj);
+    PhxBufferBinding *b = [[PhxBufferBinding alloc] init];
+    b->_rawGpuVA = [as phxGpuVA];
+    b->_rawGpuSize = static_cast<uint64_t>(as->_size);
+    b->_retainedObj = as;
+    return b;
+}
+
+static PhxBufferBinding *phx_make_ift_binding(id<MTLIntersectionFunctionTable> iftObj) {
+    if (!iftObj || ![iftObj isKindOfClass:[PhxMTLIntersectionFunctionTable class]]) return nil;
+    PhxMTLIntersectionFunctionTable *ift = static_cast<PhxMTLIntersectionFunctionTable *>(iftObj);
+    PhxBufferBinding *b = [[PhxBufferBinding alloc] init];
+    b->_rawGpuVA = [ift phxGpuVA];
+    b->_rawGpuSize = ift->_bo ? ift->_bo->size : 4096ull;
+    b->_retainedObj = ift;
+    return b;
+}
+
+- (void)setVertexAccelerationStructure:(nullable id<MTLAccelerationStructure>)accelerationStructure
+                         atBufferIndex:(NSUInteger)bufferIndex {
+    if (bufferIndex < PHX_GFX_MAX_BUF_SLOTS) _vsBuffers[bufferIndex] = phx_make_as_binding(accelerationStructure);
+}
+
+- (void)setFragmentAccelerationStructure:(nullable id<MTLAccelerationStructure>)accelerationStructure
+                           atBufferIndex:(NSUInteger)bufferIndex {
+    if (bufferIndex < PHX_GFX_MAX_BUF_SLOTS) _fsBuffers[bufferIndex] = phx_make_as_binding(accelerationStructure);
+}
+
+- (void)setObjectAccelerationStructure:(nullable id<MTLAccelerationStructure>)accelerationStructure
+                         atBufferIndex:(NSUInteger)bufferIndex {
+    if (bufferIndex < PHX_GFX_MAX_BUF_SLOTS) _objBuffers[bufferIndex] = phx_make_as_binding(accelerationStructure);
+}
+
+- (void)setMeshAccelerationStructure:(nullable id<MTLAccelerationStructure>)accelerationStructure
+                       atBufferIndex:(NSUInteger)bufferIndex {
+    if (bufferIndex < PHX_GFX_MAX_BUF_SLOTS) _meshBuffers[bufferIndex] = phx_make_as_binding(accelerationStructure);
+}
+
+- (void)setVertexIntersectionFunctionTable:(nullable id<MTLIntersectionFunctionTable>)intersectionFunctionTable
+                             atBufferIndex:(NSUInteger)bufferIndex {
+    if (bufferIndex < PHX_GFX_MAX_BUF_SLOTS) _vsBuffers[bufferIndex] = phx_make_ift_binding(intersectionFunctionTable);
+}
+
+- (void)setVertexIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __nullable [__nonnull])intersectionFunctionTables
+                            withBufferRange:(NSRange)range {
+    if (range.location >= PHX_GFX_MAX_BUF_SLOTS) return;
+    const NSUInteger n = std::min<NSUInteger>(range.length, PHX_GFX_MAX_BUF_SLOTS - range.location);
+    for (NSUInteger i = 0u; i < n; ++i) {
+        [self setVertexIntersectionFunctionTable:(intersectionFunctionTables ? intersectionFunctionTables[i] : nil)
+                                   atBufferIndex:(range.location + i)];
+    }
+}
+
+- (void)setFragmentIntersectionFunctionTable:(nullable id<MTLIntersectionFunctionTable>)intersectionFunctionTable
+                               atBufferIndex:(NSUInteger)bufferIndex {
+    if (bufferIndex < PHX_GFX_MAX_BUF_SLOTS) _fsBuffers[bufferIndex] = phx_make_ift_binding(intersectionFunctionTable);
+}
+
+- (void)setFragmentIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __nullable [__nonnull])intersectionFunctionTables
+                              withBufferRange:(NSRange)range {
+    if (range.location >= PHX_GFX_MAX_BUF_SLOTS) return;
+    const NSUInteger n = std::min<NSUInteger>(range.length, PHX_GFX_MAX_BUF_SLOTS - range.location);
+    for (NSUInteger i = 0u; i < n; ++i) {
+        [self setFragmentIntersectionFunctionTable:(intersectionFunctionTables ? intersectionFunctionTables[i] : nil)
+                                     atBufferIndex:(range.location + i)];
+    }
+}
+
+- (void)setObjectIntersectionFunctionTable:(nullable id<MTLIntersectionFunctionTable>)intersectionFunctionTable
+                             atBufferIndex:(NSUInteger)bufferIndex {
+    if (bufferIndex < PHX_GFX_MAX_BUF_SLOTS) _objBuffers[bufferIndex] = phx_make_ift_binding(intersectionFunctionTable);
+}
+
+- (void)setObjectIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __nullable [__nonnull])intersectionFunctionTables
+                            withBufferRange:(NSRange)range {
+    if (range.location >= PHX_GFX_MAX_BUF_SLOTS) return;
+    const NSUInteger n = std::min<NSUInteger>(range.length, PHX_GFX_MAX_BUF_SLOTS - range.location);
+    for (NSUInteger i = 0u; i < n; ++i) {
+        [self setObjectIntersectionFunctionTable:(intersectionFunctionTables ? intersectionFunctionTables[i] : nil)
+                                   atBufferIndex:(range.location + i)];
+    }
+}
+
+- (void)setMeshIntersectionFunctionTable:(nullable id<MTLIntersectionFunctionTable>)intersectionFunctionTable
+                           atBufferIndex:(NSUInteger)bufferIndex {
+    if (bufferIndex < PHX_GFX_MAX_BUF_SLOTS) _meshBuffers[bufferIndex] = phx_make_ift_binding(intersectionFunctionTable);
+}
+
+- (void)setMeshIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __nullable [__nonnull])intersectionFunctionTables
+                          withBufferRange:(NSRange)range {
+    if (range.location >= PHX_GFX_MAX_BUF_SLOTS) return;
+    const NSUInteger n = std::min<NSUInteger>(range.length, PHX_GFX_MAX_BUF_SLOTS - range.location);
+    for (NSUInteger i = 0u; i < n; ++i) {
+        [self setMeshIntersectionFunctionTable:(intersectionFunctionTables ? intersectionFunctionTables[i] : nil)
+                                 atBufferIndex:(range.location + i)];
+    }
 }
 
 - (void)setFragmentBuffers:(const id<MTLBuffer> __unsafe_unretained *)buffers
@@ -9228,22 +12208,35 @@ static void phx_collect_written_iosurfaces(NSArray *batchesToRun,
     cmd->_depthBias = _depthBias;
     cmd->_depthBiasSlopeScale = _depthBiasSlopeScale;
     cmd->_depthBiasClamp = _depthBiasClamp;
+    cmd->_tessFactorBuffer = _tessFactorBuffer;
+    cmd->_tessFactorOffset = _tessFactorOffset;
+    cmd->_tessFactorInstanceStride = _tessFactorInstanceStride;
+    cmd->_tessFactorScale = _tessFactorScale;
     cmd->_barrierBeforeDraw = _pendingBarrier;
     _pendingBarrier = NO;
 
     for (uint32_t i = 0u; i < PHX_GFX_MAX_BUF_SLOTS; ++i) {
         if (_vsBuffers[i]) cmd->_vsBuffers[i] = [_vsBuffers[i] phxCopy];
         if (_fsBuffers[i]) cmd->_fsBuffers[i] = [_fsBuffers[i] phxCopy];
+        if (_objBuffers[i]) cmd->_objBuffers[i] = [_objBuffers[i] phxCopy];
+        if (_meshBuffers[i]) cmd->_meshBuffers[i] = [_meshBuffers[i] phxCopy];
+        cmd->_objTgMemLengths[i] = _objTgMemLengths[i];
     }
     for (uint32_t i = 0u; i < PHX_GFX_MAX_TEX_SLOTS; ++i) {
         cmd->_vsTextures[i] = _vsTextures[i];
         cmd->_fsTextures[i] = _fsTextures[i];
+        cmd->_objTextures[i] = _objTextures[i];
+        cmd->_meshTextures[i] = _meshTextures[i];
     }
     for (uint32_t i = 0u; i < PHX_GFX_MAX_SAMP_SLOTS; ++i) {
         cmd->_vsSamplers[i] = _vsSamplers[i];
         cmd->_fsSamplers[i] = _fsSamplers[i];
+        cmd->_objSamplers[i] = _objSamplers[i];
+        cmd->_meshSamplers[i] = _meshSamplers[i];
         cmd->_vsSampLod[i] = _vsSampLod[i];
         cmd->_fsSampLod[i] = _fsSampLod[i];
+        cmd->_objSampLod[i] = _objSampLod[i];
+        cmd->_meshSampLod[i] = _meshSampLod[i];
     }
 }
 
@@ -9472,6 +12465,416 @@ static void phx_collect_written_iosurfaces(NSArray *batchesToRun,
 - (BOOL)isMemorylessRender { return NO; }
 - (void)setLineWidth:(float)width { (void)width; }
 - (void)addSplitHandler:(void (^)(id<MTLRenderCommandEncoder>))handler { (void)handler; }
+- (void)setTessellationFactorBuffer:(id<MTLBuffer>)buffer
+                               offset:(NSUInteger)offset
+                       instanceStride:(NSUInteger)instanceStride {
+    if (_ended) return;
+    _tessFactorBuffer = [buffer isKindOfClass:[PhxMTLBuffer class]]
+                            ? static_cast<PhxMTLBuffer *>(buffer)
+                            : nil;
+    _tessFactorOffset = offset;
+    _tessFactorInstanceStride = instanceStride;
+}
+
+- (void)setTessellationFactorScale:(float)scale {
+    if (!_ended) _tessFactorScale = scale;
+}
+
+- (void)drawPatches:(NSUInteger)numberOfPatchControlPoints
+         patchStart:(NSUInteger)patchStart
+         patchCount:(NSUInteger)patchCount
+   patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer
+patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
+      instanceCount:(NSUInteger)instanceCount
+       baseInstance:(NSUInteger)baseInstance {
+    if (_ended || !_pso) return;
+    PhxRenderDrawCmd *cmd = [[PhxRenderDrawCmd alloc] init];
+    cmd->_isPatchDraw = YES;
+    cmd->_primType = MTLPrimitiveTypeTriangle;
+    cmd->_patchControlPointCount = numberOfPatchControlPoints;
+    cmd->_patchStart = patchStart;
+    cmd->_patchCount = patchCount;
+    cmd->_patchIndexBuffer = [patchIndexBuffer isKindOfClass:[PhxMTLBuffer class]]
+                                 ? static_cast<PhxMTLBuffer *>(patchIndexBuffer)
+                                 : nil;
+    cmd->_patchIndexBufferOffset = patchIndexBufferOffset;
+    cmd->_instanceCount = instanceCount;
+    cmd->_baseInstance = baseInstance;
+    [self phxPopulateDrawCommon:cmd];
+    _batch->_hasPatchDraw = YES;
+    [_batch->_draws addObject:cmd];
+}
+
+- (void)drawPatches:(NSUInteger)numberOfPatchControlPoints
+   patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer
+patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
+     indirectBuffer:(id<MTLBuffer>)indirectBuffer
+indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+    if (_ended || !_pso) return;
+    PhxRenderDrawCmd *cmd = [[PhxRenderDrawCmd alloc] init];
+    cmd->_isPatchDraw = YES;
+    cmd->_isIndirect = YES;
+    cmd->_primType = MTLPrimitiveTypeTriangle;
+    cmd->_patchControlPointCount = numberOfPatchControlPoints;
+    cmd->_patchIndexBuffer = [patchIndexBuffer isKindOfClass:[PhxMTLBuffer class]]
+                                 ? static_cast<PhxMTLBuffer *>(patchIndexBuffer)
+                                 : nil;
+    cmd->_patchIndexBufferOffset = patchIndexBufferOffset;
+    cmd->_indirectBuffer = [indirectBuffer isKindOfClass:[PhxMTLBuffer class]]
+                               ? static_cast<PhxMTLBuffer *>(indirectBuffer)
+                               : nil;
+    cmd->_indirectOffset = indirectBufferOffset;
+    [self phxPopulateDrawCommon:cmd];
+    _batch->_hasPatchDraw = YES;
+    [_batch->_draws addObject:cmd];
+}
+
+- (void)drawIndexedPatches:(NSUInteger)numberOfPatchControlPoints
+                patchStart:(NSUInteger)patchStart
+                patchCount:(NSUInteger)patchCount
+          patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer
+    patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
+   controlPointIndexBuffer:(id<MTLBuffer>)controlPointIndexBuffer
+controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
+             instanceCount:(NSUInteger)instanceCount
+              baseInstance:(NSUInteger)baseInstance {
+    if (_ended || !_pso) return;
+    PhxRenderDrawCmd *cmd = [[PhxRenderDrawCmd alloc] init];
+    cmd->_isPatchDraw = YES;
+    cmd->_isIndexed = YES;
+    cmd->_primType = MTLPrimitiveTypeTriangle;
+    cmd->_patchControlPointCount = numberOfPatchControlPoints;
+    cmd->_patchStart = patchStart;
+    cmd->_patchCount = patchCount;
+    cmd->_patchIndexBuffer = [patchIndexBuffer isKindOfClass:[PhxMTLBuffer class]]
+                                 ? static_cast<PhxMTLBuffer *>(patchIndexBuffer)
+                                 : nil;
+    cmd->_patchIndexBufferOffset = patchIndexBufferOffset;
+    cmd->_indexBuffer = [controlPointIndexBuffer isKindOfClass:[PhxMTLBuffer class]]
+                            ? static_cast<PhxMTLBuffer *>(controlPointIndexBuffer)
+                            : nil;
+    cmd->_indexBufferOffset = controlPointIndexBufferOffset;
+    cmd->_instanceCount = instanceCount;
+    cmd->_baseInstance = baseInstance;
+    [self phxPopulateDrawCommon:cmd];
+    _batch->_hasPatchDraw = YES;
+    [_batch->_draws addObject:cmd];
+}
+
+- (void)drawIndexedPatches:(NSUInteger)numberOfPatchControlPoints
+          patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer
+    patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
+   controlPointIndexBuffer:(id<MTLBuffer>)controlPointIndexBuffer
+controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
+            indirectBuffer:(id<MTLBuffer>)indirectBuffer
+      indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+    if (_ended || !_pso) return;
+    PhxRenderDrawCmd *cmd = [[PhxRenderDrawCmd alloc] init];
+    cmd->_isPatchDraw = YES;
+    cmd->_isIndexed = YES;
+    cmd->_isIndirect = YES;
+    cmd->_primType = MTLPrimitiveTypeTriangle;
+    cmd->_patchControlPointCount = numberOfPatchControlPoints;
+    cmd->_patchIndexBuffer = [patchIndexBuffer isKindOfClass:[PhxMTLBuffer class]]
+                                 ? static_cast<PhxMTLBuffer *>(patchIndexBuffer)
+                                 : nil;
+    cmd->_patchIndexBufferOffset = patchIndexBufferOffset;
+    cmd->_indexBuffer = [controlPointIndexBuffer isKindOfClass:[PhxMTLBuffer class]]
+                            ? static_cast<PhxMTLBuffer *>(controlPointIndexBuffer)
+                            : nil;
+    cmd->_indexBufferOffset = controlPointIndexBufferOffset;
+    cmd->_indirectBuffer = [indirectBuffer isKindOfClass:[PhxMTLBuffer class]]
+                               ? static_cast<PhxMTLBuffer *>(indirectBuffer)
+                               : nil;
+    cmd->_indirectOffset = indirectBufferOffset;
+    [self phxPopulateDrawCommon:cmd];
+    _batch->_hasPatchDraw = YES;
+    [_batch->_draws addObject:cmd];
+}
+
+- (void)setObjectBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    if (index >= PHX_GFX_MAX_BUF_SLOTS) return;
+    if (buffer && [buffer isKindOfClass:[PhxMTLBuffer class]]) {
+        PhxBufferBinding *b = [[PhxBufferBinding alloc] init];
+        b->_buffer = static_cast<PhxMTLBuffer *>(buffer);
+        b->_offset = offset;
+        _objBuffers[index] = b;
+    } else {
+        _objBuffers[index] = nil;
+    }
+}
+
+- (void)setObjectBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    if (index >= PHX_GFX_MAX_BUF_SLOTS) return;
+    if (_objBuffers[index]) _objBuffers[index]->_offset = offset;
+}
+
+- (void)setObjectBuffers:(const id<MTLBuffer> __unsafe_unretained *)buffers
+                 offsets:(const NSUInteger *)offsets
+               withRange:(NSRange)range {
+    if (range.location >= PHX_GFX_MAX_BUF_SLOTS) return;
+    const NSUInteger maxN = PHX_GFX_MAX_BUF_SLOTS - range.location;
+    const NSUInteger n = (range.length < maxN) ? range.length : maxN;
+    for (NSUInteger i = 0u; i < n; ++i) {
+        [self setObjectBuffer:(buffers ? buffers[i] : nil)
+                       offset:(offsets ? offsets[i] : 0u)
+                      atIndex:(range.location + i)];
+    }
+}
+
+- (void)setObjectBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+    if (index >= PHX_GFX_MAX_BUF_SLOTS) return;
+    if (!bytes && length > 0u) {
+        _objBuffers[index] = nil;
+        return;
+    }
+    PhxBufferBinding *b = [[PhxBufferBinding alloc] init];
+    b->_inlineBytes = (length > 0u) ? [NSData dataWithBytes:bytes length:length] : [NSData data];
+    _objBuffers[index] = b;
+}
+
+- (void)setObjectTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
+    if (index >= PHX_GFX_MAX_TEX_SLOTS) return;
+    _objTextures[index] = [texture isKindOfClass:[PhxMTLTexture class]]
+                              ? static_cast<PhxMTLTexture *>(texture)
+                              : nil;
+}
+
+- (void)setObjectTextures:(const id<MTLTexture> __unsafe_unretained *)textures
+                withRange:(NSRange)range {
+    if (range.location >= PHX_GFX_MAX_TEX_SLOTS) return;
+    const NSUInteger maxN = PHX_GFX_MAX_TEX_SLOTS - range.location;
+    const NSUInteger n = (range.length < maxN) ? range.length : maxN;
+    for (NSUInteger i = 0u; i < n; ++i) {
+        [self setObjectTexture:(textures ? textures[i] : nil) atIndex:(range.location + i)];
+    }
+}
+
+- (void)setObjectSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
+    if (index >= PHX_GFX_MAX_SAMP_SLOTS) return;
+    _objSamplers[index] = [sampler isKindOfClass:[PhxMTLSamplerState class]]
+                              ? static_cast<PhxMTLSamplerState *>(sampler)
+                              : nil;
+    _objSampLod[index] = PhxSamplerLodClamp{ NO, 0.0f, 0.0f };
+}
+
+- (void)setObjectSamplerStates:(const id<MTLSamplerState> __unsafe_unretained *)samplers
+                     withRange:(NSRange)range {
+    if (range.location >= PHX_GFX_MAX_SAMP_SLOTS) return;
+    const NSUInteger maxN = PHX_GFX_MAX_SAMP_SLOTS - range.location;
+    const NSUInteger n = (range.length < maxN) ? range.length : maxN;
+    for (NSUInteger i = 0u; i < n; ++i) {
+        [self setObjectSamplerState:(samplers ? samplers[i] : nil) atIndex:(range.location + i)];
+    }
+}
+
+- (void)setObjectSamplerState:(id<MTLSamplerState>)sampler
+                  lodMinClamp:(float)lodMinClamp
+                  lodMaxClamp:(float)lodMaxClamp
+                      atIndex:(NSUInteger)index {
+    [self setObjectSamplerState:sampler atIndex:index];
+    if (index < PHX_GFX_MAX_SAMP_SLOTS) {
+        _objSampLod[index] = PhxSamplerLodClamp{ YES, lodMinClamp, lodMaxClamp };
+    }
+}
+
+- (void)setObjectSamplerStates:(const id<MTLSamplerState> __unsafe_unretained *)samplers
+                  lodMinClamps:(const float *)lodMinClamps
+                  lodMaxClamps:(const float *)lodMaxClamps
+                     withRange:(NSRange)range {
+    if (range.location >= PHX_GFX_MAX_SAMP_SLOTS) return;
+    const NSUInteger maxN = PHX_GFX_MAX_SAMP_SLOTS - range.location;
+    const NSUInteger n = (range.length < maxN) ? range.length : maxN;
+    for (NSUInteger i = 0u; i < n; ++i) {
+        [self setObjectSamplerState:(samplers ? samplers[i] : nil)
+                        lodMinClamp:(lodMinClamps ? lodMinClamps[i] : 0.0f)
+                        lodMaxClamp:(lodMaxClamps ? lodMaxClamps[i] : 15.0f)
+                            atIndex:(range.location + i)];
+    }
+}
+
+- (void)setObjectThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
+    if (index >= PHX_GFX_MAX_BUF_SLOTS) return;
+    _objTgMemLengths[index] = length;
+}
+
+- (void)setMeshBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    if (index >= PHX_GFX_MAX_BUF_SLOTS) return;
+    if (buffer && [buffer isKindOfClass:[PhxMTLBuffer class]]) {
+        PhxBufferBinding *b = [[PhxBufferBinding alloc] init];
+        b->_buffer = static_cast<PhxMTLBuffer *>(buffer);
+        b->_offset = offset;
+        _meshBuffers[index] = b;
+    } else {
+        _meshBuffers[index] = nil;
+    }
+}
+
+- (void)setMeshBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    if (index >= PHX_GFX_MAX_BUF_SLOTS) return;
+    if (_meshBuffers[index]) _meshBuffers[index]->_offset = offset;
+}
+
+- (void)setMeshBuffers:(const id<MTLBuffer> __unsafe_unretained *)buffers
+               offsets:(const NSUInteger *)offsets
+             withRange:(NSRange)range {
+    if (range.location >= PHX_GFX_MAX_BUF_SLOTS) return;
+    const NSUInteger maxN = PHX_GFX_MAX_BUF_SLOTS - range.location;
+    const NSUInteger n = (range.length < maxN) ? range.length : maxN;
+    for (NSUInteger i = 0u; i < n; ++i) {
+        [self setMeshBuffer:(buffers ? buffers[i] : nil)
+                     offset:(offsets ? offsets[i] : 0u)
+                    atIndex:(range.location + i)];
+    }
+}
+
+- (void)setMeshBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+    if (index >= PHX_GFX_MAX_BUF_SLOTS) return;
+    if (!bytes && length > 0u) {
+        _meshBuffers[index] = nil;
+        return;
+    }
+    PhxBufferBinding *b = [[PhxBufferBinding alloc] init];
+    b->_inlineBytes = (length > 0u) ? [NSData dataWithBytes:bytes length:length] : [NSData data];
+    _meshBuffers[index] = b;
+}
+
+- (void)setMeshTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
+    if (index >= PHX_GFX_MAX_TEX_SLOTS) return;
+    _meshTextures[index] = [texture isKindOfClass:[PhxMTLTexture class]]
+                               ? static_cast<PhxMTLTexture *>(texture)
+                               : nil;
+}
+
+- (void)setMeshTextures:(const id<MTLTexture> __unsafe_unretained *)textures
+              withRange:(NSRange)range {
+    if (range.location >= PHX_GFX_MAX_TEX_SLOTS) return;
+    const NSUInteger maxN = PHX_GFX_MAX_TEX_SLOTS - range.location;
+    const NSUInteger n = (range.length < maxN) ? range.length : maxN;
+    for (NSUInteger i = 0u; i < n; ++i) {
+        [self setMeshTexture:(textures ? textures[i] : nil) atIndex:(range.location + i)];
+    }
+}
+
+- (void)setMeshSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
+    if (index >= PHX_GFX_MAX_SAMP_SLOTS) return;
+    _meshSamplers[index] = [sampler isKindOfClass:[PhxMTLSamplerState class]]
+                               ? static_cast<PhxMTLSamplerState *>(sampler)
+                               : nil;
+    _meshSampLod[index] = PhxSamplerLodClamp{ NO, 0.0f, 0.0f };
+}
+
+- (void)setMeshSamplerStates:(const id<MTLSamplerState> __unsafe_unretained *)samplers
+                   withRange:(NSRange)range {
+    if (range.location >= PHX_GFX_MAX_SAMP_SLOTS) return;
+    const NSUInteger maxN = PHX_GFX_MAX_SAMP_SLOTS - range.location;
+    const NSUInteger n = (range.length < maxN) ? range.length : maxN;
+    for (NSUInteger i = 0u; i < n; ++i) {
+        [self setMeshSamplerState:(samplers ? samplers[i] : nil) atIndex:(range.location + i)];
+    }
+}
+
+- (void)setMeshSamplerState:(id<MTLSamplerState>)sampler
+                lodMinClamp:(float)lodMinClamp
+                lodMaxClamp:(float)lodMaxClamp
+                    atIndex:(NSUInteger)index {
+    [self setMeshSamplerState:sampler atIndex:index];
+    if (index < PHX_GFX_MAX_SAMP_SLOTS) {
+        _meshSampLod[index] = PhxSamplerLodClamp{ YES, lodMinClamp, lodMaxClamp };
+    }
+}
+
+- (void)setMeshSamplerStates:(const id<MTLSamplerState> __unsafe_unretained *)samplers
+                lodMinClamps:(const float *)lodMinClamps
+                lodMaxClamps:(const float *)lodMaxClamps
+                   withRange:(NSRange)range {
+    if (range.location >= PHX_GFX_MAX_SAMP_SLOTS) return;
+    const NSUInteger maxN = PHX_GFX_MAX_SAMP_SLOTS - range.location;
+    const NSUInteger n = (range.length < maxN) ? range.length : maxN;
+    for (NSUInteger i = 0u; i < n; ++i) {
+        [self setMeshSamplerState:(samplers ? samplers[i] : nil)
+                      lodMinClamp:(lodMinClamps ? lodMinClamps[i] : 0.0f)
+                      lodMaxClamp:(lodMaxClamps ? lodMaxClamps[i] : 15.0f)
+                          atIndex:(range.location + i)];
+    }
+}
+
+- (void)drawMeshThreadgroups:(MTLSize)threadgroupsPerGrid
+ threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup
+   threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
+    if (_ended || !_pso) return;
+    PhxRenderDrawCmd *cmd = [[PhxRenderDrawCmd alloc] init];
+    cmd->_isMeshDraw = YES;
+    cmd->_meshGridDim = threadgroupsPerGrid;
+    cmd->_threadsPerObjTG = threadsPerObjectThreadgroup;
+    cmd->_threadsPerMeshTG = threadsPerMeshThreadgroup;
+    [self phxPopulateDrawCommon:cmd];
+    _batch->_hasMeshDraw = YES;
+    [_batch->_draws addObject:cmd];
+}
+
+- (void)drawMeshThreads:(MTLSize)threadsPerGrid
+threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup
+threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
+    if (_ended || !_pso) return;
+    PhxRenderDrawCmd *cmd = [[PhxRenderDrawCmd alloc] init];
+    cmd->_isMeshDraw = YES;
+    cmd->_isMeshThreads = YES;
+    cmd->_meshGridDim = threadsPerGrid;
+    cmd->_threadsPerObjTG = threadsPerObjectThreadgroup;
+    cmd->_threadsPerMeshTG = threadsPerMeshThreadgroup;
+    [self phxPopulateDrawCommon:cmd];
+    _batch->_hasMeshDraw = YES;
+    [_batch->_draws addObject:cmd];
+}
+
+- (void)drawMeshThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer
+                          indirectBufferOffset:(NSUInteger)indirectBufferOffset
+                   threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup
+                     threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
+    if (_ended || !_pso) return;
+    PhxRenderDrawCmd *cmd = [[PhxRenderDrawCmd alloc] init];
+    cmd->_isMeshDraw = YES;
+    cmd->_isIndirect = YES;
+    cmd->_indirectBuffer = [indirectBuffer isKindOfClass:[PhxMTLBuffer class]]
+                               ? static_cast<PhxMTLBuffer *>(indirectBuffer)
+                               : nil;
+    cmd->_indirectOffset = indirectBufferOffset;
+    cmd->_threadsPerObjTG = threadsPerObjectThreadgroup;
+    cmd->_threadsPerMeshTG = threadsPerMeshThreadgroup;
+    [self phxPopulateDrawCommon:cmd];
+    _batch->_hasMeshDraw = YES;
+    [_batch->_draws addObject:cmd];
+}
+
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer
+                      withRange:(NSRange)executionRange {
+    if (_ended || ![indirectCommandBuffer isKindOfClass:[PhxMTLIndirectCommandBuffer class]]) return;
+    PhxRenderDrawCmd *cmd = [[PhxRenderDrawCmd alloc] init];
+    cmd->_isIcbExec = YES;
+    cmd->_icb = static_cast<PhxMTLIndirectCommandBuffer *>(indirectCommandBuffer);
+    cmd->_icbRange = executionRange;
+    [self phxPopulateDrawCommon:cmd];
+    _batch->_hasIcbExec = YES;
+    [_batch->_draws addObject:cmd];
+}
+
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer
+                 indirectBuffer:(id<MTLBuffer>)indirectRangeBuffer
+           indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+    if (_ended || ![indirectCommandBuffer isKindOfClass:[PhxMTLIndirectCommandBuffer class]]) return;
+    PhxRenderDrawCmd *cmd = [[PhxRenderDrawCmd alloc] init];
+    cmd->_isIcbExec = YES;
+    cmd->_icb = static_cast<PhxMTLIndirectCommandBuffer *>(indirectCommandBuffer);
+    cmd->_icbRangeBuf = [indirectRangeBuffer isKindOfClass:[PhxMTLBuffer class]]
+                            ? static_cast<PhxMTLBuffer *>(indirectRangeBuffer)
+                            : nil;
+    cmd->_icbRangeOff = indirectBufferOffset;
+    [self phxPopulateDrawCommon:cmd];
+    _batch->_hasIcbExec = YES;
+    [_batch->_draws addObject:cmd];
+}
+
 - (void)textureBarrier {
     if (!_ended) _pendingBarrier = YES;
 }
@@ -9915,6 +13318,37 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     (void)texture; (void)pattern; (void)accessor; (void)slice; (void)level;
 }
 
+- (void)resetCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
+    if (_ended || ![buffer isKindOfClass:[PhxMTLIndirectCommandBuffer class]]) return;
+    PhxBlitOp *op = [[PhxBlitOp alloc] init];
+    op->_kind = PhxBlitOpResetIcb;
+    op->_dstIcb = static_cast<PhxMTLIndirectCommandBuffer *>(buffer);
+    op->_icbRange = range;
+    [_batch->_ops addObject:op];
+}
+
+- (void)copyIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)source
+                      sourceRange:(NSRange)sourceRange
+                      destination:(id<MTLIndirectCommandBuffer>)destination
+                 destinationIndex:(NSUInteger)destinationIndex {
+    if (_ended ||
+        ![source isKindOfClass:[PhxMTLIndirectCommandBuffer class]] ||
+        ![destination isKindOfClass:[PhxMTLIndirectCommandBuffer class]]) return;
+    PhxBlitOp *op = [[PhxBlitOp alloc] init];
+    op->_kind = PhxBlitOpCopyIcb;
+    op->_srcIcb = static_cast<PhxMTLIndirectCommandBuffer *>(source);
+    op->_dstIcb = static_cast<PhxMTLIndirectCommandBuffer *>(destination);
+    op->_icbRange = sourceRange;
+    op->_icbDstIndex = destinationIndex;
+    [_batch->_ops addObject:op];
+}
+
+- (void)optimizeIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer
+                            withRange:(NSRange)range {
+    (void)indirectCommandBuffer;
+    (void)range;
+}
+
 - (void)synchronizeResource:(id<MTLResource>)resource {
     (void)resource;
     if (_ended) return;
@@ -9962,6 +13396,337 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     fb->_waitGen = [f phxReserveWaitTarget];
     fb->_isSignal = NO;
     [_cb phxAppendBatch:fb];
+}
+
+- (void)pushDebugGroup:(NSString *)string { (void)string; }
+- (void)popDebugGroup {}
+- (void)insertDebugSignpost:(NSString *)string { (void)string; }
+
+- (void)endEncoding {
+    if (_ended) return;
+    _ended = YES;
+    [_cb phxAppendBatch:_batch];
+    _batch = nil;
+}
+
+@end
+
+/* --------------------------------------------------------------------------
+ * PhxMTLResourceStateCommandEncoder (M9B — Sparse Texture Tile Mapping)
+ * -------------------------------------------------------------------------- */
+@implementation PhxMTLResourceStateCommandEncoder {
+    PhxMTLCommandBuffer *_cb;
+    PhxResourceStateBatch *_batch;
+    NSString *_label;
+    BOOL _ended;
+}
+
+- (instancetype)initWithCommandBuffer:(PhxMTLCommandBuffer *)cb {
+    self = [super init];
+    if (self) {
+        _cb = cb;
+        _batch = [[PhxResourceStateBatch alloc] init];
+    }
+    return self;
+}
+
+- (id<MTLDevice>)device { return _cb ? _cb->_device : nil; }
+- (NSString *)label { return _label; }
+- (void)setLabel:(NSString *)label { _label = [label copy]; }
+
+- (void)updateTextureMapping:(id<MTLTexture>)texture
+                        mode:(const MTLSparseTextureMappingMode)mode
+                      region:(const MTLRegion)region
+                    mipLevel:(const NSUInteger)mipLevel
+                       slice:(const NSUInteger)slice {
+    if (_ended || ![texture isKindOfClass:[PhxMTLTexture class]]) return;
+    PhxResourceStateOp *op = [[PhxResourceStateOp alloc] init];
+    op->_kind = PhxResourceStateOpUpdateDirect;
+    op->_texture = static_cast<PhxMTLTexture *>(texture);
+    op->_mode = mode;
+    op->_region = region;
+    op->_mipLevel = mipLevel;
+    op->_slice = slice;
+    [_batch->_ops addObject:op];
+}
+
+- (void)updateTextureMappings:(id<MTLTexture>)texture
+                         mode:(const MTLSparseTextureMappingMode)mode
+                      regions:(const MTLRegion *)regions
+                    mipLevels:(const NSUInteger *)mipLevels
+                       slices:(const NSUInteger *)slices
+                   numRegions:(NSUInteger)numRegions {
+    if (_ended || !regions || !mipLevels || !slices) return;
+    for (NSUInteger i = 0u; i < numRegions; ++i) {
+        [self updateTextureMapping:texture
+                              mode:mode
+                            region:regions[i]
+                          mipLevel:mipLevels[i]
+                             slice:slices[i]];
+    }
+}
+
+- (void)updateTextureMapping:(id<MTLTexture>)texture
+                        mode:(const MTLSparseTextureMappingMode)mode
+              indirectBuffer:(id<MTLBuffer>)indirectBuffer
+        indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+    if (_ended || ![texture isKindOfClass:[PhxMTLTexture class]] ||
+        ![indirectBuffer isKindOfClass:[PhxMTLBuffer class]]) return;
+    PhxResourceStateOp *op = [[PhxResourceStateOp alloc] init];
+    op->_kind = PhxResourceStateOpUpdateIndirect;
+    op->_texture = static_cast<PhxMTLTexture *>(texture);
+    op->_mode = mode;
+    op->_indirectBuffer = static_cast<PhxMTLBuffer *>(indirectBuffer);
+    op->_indirectOffset = indirectBufferOffset;
+    [_batch->_ops addObject:op];
+}
+
+- (void)moveTextureMappingsFromTexture:(id<MTLTexture>)sourceTexture
+                           sourceSlice:(NSUInteger)sourceSlice
+                           sourceLevel:(NSUInteger)sourceLevel
+                          sourceOrigin:(MTLOrigin)sourceOrigin
+                            sourceSize:(MTLSize)sourceSize
+                             toTexture:(id<MTLTexture>)destinationTexture
+                      destinationSlice:(NSUInteger)destinationSlice
+                      destinationLevel:(NSUInteger)destinationLevel
+                     destinationOrigin:(MTLOrigin)destinationOrigin {
+    if (_ended ||
+        ![sourceTexture isKindOfClass:[PhxMTLTexture class]] ||
+        ![destinationTexture isKindOfClass:[PhxMTLTexture class]]) return;
+    PhxResourceStateOp *op = [[PhxResourceStateOp alloc] init];
+    op->_kind = PhxResourceStateOpMove;
+    op->_texture = static_cast<PhxMTLTexture *>(sourceTexture);
+    op->_dstTexture = static_cast<PhxMTLTexture *>(destinationTexture);
+    op->_region = MTLRegionMake3D(sourceOrigin.x, sourceOrigin.y, sourceOrigin.z,
+                                  sourceSize.width, sourceSize.height, sourceSize.depth);
+    op->_mipLevel = sourceLevel;
+    op->_slice = sourceSlice;
+    op->_dstOrigin = destinationOrigin;
+    op->_dstLevel = destinationLevel;
+    op->_dstSlice = destinationSlice;
+    [_batch->_ops addObject:op];
+}
+
+- (void)updateFence:(id<MTLFence>)fence {
+    if (_ended || ![fence isKindOfClass:[PhxMTLFence class]]) return;
+    if (_batch->_ops.count > 0u) {
+        [_cb phxAppendBatch:_batch];
+        _batch = [[PhxResourceStateBatch alloc] init];
+    }
+    PhxFenceBatch *fb = [[PhxFenceBatch alloc] init];
+    fb->_fence = static_cast<PhxMTLFence *>(fence);
+    [fb->_fence phxEncodeUpdate];
+    fb->_isSignal = YES;
+    [_cb phxAppendBatch:fb];
+}
+
+- (void)waitForFence:(id<MTLFence>)fence {
+    if (_ended || ![fence isKindOfClass:[PhxMTLFence class]]) return;
+    if (_batch->_ops.count > 0u) {
+        [_cb phxAppendBatch:_batch];
+        _batch = [[PhxResourceStateBatch alloc] init];
+    }
+    PhxMTLFence *f = static_cast<PhxMTLFence *>(fence);
+    PhxFenceBatch *fb = [[PhxFenceBatch alloc] init];
+    fb->_fence = f;
+    fb->_waitGen = [f phxReserveWaitTarget];
+    fb->_isSignal = NO;
+    [_cb phxAppendBatch:fb];
+}
+
+- (void)pushDebugGroup:(NSString *)string { (void)string; }
+- (void)popDebugGroup {}
+- (void)insertDebugSignpost:(NSString *)string { (void)string; }
+
+- (void)endEncoding {
+    if (_ended) return;
+    _ended = YES;
+    [_cb phxAppendBatch:_batch];
+    _batch = nil;
+}
+
+@end
+
+/* --------------------------------------------------------------------------
+ * PhxMTLAccelerationStructureCommandEncoder (M9E — Hardware Ray Tracing)
+ * -------------------------------------------------------------------------- */
+@implementation PhxMTLAccelerationStructureCommandEncoder {
+    PhxMTLCommandBuffer *_cb;
+    PhxAccelStructBatch *_batch;
+    NSString *_label;
+    BOOL _ended;
+}
+
+- (instancetype)initWithCommandBuffer:(PhxMTLCommandBuffer *)cb {
+    self = [super init];
+    if (self) {
+        _cb = cb;
+        _batch = [[PhxAccelStructBatch alloc] init];
+    }
+    return self;
+}
+
+- (id<MTLDevice>)device { return _cb ? _cb->_device : nil; }
+- (NSString *)label { return _label; }
+- (void)setLabel:(NSString *)label { _label = [label copy]; }
+
+- (void)buildAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure
+                        descriptor:(MTLAccelerationStructureDescriptor *)descriptor
+                     scratchBuffer:(id<MTLBuffer>)scratchBuffer
+               scratchBufferOffset:(NSUInteger)scratchBufferOffset {
+    if (_ended || ![accelerationStructure isKindOfClass:[PhxMTLAccelerationStructure class]] || !descriptor) return;
+    PhxAccelStructOp *op = [[PhxAccelStructOp alloc] init];
+    op->_kind = PhxAccelOpBuild;
+    op->_dstAS = static_cast<PhxMTLAccelerationStructure *>(accelerationStructure);
+    op->_descriptor = [descriptor copy];
+    if ([scratchBuffer isKindOfClass:[PhxMTLBuffer class]]) {
+        op->_scratchBuffer = static_cast<PhxMTLBuffer *>(scratchBuffer);
+        op->_scratchOffset = scratchBufferOffset;
+    }
+    [_batch->_ops addObject:op];
+}
+
+- (void)refitAccelerationStructure:(id<MTLAccelerationStructure>)sourceAccelerationStructure
+                        descriptor:(MTLAccelerationStructureDescriptor *)descriptor
+                       destination:(nullable id<MTLAccelerationStructure>)destinationAccelerationStructure
+                     scratchBuffer:(nullable id<MTLBuffer>)scratchBuffer
+               scratchBufferOffset:(NSUInteger)scratchBufferOffset {
+    if (_ended || ![sourceAccelerationStructure isKindOfClass:[PhxMTLAccelerationStructure class]] || !descriptor) return;
+    PhxAccelStructOp *op = [[PhxAccelStructOp alloc] init];
+    op->_kind = PhxAccelOpRefit;
+    op->_srcAS = static_cast<PhxMTLAccelerationStructure *>(sourceAccelerationStructure);
+    op->_dstAS = (destinationAccelerationStructure &&
+                  [destinationAccelerationStructure isKindOfClass:[PhxMTLAccelerationStructure class]])
+                     ? static_cast<PhxMTLAccelerationStructure *>(destinationAccelerationStructure)
+                     : op->_srcAS;
+    op->_descriptor = [descriptor copy];
+    if ([scratchBuffer isKindOfClass:[PhxMTLBuffer class]]) {
+        op->_scratchBuffer = static_cast<PhxMTLBuffer *>(scratchBuffer);
+        op->_scratchOffset = scratchBufferOffset;
+    }
+    [_batch->_ops addObject:op];
+}
+
+- (void)refitAccelerationStructure:(id<MTLAccelerationStructure>)sourceAccelerationStructure
+                        descriptor:(MTLAccelerationStructureDescriptor *)descriptor
+                       destination:(nullable id<MTLAccelerationStructure>)destinationAccelerationStructure
+                     scratchBuffer:(nullable id<MTLBuffer>)scratchBuffer
+               scratchBufferOffset:(NSUInteger)scratchBufferOffset
+                           options:(MTLAccelerationStructureRefitOptions)options {
+    (void)options;
+    [self refitAccelerationStructure:sourceAccelerationStructure
+                          descriptor:descriptor
+                         destination:destinationAccelerationStructure
+                       scratchBuffer:scratchBuffer
+                 scratchBufferOffset:scratchBufferOffset];
+}
+
+- (void)copyAccelerationStructure:(id<MTLAccelerationStructure>)sourceAccelerationStructure
+          toAccelerationStructure:(id<MTLAccelerationStructure>)destinationAccelerationStructure {
+    if (_ended ||
+        ![sourceAccelerationStructure isKindOfClass:[PhxMTLAccelerationStructure class]] ||
+        ![destinationAccelerationStructure isKindOfClass:[PhxMTLAccelerationStructure class]]) return;
+    PhxAccelStructOp *op = [[PhxAccelStructOp alloc] init];
+    op->_kind = PhxAccelOpCopy;
+    op->_srcAS = static_cast<PhxMTLAccelerationStructure *>(sourceAccelerationStructure);
+    op->_dstAS = static_cast<PhxMTLAccelerationStructure *>(destinationAccelerationStructure);
+    [_batch->_ops addObject:op];
+}
+
+- (void)writeCompactedAccelerationStructureSize:(id<MTLAccelerationStructure>)accelerationStructure
+                                       toBuffer:(id<MTLBuffer>)buffer
+                                         offset:(NSUInteger)offset {
+    [self writeCompactedAccelerationStructureSize:accelerationStructure
+                                         toBuffer:buffer
+                                           offset:offset
+                                     sizeDataType:MTLDataTypeUInt];
+}
+
+- (void)writeCompactedAccelerationStructureSize:(id<MTLAccelerationStructure>)accelerationStructure
+                                       toBuffer:(id<MTLBuffer>)buffer
+                                         offset:(NSUInteger)offset
+                                   sizeDataType:(MTLDataType)sizeDataType {
+    if (_ended ||
+        ![accelerationStructure isKindOfClass:[PhxMTLAccelerationStructure class]] ||
+        ![buffer isKindOfClass:[PhxMTLBuffer class]]) return;
+    PhxAccelStructOp *op = [[PhxAccelStructOp alloc] init];
+    op->_kind = PhxAccelOpWriteCompactedSize;
+    op->_srcAS = static_cast<PhxMTLAccelerationStructure *>(accelerationStructure);
+    op->_sizeBuffer = static_cast<PhxMTLBuffer *>(buffer);
+    op->_sizeOffset = offset;
+    op->_sizeDataType = sizeDataType;
+    [_batch->_ops addObject:op];
+}
+
+- (void)copyAndCompactAccelerationStructure:(id<MTLAccelerationStructure>)sourceAccelerationStructure
+                    toAccelerationStructure:(id<MTLAccelerationStructure>)destinationAccelerationStructure {
+    if (_ended ||
+        ![sourceAccelerationStructure isKindOfClass:[PhxMTLAccelerationStructure class]] ||
+        ![destinationAccelerationStructure isKindOfClass:[PhxMTLAccelerationStructure class]]) return;
+    PhxAccelStructOp *op = [[PhxAccelStructOp alloc] init];
+    op->_kind = PhxAccelOpCopyAndCompact;
+    op->_srcAS = static_cast<PhxMTLAccelerationStructure *>(sourceAccelerationStructure);
+    op->_dstAS = static_cast<PhxMTLAccelerationStructure *>(destinationAccelerationStructure);
+    [_batch->_ops addObject:op];
+}
+
+- (void)updateFence:(id<MTLFence>)fence {
+    if (_ended || ![fence isKindOfClass:[PhxMTLFence class]]) return;
+    if (_batch->_ops.count > 0u) {
+        [_cb phxAppendBatch:_batch];
+        _batch = [[PhxAccelStructBatch alloc] init];
+    }
+    PhxFenceBatch *fb = [[PhxFenceBatch alloc] init];
+    fb->_fence = static_cast<PhxMTLFence *>(fence);
+    [fb->_fence phxEncodeUpdate];
+    fb->_isSignal = YES;
+    [_cb phxAppendBatch:fb];
+}
+
+- (void)waitForFence:(id<MTLFence>)fence {
+    if (_ended || ![fence isKindOfClass:[PhxMTLFence class]]) return;
+    if (_batch->_ops.count > 0u) {
+        [_cb phxAppendBatch:_batch];
+        _batch = [[PhxAccelStructBatch alloc] init];
+    }
+    PhxMTLFence *f = static_cast<PhxMTLFence *>(fence);
+    PhxFenceBatch *fb = [[PhxFenceBatch alloc] init];
+    fb->_fence = f;
+    fb->_waitGen = [f phxReserveWaitTarget];
+    fb->_isSignal = NO;
+    [_cb phxAppendBatch:fb];
+}
+
+- (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
+    (void)usage;
+    if (!_ended && resource) [_batch->_usedResources addObject:resource];
+}
+
+- (void)useResources:(const id<MTLResource> __nonnull [__nonnull])resources
+               count:(NSUInteger)count
+               usage:(MTLResourceUsage)usage {
+    (void)usage;
+    if (_ended || !resources) return;
+    for (NSUInteger i = 0u; i < count; ++i) {
+        if (resources[i]) [_batch->_usedResources addObject:resources[i]];
+    }
+}
+
+- (void)useHeap:(id<MTLHeap>)heap {
+    if (!_ended && heap) [_batch->_usedResources addObject:heap];
+}
+
+- (void)useHeaps:(const id<MTLHeap> __nonnull [__nonnull])heaps count:(NSUInteger)count {
+    if (_ended || !heaps) return;
+    for (NSUInteger i = 0u; i < count; ++i) {
+        if (heaps[i]) [_batch->_usedResources addObject:heaps[i]];
+    }
+}
+
+- (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer
+                 atSampleIndex:(NSUInteger)sampleIndex
+                   withBarrier:(BOOL)barrier {
+    (void)sampleBuffer; (void)sampleIndex; (void)barrier;
 }
 
 - (void)pushDebugGroup:(NSString *)string { (void)string; }

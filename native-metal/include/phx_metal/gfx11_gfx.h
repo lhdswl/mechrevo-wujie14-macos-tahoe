@@ -215,6 +215,10 @@ typedef struct {
     bool     wave32;                     /* Sets VGT_SHADER_STAGES_EN.GS_W32_EN */
     bool     passthrough;                /* Sets PRIMGEN_PASSTHRU_EN */
     bool     passthrough_no_msg;         /* Sets PRIMGEN_PASSTHRU_NO_MSG */
+    bool     is_mesh;                    /* M9D: GFX11 NGG Fast-Launch-2 Mesh Shader */
+    uint32_t spi_shader_idx_format;      /* 0 -> 1COMP, else explicit (e.g. 2COMP) */
+    uint32_t spi_shader_gs_meshlet_dim;  /* SPI_SHADER_GS_MESHLET_DIM (0xB2B0) */
+    uint32_t spi_shader_gs_meshlet_exp_alloc; /* SPI_SHADER_GS_MESHLET_EXP_ALLOC (0xB2B4) */
     uint32_t user_data[16];              /* SPI_SHADER_USER_DATA_GS_0..15 (0xB230..0xB26C) */
     uint32_t num_user_data;              /* 0..16 */
 } gfx11_ngg_state_t;
@@ -375,6 +379,15 @@ int pm4_emit_gfx11_draw_indexed_indirect(pm4_cmdbuf_t *cb, uint32_t prim_type,
                                          uint64_t indirect_va,
                                          uint32_t vtx_base_sgpr_reg,
                                          bool has_base_instance);
+
+int pm4_emit_gfx11_dispatch_mesh_direct(pm4_cmdbuf_t *cb,
+                                        uint32_t grid_x,
+                                        uint32_t grid_y,
+                                        uint32_t grid_z);
+
+int pm4_emit_gfx11_dispatch_mesh_indirect(pm4_cmdbuf_t *cb,
+                                          uint64_t indirect_va,
+                                          uint32_t xyz_dim_sgpr_reg);
 
 int pm4_emit_gfx11_blend_state(pm4_cmdbuf_t *cb,
                                const gfx11_blend_state_t *bs);

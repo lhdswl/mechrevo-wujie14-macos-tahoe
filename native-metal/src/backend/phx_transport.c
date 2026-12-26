@@ -552,6 +552,75 @@ void phx_bo_free(phx_dev_t *dev, phx_bo_t *bo) {
     free(bo);
 }
 
+int phx_va_reserve(phx_dev_t *dev, uint64_t size, uint64_t align, uint64_t *out_va) {
+    if (!dev || !dev->has_high_va || !out_va || size == 0ull ||
+        (size & (PHX_VA_PAGE_SIZE - 1ull)) != 0ull) {
+        return EINVAL;
+    }
+    uint64_t eff_align = align ? align : 65536ull;
+    if (eff_align < PHX_VA_MIN_ALIGN || eff_align > PHX_VA_MAX_ALIGN ||
+        (eff_align & (eff_align - 1ull)) != 0ull) {
+        return EINVAL;
+    }
+    uint64_t raw_va = 0ull;
+    int rc = phx_va_alloc_range(&dev->high_va, size, eff_align, &raw_va);
+    if (rc != 0) {
+        return rc;
+    }
+    uint64_t canon_va = phx_va_canonical(raw_va);
+    if (canon_va != raw_va) {
+        (void)phx_va_free_range(&dev->high_va, raw_va, size);
+        return EPROTO;
+    }
+    *out_va = canon_va;
+    return 0;
+}
+
+void phx_va_release(phx_dev_t *dev, uint64_t va, uint64_t size) {
+    if (!dev || !dev->has_high_va || va == 0ull || size == 0ull) {
+        return;
+    }
+    (void)phx_va_free_range(&dev->high_va, phx_va_canonical(va), size);
+}
+
+int phx_va_map_bo_range(phx_dev_t *dev, uint32_t bo_handle, uint64_t gpu_va,
+                        uint64_t offset_in_bo, uint64_t map_size, uint32_t va_flags) {
+    if (!dev || dev->conn == IO_OBJECT_NULL || bo_handle == 0u || map_size == 0ull ||
+        ((gpu_va | offset_in_bo | map_size) & (PHX_VA_PAGE_SIZE - 1ull)) != 0ull) {
+        return EINVAL;
+    }
+    struct phxn_gem_va gv;
+    memset(&gv, 0, sizeof(gv));
+    gv.handle = bo_handle;
+    gv.operation = PHX_AMDGPU_VA_OP_MAP;
+    gv.flags = va_flags;
+    gv.va_address = phx_va_canonical(gpu_va);
+    gv.offset_in_bo = offset_in_bo;
+    gv.map_size = map_size;
+    kern_return_t kr = IOConnectCallMethod(dev->conn, PHXN_SEL_GEMVA, NULL, 0,
+                                           &gv, sizeof(gv), NULL, NULL, NULL, NULL);
+    return iokit_to_errno(kr);
+}
+
+int phx_va_unmap_bo_range(phx_dev_t *dev, uint32_t bo_handle, uint64_t gpu_va,
+                          uint64_t offset_in_bo, uint64_t map_size) {
+    if (!dev || dev->conn == IO_OBJECT_NULL || bo_handle == 0u || map_size == 0ull ||
+        ((gpu_va | offset_in_bo | map_size) & (PHX_VA_PAGE_SIZE - 1ull)) != 0ull) {
+        return EINVAL;
+    }
+    struct phxn_gem_va gv;
+    memset(&gv, 0, sizeof(gv));
+    gv.handle = bo_handle;
+    gv.operation = PHX_AMDGPU_VA_OP_UNMAP;
+    gv.flags = 0u;
+    gv.va_address = phx_va_canonical(gpu_va);
+    gv.offset_in_bo = offset_in_bo;
+    gv.map_size = map_size;
+    kern_return_t kr = IOConnectCallMethod(dev->conn, PHXN_SEL_GEMVA, NULL, 0,
+                                           &gv, sizeof(gv), NULL, NULL, NULL, NULL);
+    return iokit_to_errno(kr);
+}
+
 int phx_submit_ibs(phx_dev_t *dev, uint32_t ip_type, const phx_ib_t *ibs,
                    uint32_t num_ibs, uint64_t *out_seq) {
     if (!dev || dev->conn == IO_OBJECT_NULL || !ibs || !out_seq) {

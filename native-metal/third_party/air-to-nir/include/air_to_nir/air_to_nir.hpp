@@ -119,6 +119,13 @@ struct LoweredReflectionMeta {
     std::unordered_map<uint32_t, uint32_t> input_interp_by_slot;
     uint32_t local_size[3] = {0, 0, 0};
     uint32_t fb_fetch_mask = 0;
+    uint32_t patch_type = 0;
+    uint32_t patch_control_points = 0;
+    uint32_t mesh_max_vertices = 0;
+    uint32_t mesh_max_primitives = 0;
+    uint32_t mesh_topology = 3;
+    uint32_t mesh_prim_count_lds_off = 0;
+    uint32_t payload_size = 0;
     bool uses_bindless = false;
     bool uses_discard = false;
     bool uses_subgroups = false;

@@ -84,6 +84,17 @@ int phx_bo_import_host(phx_dev_t *dev, void *host_ptr, uint64_t size,
  */
 void phx_bo_free(phx_dev_t *dev, phx_bo_t *bo);
 
+/*
+ * M9B Sparse Textures: reserve/release contiguous GPUVM VA ranges and map/unmap
+ * arbitrary 4 KiB-aligned sub-ranges of existing BOs at 64 KiB tile granularity.
+ */
+int  phx_va_reserve(phx_dev_t *dev, uint64_t size, uint64_t align, uint64_t *out_va);
+void phx_va_release(phx_dev_t *dev, uint64_t va, uint64_t size);
+int  phx_va_map_bo_range(phx_dev_t *dev, uint32_t bo_handle, uint64_t gpu_va,
+                         uint64_t offset_in_bo, uint64_t map_size, uint32_t va_flags);
+int  phx_va_unmap_bo_range(phx_dev_t *dev, uint32_t bo_handle, uint64_t gpu_va,
+                           uint64_t offset_in_bo, uint64_t map_size);
+
 /* Submit 1..PHXN_MAX_IBS indirect buffers on a single engine (`ip_type`). */
 int phx_submit_ibs(phx_dev_t *dev, uint32_t ip_type, const phx_ib_t *ibs,
                    uint32_t num_ibs, uint64_t *out_seq);

@@ -71,7 +71,7 @@ extern pthread_mutex_t gPhxMesaCompilerMutex;
 
 namespace {
 
-constexpr const char *kGfxCompilerRev = "phx-aco-gfx-mesa-85fda3b3-gfx1103-v28";
+constexpr const char *kGfxCompilerRev = "phx-aco-gfx-mesa-85fda3b3-gfx1103-v33";
 
 /* Authoritative Phoenix (GFX11.0.3 / CHIP_GFX1103_R1) limits. */
 constexpr uint32_t kMaxVgprs          = 256u;
@@ -578,6 +578,10 @@ bool lower_metal_buf_io_cb(nir_builder *b, nir_intrinsic_instr *intr, void *data
         nir_def_rewrite_uses(&intr->def, nir_imm_int(b, 0));
         nir_instr_remove(&intr->instr);
         return true;
+    case nir_intrinsic_load_base_workgroup_id:
+        nir_def_rewrite_uses(&intr->def, nir_imm_zero(b, intr->def.num_components, 32u));
+        nir_instr_remove(&intr->instr);
+        return true;
     case nir_intrinsic_load_num_vertices_per_primitive_amd:
         nir_def_rewrite_uses(&intr->def,
                              nir_imm_int(b, static_cast<int>(st->num_verts_per_prim)));
@@ -1079,7 +1083,9 @@ bool validate_vertex_input_desc(const phx_vertex_input_desc_t *desc, std::string
         }
         if (a.step_func != PHX_VTX_STEP_CONSTANT &&
             a.step_func != PHX_VTX_STEP_PER_VERTEX &&
-            a.step_func != PHX_VTX_STEP_PER_INSTANCE) {
+            a.step_func != PHX_VTX_STEP_PER_INSTANCE &&
+            a.step_func != PHX_VTX_STEP_PER_PATCH &&
+            a.step_func != PHX_VTX_STEP_PER_PATCH_CONTROL_POINT) {
             err = "vertex attr location " + std::to_string(a.location) +
                   " has invalid step_func (" + std::to_string(static_cast<int>(a.step_func)) + ")";
             return false;
@@ -1096,37 +1102,106 @@ const phx_vertex_attr_t *find_vertex_attr(const phx_vertex_input_desc_t *desc, u
     return nullptr;
 }
 
-/* Lower VS nir_intrinsic_load_input using phx_vertex_input_desc_t.
+/* Helper: load 1x u32 from PhxTessInfo at PHX_RES_TABLE_TESS_INFO_OFF + off. */
+nir_def *load_tess_info_u32(nir_builder *b, uint32_t off) {
+    struct _nir_load_push_constant_indices pc{};
+    pc.base = 128u + off; /* PHX_RES_TABLE_VTX_STRIDE_OFF + 128 == PHX_RES_TABLE_TESS_INFO_OFF */
+    pc.range = 4u;
+    return _nir_build_load_push_constant(b, 1u, 32u, nir_imm_int(b, 0), pc);
+}
+
+/* Helper: load 1x u64 from PhxTessInfo at PHX_RES_TABLE_TESS_INFO_OFF + off. */
+nir_def *load_tess_info_u64(nir_builder *b, uint32_t off) {
+    struct _nir_load_push_constant_indices pc{};
+    pc.base = 128u + off;
+    pc.range = 8u;
+    nir_def *v = _nir_build_load_push_constant(b, 2u, 32u, nir_imm_int(b, 0), pc);
+    nir_def *lo = nir_u2u64(b, nir_channel(b, v, 0u));
+    nir_def *hi = nir_ishl_imm(b, nir_u2u64(b, nir_channel(b, v, 1u)), 32);
+    return nir_ior(b, lo, hi);
+}
+
+/* Helper: load a field from PhxTessVertex[vid0] (32-byte stride, guarded by max_tess_verts). */
+nir_def *load_tess_vertex_field(nir_builder *b, uint32_t byte_off, unsigned nc) {
+    nir_def *vid0 = _nir_build_load_vertex_id_zero_base(b);
+    nir_def *max_verts = load_tess_info_u32(b, 32u);
+    nir_def *tess_vb_va = load_tess_info_u64(b, 0u);
+    nir_def *ok = nir_iand(b, nir_ine_imm(b, tess_vb_va, 0), nir_ult(b, vid0, max_verts));
+    nir_if *nif = nir_push_if(b, ok);
+    nir_def *addr = nir_iadd(b, tess_vb_va,
+                             nir_iadd_imm(b, nir_ishl_imm(b, nir_u2u64(b, vid0), 5),
+                                          static_cast<uint64_t>(byte_off)));
+    struct _nir_load_global_indices gidx{};
+    gidx.access = static_cast<gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+    gidx.align_mul = 4u;
+    gidx.align_offset = 0u;
+    nir_def *val = _nir_build_load_global(b, nc, 32u, addr, gidx);
+    nir_push_else(b, nif);
+    nir_def *zero = nir_imm_zero(b, nc, 32u);
+    nir_pop_if(b, nif);
+    return nir_if_phi(b, val, zero);
+}
+
+/* Lower VS nir_intrinsic_load_input, load_per_vertex_input, and M9C tessellation
+ * sysvals (load_tess_coord, load_primitive_id, and patch load_instance_id).
  * MUST run BEFORE lower_vertex_id_cb and lower_metal_instance_id so that
  * base_vertex and base_instance are each added EXACTLY ONCE. */
 bool lower_vertex_inputs(nir_shader *nir,
                          const phx_vertex_input_desc_t *vtx_desc,
+                         uint32_t patch_type,
                          bool &out_uses_base_vertex,
                          bool &out_uses_instance_id,
                          bool &out_uses_base_instance,
                          std::string &out_err) {
-    std::vector<nir_intrinsic_instr *> to_lower;
+    const bool is_tess = (patch_type != 0u);
+    std::vector<nir_intrinsic_instr *> attr_loads;
+    std::vector<nir_intrinsic_instr *> tess_sysvals;
     nir_foreach_function_impl(impl, nir) {
         nir_foreach_block(block, impl) {
             nir_foreach_instr(instr, block) {
                 if (instr->type != nir_instr_type_intrinsic) continue;
                 auto *intr = nir_instr_as_intrinsic(instr);
-                if (intr->intrinsic == nir_intrinsic_load_input) {
-                    to_lower.push_back(intr);
+                if (intr->intrinsic == nir_intrinsic_load_input ||
+                    intr->intrinsic == nir_intrinsic_load_per_vertex_input) {
+                    attr_loads.push_back(intr);
+                } else if (intr->intrinsic == nir_intrinsic_load_tess_coord ||
+                           intr->intrinsic == nir_intrinsic_load_primitive_id ||
+                           (is_tess && intr->intrinsic == nir_intrinsic_load_instance_id)) {
+                    tess_sysvals.push_back(intr);
                 }
             }
         }
     }
-    if (to_lower.empty()) return true;
-    if (!vtx_desc) {
-        out_err = "VS vertex buffer attributes (load_input) require phx_vertex_input_desc_t";
+    if (attr_loads.empty() && tess_sysvals.empty()) return true;
+    if (!attr_loads.empty() && !vtx_desc) {
+        out_err = "VS vertex buffer attributes (load_input/load_per_vertex_input) require phx_vertex_input_desc_t";
         return false;
     }
 
     nir_function_impl *impl = nir_shader_get_entrypoint(nir);
     nir_builder b = nir_builder_create(impl);
 
-    for (nir_intrinsic_instr *intr : to_lower) {
+    for (nir_intrinsic_instr *intr : tess_sysvals) {
+        b.cursor = nir_before_instr(&intr->instr);
+        nir_def *res = nullptr;
+        if (intr->intrinsic == nir_intrinsic_load_tess_coord) {
+            res = load_tess_vertex_field(&b, 0u, intr->def.num_components);
+        } else if (intr->intrinsic == nir_intrinsic_load_primitive_id) {
+            res = load_tess_vertex_field(&b, 12u, 1u);
+        } else {
+            /* Post-tessellation [[instance_id]] from PhxTessVertex.inst_id (+16). */
+            res = load_tess_vertex_field(&b, 16u, 1u);
+        }
+        nir_def_rewrite_uses(&intr->def, res);
+        nir_instr_remove(&intr->instr);
+    }
+    if (is_tess) {
+        out_uses_instance_id = false;
+        out_uses_base_instance = false;
+    }
+
+    for (nir_intrinsic_instr *intr : attr_loads) {
+        const bool is_per_cp = (intr->intrinsic == nir_intrinsic_load_per_vertex_input);
         const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
         if (sem.location < VERT_ATTRIB_GENERIC0) {
             out_err = "unsupported non-generic VS input location " + std::to_string(sem.location);
@@ -1138,7 +1213,8 @@ bool lower_vertex_inputs(nir_shader *nir,
             out_err = "missing vertex attr descriptor for location " + std::to_string(attr_loc);
             return false;
         }
-        if (!nir_src_is_const(intr->src[0]) || nir_src_as_uint(intr->src[0]) != 0u) {
+        const nir_src &off_src = is_per_cp ? intr->src[1] : intr->src[0];
+        if (!nir_src_is_const(off_src) || nir_src_as_uint(off_src) != 0u) {
             out_err = "dynamic VS input offset not supported at location " + std::to_string(attr_loc);
             return false;
         }
@@ -1168,11 +1244,64 @@ bool lower_vertex_inputs(nir_shader *nir,
             elem_idx = _nir_build_load_vertex_id(&b);
             break;
         case PHX_VTX_STEP_PER_INSTANCE: {
-            out_uses_instance_id = true;
-            out_uses_base_instance = true;
-            nir_def *iid = _nir_build_load_instance_id(&b);
+            nir_def *iid = nullptr;
+            if (is_tess) {
+                iid = load_tess_vertex_field(&b, 16u, 1u);
+            } else {
+                out_uses_instance_id = true;
+                out_uses_base_instance = true;
+                iid = _nir_build_load_instance_id(&b);
+            }
             const uint32_t rate = (attr->step_rate == 0u) ? 1u : attr->step_rate;
             elem_idx = (rate > 1u) ? nir_udiv_imm(&b, iid, rate) : iid;
+            break;
+        }
+        case PHX_VTX_STEP_PER_PATCH: {
+            nir_def *pid = load_tess_vertex_field(&b, 12u, 1u);
+            const uint32_t rate = (attr->step_rate == 0u) ? 1u : attr->step_rate;
+            elem_idx = (rate > 1u) ? nir_udiv_imm(&b, pid, rate) : pid;
+            break;
+        }
+        case PHX_VTX_STEP_PER_PATCH_CONTROL_POINT: {
+            nir_def *pid = load_tess_vertex_field(&b, 12u, 1u);
+            nir_def *cp_idx = is_per_cp ? intr->src[0].ssa : nir_imm_int(&b, 0);
+            nir_def *num_cp = load_tess_info_u32(&b, 20u);
+            nir_def *raw_slot = nir_iadd(&b, nir_imul(&b, pid, num_cp), cp_idx);
+            nir_def *idx_type = load_tess_info_u32(&b, 16u);
+            nir_def *cp_idx_va = load_tess_info_u64(&b, 8u);
+            nir_def *cp_idx_cnt = load_tess_info_u32(&b, 24u);
+
+            nir_def *is_indexed = nir_iand(&b, nir_ine_imm(&b, idx_type, 0),
+                                           nir_ine_imm(&b, cp_idx_va, 0));
+            nir_if *idx_if = nir_push_if(&b, is_indexed);
+            nir_def *in_cnt = nir_ult(&b, raw_slot, cp_idx_cnt);
+            nir_if *cnt_if = nir_push_if(&b, in_cnt);
+            nir_def *is_u16 = nir_ieq_imm(&b, idx_type, 1);
+            nir_if *w_if = nir_push_if(&b, is_u16);
+            nir_def *addr16 = nir_iadd(&b, cp_idx_va,
+                                       nir_ishl_imm(&b, nir_u2u64(&b, raw_slot), 1));
+            struct _nir_load_global_indices g16{};
+            g16.access = static_cast<gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+            g16.align_mul = 2u;
+            nir_def *v16 = nir_u2u32(&b, _nir_build_load_global(&b, 1u, 16u, addr16, g16));
+            nir_push_else(&b, w_if);
+            nir_def *addr32 = nir_iadd(&b, cp_idx_va,
+                                       nir_ishl_imm(&b, nir_u2u64(&b, raw_slot), 2));
+            struct _nir_load_global_indices g32{};
+            g32.access = static_cast<gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+            g32.align_mul = 4u;
+            nir_def *v32 = _nir_build_load_global(&b, 1u, 32u, addr32, g32);
+            nir_pop_if(&b, w_if);
+            nir_def *loaded_cp = nir_if_phi(&b, v16, v32);
+            nir_push_else(&b, cnt_if);
+            nir_def *oob_cp = nir_imm_int(&b, 0);
+            nir_pop_if(&b, cnt_if);
+            nir_def *indexed_cp = nir_if_phi(&b, loaded_cp, oob_cp);
+            nir_push_else(&b, idx_if);
+            nir_pop_if(&b, idx_if);
+            nir_def *cp_elem = nir_if_phi(&b, indexed_cp, raw_slot);
+            const uint32_t rate = (attr->step_rate == 0u) ? 1u : attr->step_rate;
+            elem_idx = (rate > 1u) ? nir_udiv_imm(&b, cp_elem, rate) : cp_elem;
             break;
         }
         default:
@@ -1440,8 +1569,9 @@ bool scan_unsupported_gfx_ops(nir_shader *nir, bool is_vs, bool allow_vs_load_in
                               nir_intrinsic_infos[intr->intrinsic].name;
                     return false;
                 case nir_intrinsic_load_input:
+                case nir_intrinsic_load_per_vertex_input:
                     if (is_vs && !allow_vs_load_input) {
-                        out_err = "VS vertex buffer attributes (load_input) require phx_vertex_input_desc_t";
+                        out_err = "VS vertex buffer attributes (load_input/load_per_vertex_input) require phx_vertex_input_desc_t";
                         return false;
                     }
                     break;
@@ -1720,8 +1850,11 @@ bool check_nir_supported_gfx_post_lower(nir_shader *nir, bool is_vs, std::string
                 const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
                 switch (intr->intrinsic) {
                 case nir_intrinsic_load_input:
+                case nir_intrinsic_load_per_vertex_input:
+                case nir_intrinsic_load_tess_coord:
                     if (is_vs) {
-                        err = "unlowered VS load_input before ACO";
+                        err = std::string("unlowered VS input/tess intrinsic before ACO: ") +
+                              nir_intrinsic_infos[intr->intrinsic].name;
                         return false;
                     }
                     break;
@@ -1797,7 +1930,9 @@ int compile_nir_ngg_vs(const ac_compiler_info *comp_info,
                        const char *label,
                        phx_compiled_vs_t *out_vs,
                        uint32_t num_verts_per_prim = 3u,
-                       const std::unordered_map<uint32_t, std::string> *vs_output_names = nullptr) {
+                       const std::unordered_map<uint32_t, std::string> *vs_output_names = nullptr,
+                       uint32_t patch_type = 0u,
+                       uint32_t patch_control_points = 0u) {
     /* Ownership of nir_in is ALWAYS consumed by this function. */
     NirGuard nir_guard(nir_in);
     nir_shader *nir = nir_guard.get();
@@ -1855,9 +1990,10 @@ int compile_nir_ngg_vs(const ac_compiler_info *comp_info,
         return ENOTSUP;
     }
 
-    /* Lower VS [[stage_in]] load_input BEFORE lower_vertex_id_cb and
-     * lower_metal_instance_id so base_vertex and base_instance are added once. */
-    if (!lower_vertex_inputs(nir, vtx_desc, uses_base_vertex, uses_instance_id,
+    /* Lower VS [[stage_in]] load_input/load_per_vertex_input and M9C tess sysvals
+     * BEFORE lower_vertex_id_cb and lower_metal_instance_id so base_vertex and
+     * base_instance are added once. */
+    if (!lower_vertex_inputs(nir, vtx_desc, patch_type, uses_base_vertex, uses_instance_id,
                              uses_base_instance, scan_err)) {
         set_err(out_vs, "VS %s: %s", label, scan_err.c_str());
         return ENOTSUP;
@@ -2211,6 +2347,454 @@ int compile_nir_ngg_vs(const ac_compiler_info *comp_info,
     out_vs->scratch_bytes_per_wave    = scratch_bytes_per_wave;
     memcpy(out_vs->image_write_mask, res_st.image_write_mask, sizeof(out_vs->image_write_mask));
     out_vs->uses_images               = res_st.uses_images;
+    out_vs->patch_type                = patch_type;
+    out_vs->patch_control_points      = patch_control_points;
+    return 0;
+}
+
+/* --------------------------------------------------------------------------
+ * M9D: Compile NIR Mesh Shader -> GFX11 NGG Fast-Launch-2 ISA via ACO
+ * -------------------------------------------------------------------------- */
+int compile_nir_ngg_mesh(const ac_compiler_info *comp_info,
+                         nir_shader *nir_in,
+                         uint32_t mesh_prim_count_lds_off,
+                         uint32_t payload_size,
+                         bool capture_disasm,
+                         const char *label,
+                         phx_compiled_vs_t *out_ms,
+                         const std::unordered_map<uint32_t, std::string> *ms_output_names = nullptr) {
+    NirGuard nir_guard(nir_in);
+    nir_shader *nir = nir_guard.get();
+    if (!nir || !out_ms) return EINVAL;
+
+    const uint32_t wgx = nir->info.workgroup_size[0] ? nir->info.workgroup_size[0] : 32u;
+    const uint32_t wgy = nir->info.workgroup_size[1] ? nir->info.workgroup_size[1] : 1u;
+    const uint32_t wgz = nir->info.workgroup_size[2] ? nir->info.workgroup_size[2] : 1u;
+    if (wgx > 256u || wgy > 256u || wgz > 256u) {
+        set_err(out_ms, "MS %s: workgroup dim %ux%ux%u exceeds GFX11 meshlet max 256", label, wgx, wgy, wgz);
+        return ENOTSUP;
+    }
+    const uint64_t api_wg_prod = static_cast<uint64_t>(wgx) * wgy * wgz;
+    if (api_wg_prod == 0u || api_wg_prod > 256u) {
+        set_err(out_ms, "MS %s: workgroup size %llu exceeds GFX11 meshlet max 256",
+                label, static_cast<unsigned long long>(api_wg_prod));
+        return ENOTSUP;
+    }
+    const uint32_t api_wg_size = static_cast<uint32_t>(api_wg_prod);
+    const uint32_t max_verts = nir->info.mesh.max_vertices_out ? nir->info.mesh.max_vertices_out : 64u;
+    const uint32_t max_prims = nir->info.mesh.max_primitives_out ? nir->info.mesh.max_primitives_out : 64u;
+    if (max_verts > 256u || max_prims > 256u) {
+        set_err(out_ms, "MS %s: maxV=%u/maxP=%u exceeds GFX11 max 256", label, max_verts, max_prims);
+        return ENOTSUP;
+    }
+    const uint32_t num_verts_per_prim =
+        (nir->info.mesh.primitive_type == MESA_PRIM_POINTS) ? 1u
+        : ((nir->info.mesh.primitive_type == MESA_PRIM_LINES) ? 2u : 3u);
+    const uint32_t vgt_gs_out_prim_type =
+        (num_verts_per_prim == 1u) ? V_028A6C_POINTLIST :
+        (num_verts_per_prim == 2u) ? V_028A6C_LINESTRIP :
+                                     V_028A6C_TRISTRIP;
+
+    NIR_PASS(_, nir, nir_split_var_copies);
+    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+    NIR_PASS(_, nir, nir_lower_returns);
+    NIR_PASS(_, nir, nir_lower_continue_constructs);
+    run_nir_opt_loop(nir);
+    NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
+             static_cast<nir_variable_mode>(nir_var_function_temp | nir_var_shader_temp), 64u);
+    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+    run_nir_opt_loop(nir);
+    NIR_PASS(_, nir, nir_remove_dead_variables,
+             static_cast<nir_variable_mode>(nir_var_function_temp | nir_var_shader_temp), nullptr);
+
+    /* Append uniform mesh output count epilogue reading LDS[mesh_prim_count_lds_off]. */
+    {
+        nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+        nir_builder eb = nir_builder_at(nir_after_block(nir_impl_last_block(impl)));
+        struct _nir_barrier_indices bi{};
+        bi.execution_scope = SCOPE_WORKGROUP;
+        bi.memory_scope = SCOPE_WORKGROUP;
+        bi.memory_semantics = NIR_MEMORY_ACQ_REL;
+        bi.memory_modes = nir_var_mem_shared;
+        _nir_build_barrier(&eb, bi);
+
+        struct _nir_load_shared_indices lsi{};
+        lsi.base = static_cast<int>(mesh_prim_count_lds_off);
+        lsi.align_mul = 4u;
+        nir_def *prim_cnt = _nir_build_load_shared(&eb, 1u, 32u, nir_imm_int(&eb, 0), lsi);
+        nir_def *vtx_cnt = nir_bcsel(&eb, nir_ine_imm(&eb, prim_cnt, 0),
+                                     nir_imm_int(&eb, static_cast<int>(max_verts)),
+                                     nir_imm_int(&eb, 0));
+        struct _nir_set_vertex_and_primitive_count_indices svpi{};
+        _nir_build_set_vertex_and_primitive_count(&eb, vtx_cnt, prim_cnt, nir_imm_int(&eb, 0), svpi);
+        nir_progress(true, impl, nir_metadata_none);
+    }
+
+    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+    nir->info.mesh.ms_cross_invocation_output_access = ~0ULL;
+
+    bool uses_tex = false, uses_images = false, uses_grid_size = false;
+    nir_foreach_function_impl(impl, nir) {
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+                if (instr->type == nir_instr_type_tex) { uses_tex = true; continue; }
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                const auto op = nir_instr_as_intrinsic(instr)->intrinsic;
+                if (op == nir_intrinsic_load_num_workgroups) uses_grid_size = true;
+                if (op == nir_intrinsic_image_load || op == nir_intrinsic_image_store ||
+                    op == nir_intrinsic_image_size || op == nir_intrinsic_image_atomic ||
+                    op == nir_intrinsic_image_atomic_swap ||
+                    op == nir_intrinsic_image_deref_load || op == nir_intrinsic_image_deref_store ||
+                    op == nir_intrinsic_image_deref_size || op == nir_intrinsic_image_deref_atomic ||
+                    op == nir_intrinsic_image_deref_atomic_swap ||
+                    op == nir_intrinsic_bindless_image_load || op == nir_intrinsic_bindless_image_store ||
+                    op == nir_intrinsic_bindless_image_size || op == nir_intrinsic_bindless_image_atomic ||
+                    op == nir_intrinsic_bindless_image_atomic_swap) {
+                    uses_images = true;
+                }
+            }
+        }
+    }
+
+    /* Map per-vertex and per-primitive outputs (per-primitive MUST be last; on GFX11
+     * if num_vtx_params == 0 && num_prim_params > 0, reserve dummy slot 0). */
+    uint8_t vs_output_param_offset[NUM_TOTAL_VARYING_SLOTS];
+    memset(vs_output_param_offset, AC_EXP_PARAM_UNDEFINED, sizeof(vs_output_param_offset));
+
+    const uint64_t special_mask =
+        VARYING_BIT_PRIMITIVE_COUNT | VARYING_BIT_PRIMITIVE_INDICES | VARYING_BIT_CULL_PRIMITIVE;
+    const uint64_t builtin_pos_mask =
+        VARYING_BIT_POS | VARYING_BIT_PSIZ | VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT |
+        VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1 |
+        VARYING_BIT_CULL_DIST0 | VARYING_BIT_CULL_DIST1 | VARYING_BIT_EDGE;
+    const uint64_t per_vtx_params =
+        nir->info.outputs_written & ~nir->info.per_primitive_outputs & ~special_mask & ~builtin_pos_mask;
+    const uint64_t per_prim_params =
+        nir->info.outputs_written & nir->info.per_primitive_outputs & ~special_mask & ~builtin_pos_mask;
+
+    uint32_t num_vtx_params = 0u;
+    uint32_t next_param = 0u;
+    for (unsigned slot = 0u; slot < 64u; ++slot) {
+        if ((per_vtx_params & (1ULL << slot)) == 0ULL) continue;
+        if (next_param >= PHX_GFX_MAX_VARYINGS) {
+            set_err(out_ms, "MS %s exports >32 params", label);
+            return ENOTSUP;
+        }
+        vs_output_param_offset[slot] = static_cast<uint8_t>(next_param);
+        out_ms->param_slots[next_param] = slot;
+        if (ms_output_names) {
+            auto nit = ms_output_names->find(slot);
+            if (nit != ms_output_names->end() && !nit->second.empty()) {
+                snprintf(out_ms->param_names[next_param], sizeof(out_ms->param_names[next_param]),
+                         "%s", nit->second.c_str());
+            }
+        }
+        ++num_vtx_params;
+        ++next_param;
+    }
+
+    uint32_t num_prim_params = 0u;
+    uint32_t param_prim_mask = 0u;
+    if (per_prim_params != 0ULL) {
+        if (num_vtx_params == 0u) {
+            out_ms->param_slots[0] = UINT32_MAX;
+            next_param = 1u;
+        }
+        for (unsigned slot = 0u; slot < 64u; ++slot) {
+            if ((per_prim_params & (1ULL << slot)) == 0ULL) continue;
+            if (next_param >= PHX_GFX_MAX_VARYINGS) {
+                set_err(out_ms, "MS %s exports >32 params", label);
+                return ENOTSUP;
+            }
+            vs_output_param_offset[slot] = static_cast<uint8_t>(next_param);
+            out_ms->param_slots[next_param] = slot;
+            param_prim_mask |= (1u << next_param);
+            if (ms_output_names) {
+                auto nit = ms_output_names->find(slot);
+                if (nit != ms_output_names->end() && !nit->second.empty()) {
+                    snprintf(out_ms->param_names[next_param], sizeof(out_ms->param_names[next_param]),
+                             "%s", nit->second.c_str());
+                }
+            }
+            ++num_prim_params;
+            ++next_param;
+        }
+    }
+
+    const bool writes_psiz = (nir->info.outputs_written & VARYING_BIT_PSIZ) != 0ULL;
+    const bool writes_layer_prim = ((nir->info.outputs_written & nir->info.per_primitive_outputs) & VARYING_BIT_LAYER) != 0ULL;
+    const bool writes_vp_prim = ((nir->info.outputs_written & nir->info.per_primitive_outputs) & VARYING_BIT_VIEWPORT) != 0ULL;
+    const bool writes_layer_vtx = ((nir->info.outputs_written & ~nir->info.per_primitive_outputs) & VARYING_BIT_LAYER) != 0ULL;
+    const bool writes_vp_vtx = ((nir->info.outputs_written & ~nir->info.per_primitive_outputs) & VARYING_BIT_VIEWPORT) != 0ULL;
+    const bool writes_misc_vec = writes_psiz || writes_layer_vtx || writes_vp_vtx;
+    uint32_t num_pos_exports = 1u + (writes_misc_vec ? 1u : 0u);
+    const unsigned num_clip = nir->info.clip_distance_array_size;
+    const unsigned num_cull = nir->info.cull_distance_array_size;
+    if (num_clip + num_cull > 8u) {
+        set_err(out_ms, "MS %s: clip+cull distances (%u+%u) exceed GFX11 limit 8",
+                label, num_clip, num_cull);
+        return ENOTSUP;
+    }
+    const uint8_t clip_dist_mask = static_cast<uint8_t>((1u << num_clip) - 1u);
+    const uint8_t cull_dist_mask = static_cast<uint8_t>(((1u << num_cull) - 1u) << num_clip);
+    const uint8_t clip_cull_mask = static_cast<uint8_t>(clip_dist_mask | cull_dist_mask);
+    if (clip_cull_mask != 0u) num_pos_exports += (clip_cull_mask & 0xf0u) ? 2u : 1u;
+
+    /* Setup GFX11 Fast-Launch-2 Mesh ac_shader_args (radv_shader_args.c:790-861). */
+    ac_shader_args args{};
+    ac_add_arg(&args, AC_ARG_SGPR, 2u, AC_ARG_CONST_ADDR, &args.ring_offsets);
+    ac_add_arg(&args, AC_ARG_SGPR, 1u, AC_ARG_VALUE, &args.gs_tg_info);
+    ac_add_arg(&args, AC_ARG_SGPR, 1u, AC_ARG_VALUE, &args.merged_wave_info);
+    ac_add_arg(&args, AC_ARG_SGPR, 1u, AC_ARG_VALUE, &args.tess_offchip_offset);
+    ac_add_arg(&args, AC_ARG_SGPR, 1u, AC_ARG_VALUE, &args.gs_attr_offset);
+    ac_add_arg(&args, AC_ARG_SGPR, 1u, AC_ARG_VALUE, nullptr); /* s6 */
+    ac_add_arg(&args, AC_ARG_SGPR, 1u, AC_ARG_VALUE, nullptr); /* s7 */
+    ac_arg res_table_arg{};
+    ac_add_arg(&args, AC_ARG_SGPR, 2u, AC_ARG_CONST_ADDR, &res_table_arg);
+    if (uses_grid_size) {
+        ac_add_arg(&args, AC_ARG_SGPR, 3u, AC_ARG_VALUE, &args.num_work_groups);
+    }
+    const uint32_t user_sgpr_count = args.num_sgprs_used - 8u;
+    /* GFX11 Fast-Launch-2 mesh VGPRs: ONLY packed local_invocation_ids in v0! */
+    ac_add_arg(&args, AC_ARG_VGPR, 1u, AC_ARG_VALUE, &args.local_invocation_ids_packed);
+
+    /* radv_shader.c:1023: ACO aligns max_workgroup_size to wave_size (32) so
+     * multirow export num_waves = hw_wg_size / wave_size >= 1 and API body is
+     * guarded by invocation_index < api_wg_size. */
+    const uint32_t hw_wg_size = (api_wg_size + (kNggWaveSize - 1u)) & ~(kNggWaveSize - 1u);
+    ac_nir_lower_ngg_options ngg_opts{};
+    ngg_opts.compiler_info = comp_info;
+    ngg_opts.max_workgroup_size = hw_wg_size;
+    ngg_opts.wave_size = kNggWaveSize;
+    ngg_opts.export_clipdist_mask = clip_cull_mask;
+    ngg_opts.vs_output_param_offset = vs_output_param_offset;
+    ngg_opts.has_param_exports = (num_vtx_params > 0u || num_prim_params > 0u);
+    ngg_opts.disable_streamout = true;
+    ngg_opts.num_vertices_per_primitive = num_verts_per_prim;
+
+    /* Pre-check NGG 32 KiB LDS ceiling before ac_nir_lower_ngg_mesh (which aborts on overflow). */
+    constexpr uint32_t kNggMaxLdsBytes = 32768u;
+    if (nir->info.shared_size > 28u * 1024u) {
+        set_err(out_ms, "MS %s: shared memory %u exceeds NGG mesh pre-lowering budget",
+                label, nir->info.shared_size);
+        return ENOTSUP;
+    }
+
+    bool needs_scratch_ring = false;
+    NIR_PASS(_, nir, ac_nir_lower_ngg_mesh, &ngg_opts, &needs_scratch_ring);
+    if (needs_scratch_ring) {
+        set_err(out_ms, "MS %s: exceeds on-chip LDS mesh output budget (scratch ring not enabled)", label);
+        return ENOTSUP;
+    }
+    const uint32_t ngg_lds_bytes = nir->info.shared_size;
+    if (ngg_lds_bytes > kNggMaxLdsBytes) {
+        set_err(out_ms, "MS %s LDS %u exceeds GFX11 NGG limit %u", label, ngg_lds_bytes, kNggMaxLdsBytes);
+        return ENOTSUP;
+    }
+
+    ResLowerState res_st{};
+    res_st.args = &args;
+    res_st.res_table_arg = res_table_arg;
+    res_st.attr_ring_num_params = std::max(1u, next_param);
+    res_st.num_verts_per_prim = num_verts_per_prim;
+    nir_shader_intrinsics_pass(nir, lower_metal_buf_io_cb, nir_metadata_none, &res_st);
+    if (!res_st.had_error && (uses_tex || uses_images)) {
+        lower_gfx_tex_descriptors(nir, &res_st);
+        NIR_PASS(_, nir, ac_nir_lower_resinfo, GFX11);
+        nir_shader_instructions_pass(nir, lower_descriptor_amd_identity_cb,
+                                     nir_metadata_control_flow, nullptr);
+        ac_nir_lower_tex_coords_options tc_opts{};
+        tc_opts.gfx_level = GFX11;
+        tc_opts.lower_array_layer_round_even = true;
+        NIR_PASS(_, nir, ac_nir_lower_tex_coords, &tc_opts);
+    }
+    if (res_st.had_error) {
+        set_err(out_ms, "MS %s descriptor lowering failed: %s", label, res_st.error.c_str());
+        return ENOTSUP;
+    }
+
+    run_gfx11_backend_nir_passes(nir);
+    nir_divergence_analysis(nir);
+    NIR_PASS(_, nir, ac_nir_flag_smem_for_loads, GFX11, /*use_llvm=*/false);
+    NIR_PASS(_, nir, ac_nir_lower_mem_access_bit_sizes, GFX11, /*use_llvm=*/false);
+    NIR_PASS(_, nir, ac_nir_lower_global_access);
+    NIR_PASS(_, nir, nir_lower_int64);
+    NIR_PASS(_, nir, nir_opt_algebraic_late);
+    NIR_PASS(_, nir, nir_lower_alu_to_scalar, nullptr, nullptr);
+    NIR_PASS(_, nir, nir_opt_constant_folding);
+    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
+    NIR_PASS(_, nir, nir_opt_copy_prop);
+    NIR_PASS(_, nir, nir_opt_dce);
+
+    ac_nir_lower_intrinsics_to_args_options lita_opts = {
+        .gfx_level = GFX11,
+        .has_ls_vgpr_init_bug = false,
+        .hw_stage = AC_HW_NEXT_GEN_GEOMETRY_SHADER,
+        .wave_size = kNggWaveSize,
+        .workgroup_size = hw_wg_size,
+        .use_llvm = false,
+        .load_grid_size_from_user_sgpr = uses_grid_size,
+    };
+    NIR_PASS(_, nir, ac_nir_lower_intrinsics_to_args, &args, &lita_opts);
+    clean_unsupported_barriers(nir);
+    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
+    NIR_PASS(_, nir, nir_opt_copy_prop);
+    NIR_PASS(_, nir, nir_opt_dce);
+    nir_divergence_analysis(nir);
+
+    std::string post_err;
+    if (!check_nir_supported_gfx_post_lower(nir, /*is_vs=*/true, post_err)) {
+        set_err(out_ms, "MS %s: %s", label, post_err.c_str());
+        return ENOTSUP;
+    }
+
+    aco_compiler_options aco_opts{};
+    aco_opts.compiler_info = comp_info;
+    aco_opts.record_asm = capture_disasm;
+    aco_opts.family = CHIP_PHOENIX;
+    aco_opts.gfx_level = GFX11;
+
+    aco_shader_info aco_info{};
+    aco_info.hw_stage = AC_HW_NEXT_GEN_GEOMETRY_SHADER;
+    aco_info.wave_size = kNggWaveSize;
+    aco_info.workgroup_size = api_wg_size;
+    aco_info.lds_size = ngg_lds_bytes;
+    aco_info.schedule_ngg_pos_exports = false;
+
+    AcoCapture cap{};
+    void *priv = &cap;
+    aco_compile_shader(&aco_opts, &aco_info, 1u, &nir, &args, aco_binary_cb, &priv);
+    if (cap.oom || !cap.called || cap.code.empty()) {
+        set_err(out_ms, "MS %s: aco_compile_shader failed", label);
+        return cap.oom ? ENOMEM : EIO;
+    }
+
+    uint32_t scratch_bytes_per_wave = cap.config.scratch_bytes_per_wave;
+    if (scratch_bytes_per_wave > 0u) {
+        if (scratch_bytes_per_wave > PHX_MAX_SCRATCH_BYTES_PER_WAVE) {
+            set_err(out_ms, "MS %s scratch %u exceeds limit", label, scratch_bytes_per_wave);
+            return ENOTSUP;
+        }
+        scratch_bytes_per_wave = (scratch_bytes_per_wave + 255u) & ~255u;
+        if (scratch_bytes_per_wave > PHX_MAX_SCRATCH_BYTES_PER_WAVE ||
+            (scratch_bytes_per_wave >> 8) > 0x3FFFFu) {
+            set_err(out_ms, "MS %s scratch overflow", label);
+            return ENOTSUP;
+        }
+    }
+    const uint32_t num_vgprs = cap.config.num_vgprs ? cap.config.num_vgprs : 8u;
+    const uint32_t num_sgprs = cap.config.num_sgprs;
+    const uint32_t lds_bytes = std::max(cap.config.lds_size, ngg_lds_bytes);
+    if (num_vgprs > kMaxVgprs || num_sgprs > kMaxSgprs ||
+        lds_bytes > kNggMaxLdsBytes || user_sgpr_count > kMaxUserSgprs) {
+        set_err(out_ms, "MS %s resource overflow (vgpr=%u sgpr=%u lds=%u usgpr=%u)",
+                label, num_vgprs, num_sgprs, lds_bytes, user_sgpr_count);
+        return ENOTSUP;
+    }
+    const unsigned lds_alloc = ac_shader_encode_lds_size(lds_bytes, GFX11, MESA_SHADER_MESH);
+    const unsigned shared_vgpr_blocks = cap.config.num_shared_vgprs / 8u;
+    const unsigned pref_exec_bytes =
+        cap.exec_size ? cap.exec_size : static_cast<unsigned>(cap.code.size() * 4u);
+    const unsigned inst_pref_size =
+        ac_get_instr_prefetch_size(GFX11, kGfx11PrefetchDist, pref_exec_bytes);
+
+    const uint32_t rsrc1 =
+        S_00B228_VGPRS((num_vgprs - 1u) / 8u) |
+        S_00B228_FLOAT_MODE(cap.config.float_mode) |
+        S_00B228_DX10_CLAMP(1u) |
+        S_00B228_MEM_ORDERED(1u) |
+        S_00B228_WGP_MODE(cap.config.wgp_mode ? 1u : 0u) |
+        S_00B228_GS_VGPR_COMP_CNT(0u);
+    const uint32_t rsrc2 =
+        S_00B22C_SCRATCH_EN(cap.config.scratch_bytes_per_wave > 0u ? 1u : 0u) |
+        S_00B22C_USER_SGPR(user_sgpr_count) |
+        S_00B22C_USER_SGPR_MSB_GFX10(user_sgpr_count >> 5) |
+        S_00B22C_ES_VGPR_COMP_CNT(0u) |
+        S_00B22C_LDS_SIZE(lds_alloc) |
+        S_00B22C_SHARED_VGPR_CNT(shared_vgpr_blocks);
+    const uint32_t rsrc3 = S_00B21C_CU_EN(0xFFFFu) | S_00B21C_WAVE_LIMIT(0x3Fu);
+    const uint32_t rsrc4 =
+        S_00B204_CU_EN_GFX11(1u) |
+        S_00B204_SPI_SHADER_LATE_ALLOC_GS_GFX10(0u) |
+        S_00B204_INST_PREF_SIZE(inst_pref_size);
+
+    const bool no_pc = (num_vtx_params == 0u && num_prim_params == 0u);
+    const uint32_t spi_vs_out_config =
+        S_0286C4_VS_EXPORT_COUNT(std::max(1u, num_vtx_params) - 1u) |
+        S_0286C4_PRIM_EXPORT_COUNT(num_prim_params) |
+        S_0286C4_NO_PC_EXPORT(no_pc ? 1u : 0u);
+    const uint32_t spi_shader_idx_format =
+        S_028708_IDX0_EXPORT_FORMAT((writes_layer_prim || writes_vp_prim)
+                                        ? V_028708_SPI_SHADER_2COMP
+                                        : V_028708_SPI_SHADER_1COMP);
+    const uint32_t spi_shader_pos_format =
+        S_02870C_POS0_EXPORT_FORMAT(V_02870C_SPI_SHADER_4COMP) |
+        S_02870C_POS1_EXPORT_FORMAT(num_pos_exports > 1u ? V_02870C_SPI_SHADER_4COMP : V_02870C_SPI_SHADER_NONE) |
+        S_02870C_POS2_EXPORT_FORMAT(num_pos_exports > 2u ? V_02870C_SPI_SHADER_4COMP : V_02870C_SPI_SHADER_NONE) |
+        S_02870C_POS3_EXPORT_FORMAT(num_pos_exports > 3u ? V_02870C_SPI_SHADER_4COMP : V_02870C_SPI_SHADER_NONE);
+    const uint32_t pa_cl_vs_out_cntl =
+        S_02881C_USE_VTX_POINT_SIZE(writes_psiz ? 1u : 0u) |
+        S_02881C_USE_VTX_RENDER_TARGET_INDX(writes_layer_vtx ? 1u : 0u) |
+        S_02881C_USE_VTX_VIEWPORT_INDX(writes_vp_vtx ? 1u : 0u) |
+        S_02881C_VS_OUT_MISC_VEC_ENA(writes_misc_vec ? 1u : 0u) |
+        S_02881C_VS_OUT_MISC_SIDE_BUS_ENA((writes_misc_vec || num_pos_exports > 1u) ? 1u : 0u) |
+        S_02881C_VS_OUT_CCDIST0_VEC_ENA((clip_cull_mask & 0x0Fu) != 0u ? 1u : 0u) |
+        S_02881C_VS_OUT_CCDIST1_VEC_ENA((clip_cull_mask & 0xF0u) != 0u ? 1u : 0u) |
+        (static_cast<uint32_t>(cull_dist_mask) << 8) |
+        static_cast<uint32_t>(clip_dist_mask);
+
+    uint32_t *code_copy = nullptr;
+    char *disasm_copy = nullptr;
+    if (!alloc_code_and_disasm(cap, capture_disasm, &code_copy, &disasm_copy)) {
+        set_err(out_ms, "MS %s: OOM allocating output buffers", label);
+        return ENOMEM;
+    }
+
+    out_ms->code                      = code_copy;
+    out_ms->code_dw                   = static_cast<uint32_t>(cap.code.size());
+    out_ms->rsrc1                     = rsrc1;
+    out_ms->rsrc2                     = rsrc2;
+    out_ms->rsrc3                     = rsrc3;
+    out_ms->rsrc4                     = rsrc4;
+    out_ms->num_sgprs                 = num_sgprs;
+    out_ms->num_vgprs                 = num_vgprs;
+    out_ms->lds_bytes                 = lds_bytes;
+    out_ms->user_sgpr_count           = user_sgpr_count;
+    out_ms->num_pos_exports           = num_pos_exports;
+    out_ms->num_param_exports         = next_param;
+    out_ms->num_prim_param_exports    = num_prim_params;
+    out_ms->param_prim_mask           = param_prim_mask;
+    out_ms->spi_vs_out_config         = spi_vs_out_config;
+    out_ms->pa_cl_vs_out_cntl         = pa_cl_vs_out_cntl;
+    out_ms->spi_shader_pos_format     = spi_shader_pos_format;
+    out_ms->spi_shader_idx_format     = spi_shader_idx_format;
+    out_ms->vgt_gs_max_vert_out       = max_verts;
+    out_ms->ge_max_output_per_subgroup = S_0287FC_MAX_VERTS_PER_SUBGROUP(max_verts);
+    out_ms->ge_ngg_subgrp_cntl        = S_028B4C_PRIM_AMP_FACTOR(max_prims) | S_028B4C_THDS_PER_SUBGRP(0u);
+    out_ms->ge_cntl                   = S_03096C_PRIMS_PER_SUBGRP(1u) |
+                                        S_03096C_VERTS_PER_SUBGRP(1u) |
+                                        S_03096C_PRIM_GRP_SIZE_GFX11(252u);
+    out_ms->spi_shader_gs_meshlet_dim = S_00B2B0_MESHLET_NUM_THREAD_X(wgx - 1u) |
+                                        S_00B2B0_MESHLET_NUM_THREAD_Y(wgy - 1u) |
+                                        S_00B2B0_MESHLET_NUM_THREAD_Z(wgz - 1u) |
+                                        S_00B2B0_MESHLET_THREADGROUP_SIZE(api_wg_size - 1u);
+    out_ms->spi_shader_gs_meshlet_exp_alloc =
+        S_00B2B4_MAX_EXP_VERTS(max_verts) | S_00B2B4_MAX_EXP_PRIMS(max_prims);
+    out_ms->vgt_gs_out_prim_type      = vgt_gs_out_prim_type;
+    out_ms->num_verts_per_prim        = num_verts_per_prim;
+    out_ms->uses_point_size           = writes_psiz;
+    out_ms->scratch_bytes_per_wave    = scratch_bytes_per_wave;
+    memcpy(out_ms->image_write_mask, res_st.image_write_mask, sizeof(out_ms->image_write_mask));
+    out_ms->uses_images               = res_st.uses_images;
+    out_ms->is_mesh                   = true;
+    out_ms->mesh_wg_size[0]           = wgx;
+    out_ms->mesh_wg_size[1]           = wgy;
+    out_ms->mesh_wg_size[2]           = wgz;
+    out_ms->mesh_max_vertices         = max_verts;
+    out_ms->mesh_max_primitives       = max_prims;
+    out_ms->payload_size              = payload_size;
+    out_ms->uses_grid_size            = uses_grid_size;
+    out_ms->disasm                    = disasm_copy;
     return 0;
 }
 
@@ -2232,7 +2816,8 @@ struct PsInputScan {
  * -> lo16 0x0000 = 0.0h!) as FP16. Always interpolate as 32-bit and narrow in NIR. */
 bool widen_16bit_ps_inputs_cb(nir_builder *b, nir_intrinsic_instr *intr, void *) {
     if ((intr->intrinsic != nir_intrinsic_load_interpolated_input &&
-         intr->intrinsic != nir_intrinsic_load_input) ||
+         intr->intrinsic != nir_intrinsic_load_input &&
+         intr->intrinsic != nir_intrinsic_load_per_primitive_input) ||
         intr->def.bit_size >= 32u) {
         return false;
     }
@@ -2514,7 +3099,8 @@ int compile_nir_ps(const ac_compiler_info *comp_info,
                    const char (*vs_param_names)[64] = nullptr,
                    const std::unordered_map<uint32_t, std::string> *ps_input_names = nullptr,
                    bool req_dual_src_blend = false,
-                   uint8_t a8_mrt_mask = 0u) {
+                   uint8_t a8_mrt_mask = 0u,
+                   uint32_t vs_param_prim_mask = 0u) {
     /* Ownership of nir_in is ALWAYS consumed by this function. */
     NirGuard nir_guard(nir_in);
     nir_shader *nir = nir_guard.get();
@@ -2630,6 +3216,73 @@ int compile_nir_ps(const ac_compiler_info *comp_info,
         }
     }
 
+    /* M9D: Rewrite PS inputs that link to per-primitive mesh outputs into
+     * nir_intrinsic_load_per_primitive_input and mark per_primitive_inputs BEFORE
+     * ac_nir_assign_fs_input_locations so GFX11 orders PRIM_ATTR inputs LAST! */
+    if (vs_param_prim_mask != 0u && vs_param_slots != nullptr) {
+        const uint32_t eff_vs_params = std::min<uint32_t>(num_vs_params, PHX_GFX_MAX_VARYINGS);
+        uint64_t ps_prim_slots = 0ULL;
+        const uint64_t ir0 = nir->info.inputs_read;
+        for (unsigned slot = 0u; slot < 64u; ++slot) {
+            if ((ir0 & (1ULL << slot)) == 0ULL) continue;
+            if (slot == VARYING_SLOT_LAYER || slot == VARYING_SLOT_POS ||
+                slot == VARYING_SLOT_FACE || slot == VARYING_SLOT_PNTC) continue;
+            int matched_p = -1;
+            if (vs_param_names && ps_input_names) {
+                auto pit = ps_input_names->find(slot);
+                if (pit != ps_input_names->end() && !pit->second.empty()) {
+                    const size_t tlen = pit->second.size();
+                    for (uint32_t p = 0u; p < eff_vs_params; ++p) {
+                        const size_t plen = strnlen(vs_param_names[p], 64u);
+                        if (plen > 0u && plen == tlen &&
+                            memcmp(vs_param_names[p], pit->second.data(), plen) == 0) {
+                            matched_p = static_cast<int>(p);
+                            break;
+                        }
+                    }
+                }
+            }
+            if (matched_p < 0) {
+                for (uint32_t p = 0u; p < eff_vs_params; ++p) {
+                    if (vs_param_slots[p] == slot) { matched_p = static_cast<int>(p); break; }
+                }
+            }
+            if (matched_p >= 0 && (vs_param_prim_mask & (1u << matched_p)) != 0u) {
+                ps_prim_slots |= (1ULL << slot);
+            }
+        }
+        if (ps_prim_slots != 0ULL) {
+            nir->info.per_primitive_inputs |= ps_prim_slots;
+            nir_shader_intrinsics_pass(
+                nir,
+                [](nir_builder *b, nir_intrinsic_instr *intr, void *d) -> bool {
+                    const uint64_t mask = *static_cast<const uint64_t *>(d);
+                    if (intr->intrinsic != nir_intrinsic_load_interpolated_input &&
+                        intr->intrinsic != nir_intrinsic_load_input) {
+                        return false;
+                    }
+                    const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+                    if (sem.location >= 64u || (mask & (1ULL << sem.location)) == 0ULL) return false;
+                    b->cursor = nir_before_instr(&intr->instr);
+                    nir_intrinsic_instr *pp =
+                        nir_intrinsic_instr_create(b->shader, nir_intrinsic_load_per_primitive_input);
+                    pp->num_components = intr->num_components;
+                    nir_def_init(&pp->instr, &pp->def, intr->num_components, intr->def.bit_size);
+                    pp->src[0] = nir_src_for_ssa(nir_imm_int(b, 0));
+                    nir_intrinsic_set_base(pp, nir_intrinsic_base(intr));
+                    nir_intrinsic_set_component(pp, nir_intrinsic_component(intr));
+                    nir_intrinsic_set_dest_type(pp, nir_intrinsic_dest_type(intr));
+                    nir_intrinsic_set_io_semantics(pp, sem);
+                    nir_builder_instr_insert(b, &pp->instr);
+                    nir_def_rewrite_uses(&intr->def, &pp->def);
+                    nir_instr_remove(&intr->instr);
+                    return true;
+                },
+                nir_metadata_control_flow, &ps_prim_slots);
+            NIR_PASS(_, nir, nir_opt_dce);
+        }
+    }
+
     /* Assign exact driver locations for FS inputs (sets intrinsic base == SPI_PS_INPUT_CNTL idx). */
     NIR_PASS(_, nir, ac_nir_assign_fs_input_locations);
 
@@ -2660,6 +3313,7 @@ int compile_nir_ps(const ac_compiler_info *comp_info,
             return ENOTSUP;
         }
         uint32_t cntl = 0u;
+        bool matched_is_prim = false;
         if (slot == VARYING_SLOT_PNTC) {
             cntl = S_028644_PT_SPRITE_TEX(1u) | S_028644_OFFSET(0x20u);
             out_ps->spi_ps_input_cntl[idx] = cntl;
@@ -2680,6 +3334,7 @@ int compile_nir_ps(const ac_compiler_info *comp_info,
                         if (plen > 0u && plen == target_len &&
                             memcmp(vs_param_names[p], pit->second.data(), plen) == 0) {
                             cntl = S_028644_OFFSET(p);
+                            matched_is_prim = ((vs_param_prim_mask & (1u << p)) != 0u);
                             found = true;
                             break;
                         }
@@ -2690,6 +3345,7 @@ int compile_nir_ps(const ac_compiler_info *comp_info,
                 for (uint32_t p = 0u; p < eff_vs_params; ++p) {
                     if (vs_param_slots[p] == slot) {
                         cntl = S_028644_OFFSET(p);
+                        matched_is_prim = ((vs_param_prim_mask & (1u << p)) != 0u);
                         found = true;
                         break;
                     }
@@ -2702,8 +3358,10 @@ int compile_nir_ps(const ac_compiler_info *comp_info,
             /* Standalone PS compile without linked VS: assign sequential offset. */
             cntl = S_028644_OFFSET(idx);
         }
-        /* Mesa radv_cmd_buffer.c:3536-3548: FLAT_SHADE is mutually exclusive with FP16_INTERP_MODE. */
-        if (in_scan.interp_mode_by_slot[slot] == INTERP_MODE_FLAT) {
+        /* Mesa radv_cmd_buffer.c:3536-3555: PRIM_ATTR vs FLAT_SHADE vs FP16_INTERP_MODE. */
+        if (matched_is_prim) {
+            cntl |= S_028644_PRIM_ATTR(1u);
+        } else if (in_scan.interp_mode_by_slot[slot] == INTERP_MODE_FLAT) {
             cntl |= S_028644_FLAT_SHADE(1u);
         } else if (in_scan.is_16bit_by_slot[slot] && (cntl & 0x20u) == 0u) {
             cntl |= S_028644_FP16_INTERP_MODE(1u) | S_028644_ATTR0_VALID(1u);
@@ -3141,7 +3799,12 @@ nir_shader *lower_mtlb_stage_to_nir(const nir_shader_compiler_options *nir_opts,
                                     uint32_t num_extra_mtlbs = 0u,
                                     const phx_linked_func_t *linked_funcs = nullptr,
                                     uint32_t num_linked_funcs = 0u,
-                                    std::unordered_map<uint32_t, std::string> *out_io_names = nullptr) {
+                                    std::unordered_map<uint32_t, std::string> *out_io_names = nullptr,
+                                    uint32_t *out_patch_type = nullptr,
+                                    uint32_t *out_patch_cp = nullptr,
+                                    const uint32_t local_size_override[3] = nullptr,
+                                    uint32_t *out_mesh_lds_off = nullptr,
+                                    uint32_t *out_payload_size = nullptr) {
     if (num_func_consts > 4096u) {
         set_err(out, "too many function constants (%u > 4096)", num_func_consts);
         *out_rc = E2BIG;
@@ -3209,6 +3872,11 @@ nir_shader *lower_mtlb_stage_to_nir(const nir_shader_compiler_options *nir_opts,
     lopts.single_sample = (stage == nm::air::AirStage::Fragment) ? (eff_samples <= 1u) : false;
     lopts.raster_sample_count = (stage == nm::air::AirStage::Fragment) ? eff_samples : 1u;
     lopts.mtlb_function_count = static_cast<uint32_t>(archive.functions.size());
+    if (local_size_override) {
+        lopts.local_size_override[0] = local_size_override[0];
+        lopts.local_size_override[1] = local_size_override[1];
+        lopts.local_size_override[2] = local_size_override[2];
+    }
 
     /* Resolve same-archive and companion *_dy.metallib helper functions. */
     {
@@ -3374,9 +4042,23 @@ nir_shader *lower_mtlb_stage_to_nir(const nir_shader_compiler_options *nir_opts,
         *out_inline_samplers = built.meta.inline_samplers;
     }
     if (out_io_names) {
-        *out_io_names = (stage == nm::air::AirStage::Vertex)
+        *out_io_names = (stage == nm::air::AirStage::Vertex || stage == nm::air::AirStage::Mesh)
                             ? built.meta.output_name_by_slot
                             : built.meta.input_name_by_slot;
+    }
+    if (out_patch_type) {
+        *out_patch_type = built.meta.patch_type ? built.meta.patch_type : entry->patch_type;
+    }
+    if (out_patch_cp) {
+        *out_patch_cp = built.meta.patch_control_points
+                            ? built.meta.patch_control_points
+                            : entry->patch_control_points;
+    }
+    if (out_mesh_lds_off) {
+        *out_mesh_lds_off = built.meta.mesh_prim_count_lds_off;
+    }
+    if (out_payload_size) {
+        *out_payload_size = built.meta.payload_size ? built.meta.payload_size : entry->payload_size;
     }
     *out_rc = 0;
     return built.nir;
@@ -3601,6 +4283,7 @@ bool compute_ps_cache_key(const uint8_t *mtlb,
     gfx_sha256_update_u32(&ctx, has_slots ? 1u : 0u);
     gfx_sha256_update_u32(&ctx, has_names ? 1u : 0u);
     gfx_sha256_update_u32(&ctx, n_params);
+    gfx_sha256_update_u32(&ctx, opts ? opts->vs_param_prim_mask : 0u);
     if (has_slots) {
         for (uint32_t p = 0u; p < n_params; ++p) {
             gfx_sha256_update_u32(&ctx, opts->vs_param_slots[p]);
@@ -3787,6 +4470,84 @@ extern "C" int phx_compile_builtin_null_ps(bool capture_disasm,
     }
 }
 
+extern "C" int phx_compile_metallib_mesh(const uint8_t *mtlb,
+                                         size_t mtlb_size,
+                                         const char *func_name,
+                                         const phx_mesh_compile_opts_t *opts,
+                                         phx_compiled_vs_t *out_ms) {
+    if (!out_ms) return EINVAL;
+    memset(out_ms, 0, sizeof(*out_ms));
+    if (!mtlb || mtlb_size == 0u || !func_name || func_name[0] == '\0') {
+        set_err(out_ms, "invalid argument to phx_compile_metallib_mesh");
+        return EINVAL;
+    }
+    try {
+        GlslTypeGuard guard;
+        const ac_compiler_info comp_info = make_gfx1103_compiler_info();
+        nir_shader_compiler_options nir_opts{};
+        init_gfx1103_nir_options(&comp_info, /*allow_fp16=*/true, &nir_opts);
+        int rc = 0;
+        std::vector<NmAirInlineSamplerInfo> inline_samplers;
+        std::unordered_map<uint32_t, std::string> ms_output_names;
+        uint32_t mesh_lds_off = 0u;
+        uint32_t payload_size = 0u;
+        const bool has_wg_ov = opts &&
+            (opts->workgroup_size[0] != 0u || opts->workgroup_size[1] != 0u || opts->workgroup_size[2] != 0u);
+        uint32_t wg_ov[3] = { 0u, 0u, 0u };
+        if (has_wg_ov) {
+            wg_ov[0] = opts->workgroup_size[0] ? opts->workgroup_size[0] : 1u;
+            wg_ov[1] = opts->workgroup_size[1] ? opts->workgroup_size[1] : 1u;
+            wg_ov[2] = opts->workgroup_size[2] ? opts->workgroup_size[2] : 1u;
+            if (wg_ov[0] > 256u || wg_ov[1] > 256u || wg_ov[2] > 256u ||
+                static_cast<uint64_t>(wg_ov[0]) * wg_ov[1] * wg_ov[2] > 256u) {
+                set_err(out_ms, "MS %s: workgroup override %ux%ux%u exceeds GFX11 max 256",
+                        func_name, wg_ov[0], wg_ov[1], wg_ov[2]);
+                return ENOTSUP;
+            }
+        }
+        nir_shader *ms_nir = lower_mtlb_stage_to_nir(
+            &nir_opts, mtlb, mtlb_size, func_name, nm::air::AirStage::Mesh,
+            opts ? opts->func_consts : nullptr,
+            opts ? opts->num_func_consts : 0u,
+            out_ms, &inline_samplers, &rc,
+            /*sample_count=*/1u,
+            opts ? opts->extra_mtlbs : nullptr,
+            opts ? opts->extra_mtlb_lens : nullptr,
+            opts ? opts->num_extra_mtlbs : 0u,
+            opts ? opts->linked_funcs : nullptr,
+            opts ? opts->num_linked_funcs : 0u,
+            &ms_output_names,
+            nullptr, nullptr,
+            has_wg_ov ? wg_ov : nullptr,
+            &mesh_lds_off,
+            &payload_size);
+        if (!ms_nir) return rc;
+        rc = compile_nir_ngg_mesh(&comp_info, ms_nir, mesh_lds_off, payload_size,
+                                  opts ? opts->capture_disasm : false,
+                                  func_name, out_ms, &ms_output_names);
+        if (rc == 0) {
+            out_ms->num_inline_samplers = static_cast<uint32_t>(inline_samplers.size());
+            for (uint32_t i = 0u; i < out_ms->num_inline_samplers; ++i) {
+                encode_air_inline_sampler_srd(inline_samplers[i], out_ms->inline_sampler_srds[i]);
+            }
+        } else {
+            char saved_err[sizeof(out_ms->error_msg)];
+            memcpy(saved_err, out_ms->error_msg, sizeof(saved_err));
+            phx_compiled_vs_free(out_ms);
+            memcpy(out_ms->error_msg, saved_err, sizeof(saved_err));
+        }
+        return rc;
+    } catch (const std::bad_alloc &) {
+        phx_compiled_vs_free(out_ms);
+        set_err(out_ms, "out of memory");
+        return ENOMEM;
+    } catch (...) {
+        phx_compiled_vs_free(out_ms);
+        set_err(out_ms, "unexpected internal C++ exception");
+        return EIO;
+    }
+}
+
 extern "C" int phx_compile_metallib_vertex_v5(const uint8_t *mtlb,
                                               size_t mtlb_size,
                                               const char *func_name,
@@ -3829,6 +4590,8 @@ extern "C" int phx_compile_metallib_vertex_v5(const uint8_t *mtlb,
         int rc = 0;
         std::vector<NmAirInlineSamplerInfo> inline_samplers;
         std::unordered_map<uint32_t, std::string> vs_output_names;
+        uint32_t patch_type = 0u;
+        uint32_t patch_cp = 0u;
         nir_shader *vs_nir = lower_mtlb_stage_to_nir(
             &nir_opts, mtlb, mtlb_size, func_name, nm::air::AirStage::Vertex,
             opts ? opts->func_consts : nullptr,
@@ -3840,13 +4603,16 @@ extern "C" int phx_compile_metallib_vertex_v5(const uint8_t *mtlb,
             opts ? opts->num_extra_mtlbs : 0u,
             opts ? opts->linked_funcs : nullptr,
             opts ? opts->num_linked_funcs : 0u,
-            &vs_output_names);
+            &vs_output_names,
+            &patch_type,
+            &patch_cp);
         if (!vs_nir) return rc;
         rc = compile_nir_ngg_vs(&comp_info, vs_nir,
                                 opts ? opts->vtx_desc : nullptr,
                                 opts ? opts->capture_disasm : false,
                                 func_name, out_vs, num_verts_per_prim,
-                                &vs_output_names);
+                                &vs_output_names,
+                                patch_type, patch_cp);
         if (rc == 0) {
             out_vs->num_inline_samplers = static_cast<uint32_t>(inline_samplers.size());
             for (uint32_t i = 0u; i < out_vs->num_inline_samplers; ++i) {
@@ -4032,7 +4798,8 @@ extern "C" int phx_compile_metallib_fragment_v6(const uint8_t *mtlb,
                             opts ? opts->vs_param_names : nullptr,
                             &ps_input_names,
                             opts ? opts->dual_src_blend : false,
-                            opts ? opts->a8_mrt_mask : 0u);
+                            opts ? opts->a8_mrt_mask : 0u,
+                            opts ? opts->vs_param_prim_mask : 0u);
         if (rc == 0) {
             out_ps->num_inline_samplers = static_cast<uint32_t>(inline_samplers.size());
             for (uint32_t i = 0u; i < out_ps->num_inline_samplers; ++i) {

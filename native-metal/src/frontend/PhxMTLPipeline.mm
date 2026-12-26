@@ -51,6 +51,8 @@ MTLFunctionType phx_stage_from_air(nm::air::AirStage stage)
     case nm::air::AirStage::Fragment: return MTLFunctionTypeFragment;
     case nm::air::AirStage::Compute:  return MTLFunctionTypeKernel;
     case nm::air::AirStage::Visible:  return MTLFunctionTypeVisible;
+    case nm::air::AirStage::Mesh:     return MTLFunctionTypeMesh;
+    case nm::air::AirStage::Object:   return MTLFunctionTypeObject;
     default:                          return MTLFunctionTypeKernel;
     }
 }
@@ -330,9 +332,11 @@ bool phx_build_vertex_input_desc(MTLVertexDescriptor *vd,
         }
         phx_vertex_step_t step = PHX_VTX_STEP_PER_VERTEX;
         switch (lay.stepFunction) {
-        case MTLVertexStepFunctionConstant:    step = PHX_VTX_STEP_CONSTANT; break;
-        case MTLVertexStepFunctionPerVertex:   step = PHX_VTX_STEP_PER_VERTEX; break;
-        case MTLVertexStepFunctionPerInstance: step = PHX_VTX_STEP_PER_INSTANCE; break;
+        case MTLVertexStepFunctionConstant:              step = PHX_VTX_STEP_CONSTANT; break;
+        case MTLVertexStepFunctionPerVertex:             step = PHX_VTX_STEP_PER_VERTEX; break;
+        case MTLVertexStepFunctionPerInstance:           step = PHX_VTX_STEP_PER_INSTANCE; break;
+        case MTLVertexStepFunctionPerPatch:              step = PHX_VTX_STEP_PER_PATCH; break;
+        case MTLVertexStepFunctionPerPatchControlPoint:  step = PHX_VTX_STEP_PER_PATCH_CONTROL_POINT; break;
         default:
             if (err) {
                 *err = phx_mtl_make_error(@"Render pipeline: unsupported MTLVertexStepFunction", 319);
@@ -1074,6 +1078,13 @@ static MTLDataType phx_mtl_datatype_from_air_name(const std::string &tn,
         { "long",     MTLDataTypeLong     }, { "ulong",    MTLDataTypeULong    },
         { "bfloat",   MTLDataTypeBFloat   }, { "bfloat2",  MTLDataTypeBFloat2  },
         { "bfloat3",  MTLDataTypeBFloat3  }, { "bfloat4",  MTLDataTypeBFloat4  },
+        { "command_buffer",                   MTLDataTypeIndirectCommandBuffer          },
+        { "render_pipeline_state",            MTLDataTypeRenderPipeline                 },
+        { "compute_pipeline_state",           MTLDataTypeComputePipeline                },
+        { "visible_function_table",           MTLDataTypeVisibleFunctionTable           },
+        { "intersection_function_table",      MTLDataTypeIntersectionFunctionTable      },
+        { "primitive_acceleration_structure", MTLDataTypePrimitiveAccelerationStructure },
+        { "instance_acceleration_structure",  MTLDataTypeInstanceAccelerationStructure  },
     };
     for (const auto &e : kTable) {
         if (norm == e.name) {
@@ -1490,6 +1501,7 @@ static PhxMTLStructType *phx_build_struct_type_from_md(const nm::air::AirModule 
 
 @implementation PhxMTLType
 - (MTLDataType)dataType { return _dataType; }
+- (NSString *)typeName { return _typeName ?: @""; }
 @end
 
 @implementation PhxMTLVertexAttribute
@@ -1583,6 +1595,27 @@ static PhxMTLStructType *phx_build_struct_type_from_md(const nm::air::AirModule 
 - (NSUInteger)threadgroupMemoryDataSize { return _tgSize; }
 - (NSUInteger)imageblockDataSize { return _imageblockDataSize; }
 - (MTLDataType)imageblockDataType { return _imageblockDataType; }
+- (id)dataTypeDescription
+{
+    if (_dataTypeDescription) {
+        return _dataTypeDescription;
+    }
+    if (_bufStruct) {
+        return _bufStruct;
+    }
+    if (_bufPtr) {
+        return _bufPtr;
+    }
+    PhxMTLType *t = [[PhxMTLType alloc] init];
+    t->_dataType = (_type == MTLBindingTypeTexture)
+                       ? MTLDataTypeTexture
+                       : (_type == MTLBindingTypeSampler ? MTLDataTypeSampler : _bufDataType);
+    return t;
+}
+- (MTLDataType)dataType
+{
+    return _dataTypeDescription ? _dataTypeDescription->_dataType : _bufDataType;
+}
 - (NSString *)description
 {
     return [NSString stringWithFormat:@"<PhxMTLArgument %@ type=%lu idx=%lu size=%lu>",
@@ -2059,6 +2092,367 @@ PhxMTLFunction *phx_resolve_gl_function(PhxMTLDevice *device,
     }
 }
 
+static MTLDataType phx_stitch_scalar_datatype(const std::string &tag)
+{
+    if (tag == "air.float_type")  return MTLDataTypeFloat;
+    if (tag == "air.half_type")   return MTLDataTypeHalf;
+    if (tag == "air.bfloat_type") return MTLDataTypeBFloat;
+    if (tag == "air.int_type")    return MTLDataTypeInt;
+    if (tag == "air.uint_type")   return MTLDataTypeUInt;
+    if (tag == "air.short_type")  return MTLDataTypeShort;
+    if (tag == "air.ushort_type") return MTLDataTypeUShort;
+    if (tag == "air.char_type")   return MTLDataTypeChar;
+    if (tag == "air.uchar_type")  return MTLDataTypeUChar;
+    if (tag == "air.bool_type")   return MTLDataTypeBool;
+    if (tag == "air.long_type")   return MTLDataTypeLong;
+    if (tag == "air.ulong_type")  return MTLDataTypeULong;
+    return MTLDataTypeNone;
+}
+
+static MTLDataType phx_stitch_vector_datatype(MTLDataType base, uint64_t count)
+{
+    if (count < 2u || count > 4u) {
+        return base;
+    }
+    switch (base) {
+    case MTLDataTypeFloat:
+    case MTLDataTypeHalf:
+    case MTLDataTypeBFloat:
+    case MTLDataTypeInt:
+    case MTLDataTypeUInt:
+    case MTLDataTypeShort:
+    case MTLDataTypeUShort:
+    case MTLDataTypeChar:
+    case MTLDataTypeUChar:
+    case MTLDataTypeBool:
+    case MTLDataTypeLong:
+    case MTLDataTypeULong:
+        return static_cast<MTLDataType>(static_cast<NSUInteger>(base) + (count - 1u));
+    default:
+        return base;
+    }
+}
+
+static MTLDataType phx_stitch_matrix_datatype(MTLDataType base, uint64_t cols, uint64_t rows)
+{
+    if (cols < 2u || cols > 4u || rows < 2u || rows > 4u) {
+        return MTLDataTypeNone;
+    }
+    const NSUInteger idx = static_cast<NSUInteger>((cols - 2u) * 3u + (rows - 2u));
+    if (base == MTLDataTypeFloat) {
+        return static_cast<MTLDataType>(static_cast<NSUInteger>(MTLDataTypeFloat2x2) + idx);
+    }
+    if (base == MTLDataTypeHalf) {
+        return static_cast<MTLDataType>(static_cast<NSUInteger>(MTLDataTypeHalf2x2) + idx);
+    }
+    return MTLDataTypeNone;
+}
+
+static PhxMTLType *phx_parse_stitch_type_node(const nm::air::AirModule &mod,
+                                              uint32_t typeMdId,
+                                              int depth)
+{
+    if (depth > 12) {
+        return nil;
+    }
+    const nm::air::AirMetadata *node = phx_get_md(mod, typeMdId);
+    if (!node || node->kind != nm::air::MdKind::Node || node->operands.empty()) {
+        return nil;
+    }
+    std::string tag;
+    if (!phx_md_str(mod, node->operands[0], tag)) {
+        return nil;
+    }
+    if (tag == "air.stitching_type") {
+        return (node->operands.size() >= 2u)
+                   ? phx_parse_stitch_type_node(mod, node->operands[1], depth + 1)
+                   : nil;
+    }
+
+    const MTLDataType scalarDt = phx_stitch_scalar_datatype(tag);
+    if (scalarDt != MTLDataTypeNone) {
+        PhxMTLType *t = [[PhxMTLType alloc] init];
+        t->_dataType = scalarDt;
+        return t;
+    }
+
+    if (tag == "air.void_type") {
+        PhxMTLType *t = [[PhxMTLType alloc] init];
+        t->_dataType = MTLDataTypeNone;
+        return t;
+    }
+
+    if (tag == "air.vector_type" && node->operands.size() >= 6u) {
+        PhxMTLType *elem = phx_parse_stitch_type_node(mod, node->operands[4], depth + 1);
+        uint64_t count = 0u;
+        if (elem && phx_md_uint(mod, node->operands[5], count)) {
+            PhxMTLType *t = [[PhxMTLType alloc] init];
+            t->_dataType = phx_stitch_vector_datatype(elem->_dataType, count);
+            return t;
+        }
+        return nil;
+    }
+
+    if (tag == "air.matrix_type" && node->operands.size() >= 7u) {
+        PhxMTLType *elem = phx_parse_stitch_type_node(mod, node->operands[4], depth + 1);
+        uint64_t cols = 0u, rows = 0u;
+        if (elem && phx_md_uint(mod, node->operands[5], cols) &&
+            phx_md_uint(mod, node->operands[6], rows)) {
+            PhxMTLType *t = [[PhxMTLType alloc] init];
+            t->_dataType = phx_stitch_matrix_datatype(elem->_dataType, cols, rows);
+            return t;
+        }
+        return nil;
+    }
+
+    if (tag == "air.struct_type") {
+        PhxMTLStructType *st = [[PhxMTLStructType alloc] init];
+        st->_dataType = MTLDataTypeStruct;
+        std::string sname;
+        if (node->operands.size() >= 5u && phx_md_str(mod, node->operands[4], sname)) {
+            st->_typeName = [NSString stringWithUTF8String:sname.c_str()];
+        }
+        NSMutableArray<PhxMTLStructMember *> *members = [NSMutableArray array];
+        if (node->operands.size() >= 6u) {
+            const nm::air::AirMetadata *fieldsMd = phx_get_md(mod, node->operands[5]);
+            if (fieldsMd && fieldsMd->kind == nm::air::MdKind::Node) {
+                for (uint32_t fId : fieldsMd->operands) {
+                    const nm::air::AirMetadata *fmd = phx_get_md(mod, fId);
+                    if (!fmd || fmd->kind != nm::air::MdKind::Node || fmd->operands.size() < 5u) {
+                        continue;
+                    }
+                    std::string ftag;
+                    if (!phx_md_str(mod, fmd->operands[0], ftag) || ftag != "air.record_field") {
+                        continue;
+                    }
+                    uint64_t foff = 0u;
+                    (void)phx_md_uint(mod, fmd->operands[1], foff);
+                    PhxMTLType *ft = phx_parse_stitch_type_node(mod, fmd->operands[3], depth + 1);
+                    std::string fname;
+                    (void)phx_md_str(mod, fmd->operands[4], fname);
+
+                    PhxMTLStructMember *mem = [[PhxMTLStructMember alloc] init];
+                    mem->_name = (!fname.empty() ? [NSString stringWithUTF8String:fname.c_str()] : nil) ?: @"";
+                    mem->_offset = static_cast<NSUInteger>(foff);
+                    mem->_dataType = ft ? ft->_dataType : MTLDataTypeNone;
+                    if ([ft isKindOfClass:[PhxMTLStructType class]]) {
+                        mem->_structType = static_cast<PhxMTLStructType *>(ft);
+                    } else if ([ft isKindOfClass:[PhxMTLArrayType class]]) {
+                        mem->_arrayType = static_cast<PhxMTLArrayType *>(ft);
+                    } else if ([ft isKindOfClass:[PhxMTLTextureReferenceType class]]) {
+                        mem->_texRefType = static_cast<PhxMTLTextureReferenceType *>(ft);
+                    } else if ([ft isKindOfClass:[PhxMTLPointerType class]]) {
+                        mem->_ptrType = static_cast<PhxMTLPointerType *>(ft);
+                    }
+                    [members addObject:mem];
+                }
+            }
+        }
+        st->_members = [members copy];
+        return st;
+    }
+
+    if ((tag == "air.array_of_type" || tag == "air.array_type") && node->operands.size() >= 6u) {
+        PhxMTLType *elem = phx_parse_stitch_type_node(mod, node->operands[4], depth + 1);
+        uint64_t totalSz = 0u, count = 0u;
+        (void)phx_md_uint(mod, node->operands[1], totalSz);
+        (void)phx_md_uint(mod, node->operands[5], count);
+        PhxMTLArrayType *arr = [[PhxMTLArrayType alloc] init];
+        arr->_dataType = MTLDataTypeArray;
+        arr->_elem = elem ? elem->_dataType : MTLDataTypeNone;
+        arr->_len = static_cast<NSUInteger>(count);
+        arr->_stride = (count > 0u) ? static_cast<NSUInteger>(totalSz / count) : 0u;
+        if ([elem isKindOfClass:[PhxMTLStructType class]]) {
+            arr->_elemStruct = static_cast<PhxMTLStructType *>(elem);
+        } else if ([elem isKindOfClass:[PhxMTLArrayType class]]) {
+            arr->_elemArray = static_cast<PhxMTLArrayType *>(elem);
+        } else if ([elem isKindOfClass:[PhxMTLTextureReferenceType class]]) {
+            arr->_elemTexRef = static_cast<PhxMTLTextureReferenceType *>(elem);
+        } else if ([elem isKindOfClass:[PhxMTLPointerType class]]) {
+            arr->_elemPtr = elem;
+        }
+        return arr;
+    }
+
+    if (tag.rfind("air.texture_", 0) == 0 || tag.rfind("air.depth_", 0) == 0) {
+        PhxMTLTextureReferenceType *tr = [[PhxMTLTextureReferenceType alloc] init];
+        tr->_dataType = MTLDataTypeTexture;
+        tr->_depth = (tag.find("depth") != std::string::npos) ? YES : NO;
+        const bool isArr = (tag.find("array") != std::string::npos);
+        if (tag.find("buffer") != std::string::npos) {
+            tr->_texType = MTLTextureTypeTextureBuffer;
+        } else if (tag.find("2d_ms") != std::string::npos) {
+            tr->_texType = isArr ? MTLTextureType2DMultisampleArray : MTLTextureType2DMultisample;
+        } else if (tag.find("cube") != std::string::npos) {
+            tr->_texType = isArr ? MTLTextureTypeCubeArray : MTLTextureTypeCube;
+        } else if (tag.find("3d") != std::string::npos) {
+            tr->_texType = MTLTextureType3D;
+        } else if (tag.find("1d") != std::string::npos) {
+            tr->_texType = isArr ? MTLTextureType1DArray : MTLTextureType1D;
+        } else {
+            tr->_texType = isArr ? MTLTextureType2DArray : MTLTextureType2D;
+        }
+        PhxMTLType *elem = (node->operands.size() >= 5u)
+                               ? phx_parse_stitch_type_node(mod, node->operands[4], depth + 1)
+                               : nil;
+        tr->_texDataType = elem ? elem->_dataType : MTLDataTypeFloat;
+        std::string accStr;
+        if (node->operands.size() >= 6u && phx_md_str(mod, node->operands[5], accStr)) {
+            if (accStr == "write") tr->_access = MTLBindingAccessWriteOnly;
+            else if (accStr == "read_write") tr->_access = MTLBindingAccessReadWrite;
+            else tr->_access = MTLBindingAccessReadOnly;
+        } else {
+            tr->_access = MTLBindingAccessReadOnly;
+        }
+        return tr;
+    }
+
+    if (tag == "air.sampler_type") {
+        PhxMTLType *t = [[PhxMTLType alloc] init];
+        t->_dataType = MTLDataTypeSampler;
+        return t;
+    }
+
+    if (tag == "air.pointer_type" ||
+        tag == "air.lvalue_reference_type" ||
+        tag == "air.rvalue_reference_type") {
+        PhxMTLType *ptee = (node->operands.size() >= 5u)
+                               ? phx_parse_stitch_type_node(mod, node->operands[4], depth + 1)
+                               : nil;
+        PhxMTLPointerType *pt = [[PhxMTLPointerType alloc] init];
+        pt->_dataType = MTLDataTypePointer;
+        pt->_elem = ptee ? ptee->_dataType : MTLDataTypeNone;
+        pt->_access = MTLBindingAccessReadOnly;
+        if ([ptee isKindOfClass:[PhxMTLStructType class]]) {
+            pt->_elemStruct = static_cast<PhxMTLStructType *>(ptee);
+        } else if ([ptee isKindOfClass:[PhxMTLArrayType class]]) {
+            pt->_elemArray = static_cast<PhxMTLArrayType *>(ptee);
+        }
+        return pt;
+    }
+
+    return nil;
+}
+
+static bool phx_parse_stitching_reflection(const nm::air::AirModule &mod,
+                                           const std::string &fnName,
+                                           const std::string &fnBase,
+                                           PhxMTLType *__strong *outReturnType,
+                                           NSMutableArray<PhxMTLArgument *> *outArgs)
+{
+    auto it = mod.named_metadata.find("air.visible");
+    if (it == mod.named_metadata.end() || it->second.empty()) {
+        return false;
+    }
+
+    const nm::air::AirMetadata *matchedVis = nullptr;
+    for (uint32_t nid : it->second) {
+        const nm::air::AirMetadata *vis = phx_get_md(mod, nid);
+        if (!vis || vis->kind != nm::air::MdKind::Node || vis->operands.empty()) {
+            continue;
+        }
+        const nm::air::AirMetadata *fnMd = phx_get_md(mod, vis->operands[0]);
+        if (!fnMd || fnMd->kind != nm::air::MdKind::Value) {
+            continue;
+        }
+        const nm::air::AirFunction *f = mod.lookup_function(fnMd->val_id);
+        if (!f) {
+            continue;
+        }
+        if (f->name == fnName ||
+            (!fnBase.empty() && nm::air::extract_itanium_base_name(f->name) == fnBase)) {
+            matchedVis = vis;
+            break;
+        }
+    }
+    if (!matchedVis && it->second.size() == 1u) {
+        matchedVis = phx_get_md(mod, it->second[0]);
+    }
+    if (!matchedVis || matchedVis->kind != nm::air::MdKind::Node) {
+        return false;
+    }
+
+    const nm::air::AirMetadata *si = nullptr;
+    for (size_t opi = 1u; opi < matchedVis->operands.size(); ++opi) {
+        const nm::air::AirMetadata *cand = phx_get_md(mod, matchedVis->operands[opi]);
+        std::string tag;
+        if (cand && cand->kind == nm::air::MdKind::Node && !cand->operands.empty() &&
+            phx_md_str(mod, cand->operands[0], tag) && tag == "air.stitching_info") {
+            si = cand;
+            break;
+        }
+    }
+
+    bool parsedAny = false;
+    if (si && si->operands.size() >= 2u) {
+        PhxMTLType *retType = phx_parse_stitch_type_node(mod, si->operands[1], 0);
+        if (retType && outReturnType) {
+            *outReturnType = retType;
+            parsedAny = true;
+        }
+        uint32_t argIdx = 0u;
+        for (size_t k = 2u; k < si->operands.size(); ++k) {
+            const nm::air::AirMetadata *argMd = phx_get_md(mod, si->operands[k]);
+            if (!argMd || argMd->kind != nm::air::MdKind::Node || argMd->operands.size() < 2u) {
+                continue;
+            }
+            std::string atag;
+            if (!phx_md_str(mod, argMd->operands[0], atag) || atag != "air.stitching_argument") {
+                continue;
+            }
+            PhxMTLType *dtDesc = phx_parse_stitch_type_node(mod, argMd->operands[1], 0);
+            std::string aname;
+            if (argMd->operands.size() >= 3u) {
+                (void)phx_md_str(mod, argMd->operands[2], aname);
+            }
+            PhxMTLArgument *a = [[PhxMTLArgument alloc] init];
+            NSString *fb = [NSString stringWithFormat:@"arg%u", argIdx];
+            a->_name = (!aname.empty() ? [NSString stringWithUTF8String:aname.c_str()] : nil) ?: fb;
+            a->_index = argIdx++;
+            a->_type = (dtDesc && dtDesc->_dataType == MTLDataTypeStruct) ? 29u : 18u;
+            a->_access = MTLBindingAccessReadOnly;
+            a->_active = NO;
+            a->_arrayLength = 1u;
+            a->_dataTypeDescription = dtDesc;
+            a->_bufDataType = dtDesc ? dtDesc->_dataType : MTLDataTypeNone;
+            if ([dtDesc isKindOfClass:[PhxMTLStructType class]]) {
+                a->_bufStruct = static_cast<PhxMTLStructType *>(dtDesc);
+            }
+            if (outArgs) {
+                [outArgs addObject:a];
+            }
+            parsedAny = true;
+        }
+    }
+
+    /* Fallback return type from air.visible outputs if stitching_info had none. */
+    if (outReturnType && !(*outReturnType) && matchedVis->operands.size() >= 2u) {
+        const nm::air::AirMetadata *outs = phx_get_md(mod, matchedVis->operands[1]);
+        if (outs && outs->kind == nm::air::MdKind::Node) {
+            for (uint32_t oid : outs->operands) {
+                const nm::air::AirMetadata *omd = phx_get_md(mod, oid);
+                if (!omd || omd->kind != nm::air::MdKind::Node) continue;
+                for (size_t j = 0u; j + 1u < omd->operands.size(); ++j) {
+                    std::string k, tn;
+                    if (phx_md_str(mod, omd->operands[j], k) && k == "air.arg_type_name" &&
+                        phx_md_str(mod, omd->operands[j + 1u], tn)) {
+                        MTLDataType dt = phx_mtl_datatype_from_air_name(tn, MTLDataTypeNone);
+                        if (dt != MTLDataTypeNone) {
+                            PhxMTLType *rt = [[PhxMTLType alloc] init];
+                            rt->_dataType = dt;
+                            *outReturnType = rt;
+                            parsedAny = true;
+                            break;
+                        }
+                    }
+                }
+                if (*outReturnType) break;
+            }
+        }
+    }
+    return parsedAny;
+}
+
 - (void)phxEnsureReflectionParsed
 {
     @synchronized(self) {
@@ -2066,6 +2460,7 @@ PhxMTLFunction *phx_resolve_gl_function(PhxMTLDevice *device,
             return;
         }
         _reflParsed = YES;
+        _returnType = nil;
         _vertexAttributes = @[];
         _arguments = @[];
         _funcConstantsDict = @{};
@@ -2111,6 +2506,21 @@ PhxMTLFunction *phx_resolve_gl_function(PhxMTLDevice *device,
             if (!matchedFn || !matchedFn->has_bitcode ||
                 !matchedFn->bitcode_ptr || matchedFn->bitcode_size == 0u) {
                 return;
+            }
+
+            {
+                CC_SHA256_CTX sha;
+                CC_SHA256_Init(&sha);
+                CC_SHA256_Update(&sha, matchedFn->name.data(),
+                                 static_cast<CC_LONG>(matchedFn->name.size()));
+                CC_SHA256_Update(&sha, matchedFn->bitcode_ptr,
+                                 static_cast<CC_LONG>(matchedFn->bitcode_size));
+                if (_funcConstPayload && _funcConstPayload.length > 0u) {
+                    CC_SHA256_Update(&sha, _funcConstPayload.bytes,
+                                     static_cast<CC_LONG>(_funcConstPayload.length));
+                }
+                CC_SHA256_Final(_bitCodeHash.key, &sha);
+                _bitCodeHashValid = YES;
             }
 
             nm::air::AirModule mod;
@@ -2335,6 +2745,20 @@ PhxMTLFunction *phx_resolve_gl_function(PhxMTLDevice *device,
                      : (a->_index > b->_index) ? NSOrderedDescending : NSOrderedSame;
             }];
 
+            if (_functionType == MTLFunctionTypeVisible || epResolved.stage == nm::air::AirStage::Visible) {
+                PhxMTLType *stitchRet = nil;
+                NSMutableArray<PhxMTLArgument *> *stitchArgs = [NSMutableArray array];
+                if (phx_parse_stitching_reflection(mod, matchedFn->name, targetBase,
+                                                   &stitchRet, stitchArgs)) {
+                    if (stitchRet) {
+                        _returnType = stitchRet;
+                    }
+                    if (args.count == 0u && stitchArgs.count > 0u) {
+                        args = stitchArgs;
+                    }
+                }
+            }
+
             _vertexAttributes = [vAttrs copy];
             _arguments = [args copy];
         } catch (...) {
@@ -2347,6 +2771,56 @@ PhxMTLFunction *phx_resolve_gl_function(PhxMTLDevice *device,
 {
     [self phxEnsureReflectionParsed];
     return _arguments ?: @[];
+}
+
+- (id)returnType
+{
+    [self phxEnsureReflectionParsed];
+    return _returnType;
+}
+
+- (NSArray *)arguments
+{
+    [self phxEnsureReflectionParsed];
+    return _arguments ?: @[];
+}
+
+- (const PhxMTLBitCodeHash *)bitCodeHash
+{
+    [self phxEnsureReflectionParsed];
+    @synchronized(self) {
+        if (!_bitCodeHashValid) {
+            CC_SHA256_CTX sha;
+            CC_SHA256_Init(&sha);
+            if (_name) {
+                const char *u = _name.UTF8String;
+                if (u) {
+                    CC_SHA256_Update(&sha, u, static_cast<CC_LONG>(strlen(u)));
+                }
+            }
+            if (_library && _library->_mtlbData && _library->_mtlbData.length > 0u) {
+                CC_SHA256_Update(&sha, _library->_mtlbData.bytes,
+                                 static_cast<CC_LONG>(_library->_mtlbData.length));
+            }
+            if (_funcConstPayload && _funcConstPayload.length > 0u) {
+                CC_SHA256_Update(&sha, _funcConstPayload.bytes,
+                                 static_cast<CC_LONG>(_funcConstPayload.length));
+            }
+            CC_SHA256_Final(_bitCodeHash.key, &sha);
+            _bitCodeHashValid = YES;
+        }
+        return &_bitCodeHash;
+    }
+}
+
+- (NSArray<id<MTLLibrary>> *)importedLibraries
+{
+    return @[];
+}
+
+- (NSArray *)importedSymbols
+{
+    return @[];
 }
 
 - (MTLPatchType)patchType { return MTLPatchTypeNone; }
@@ -2903,8 +3377,11 @@ static void phx_argenc_collect_struct(PhxMTLStructType *st,
 - (void)setIndirectCommandBuffer:(nullable id<MTLIndirectCommandBuffer>)indirectCommandBuffer
                          atIndex:(NSUInteger)index
 {
-    (void)indirectCommandBuffer;
-    [self phxWriteU64:0ull atIndex:index];
+    uint64_t rid = 0ull;
+    if (indirectCommandBuffer) {
+        rid = [indirectCommandBuffer gpuResourceID]._impl;
+    }
+    [self phxWriteU64:rid atIndex:index];
 }
 
 - (void)setIndirectCommandBuffers:(const id<MTLIndirectCommandBuffer> __nullable [__nonnull])buffers
@@ -2919,8 +3396,11 @@ static void phx_argenc_collect_struct(PhxMTLStructType *st,
 - (void)setAccelerationStructure:(nullable id<MTLAccelerationStructure>)accelerationStructure
                          atIndex:(NSUInteger)index
 {
-    (void)accelerationStructure;
-    [self phxWriteU64:0ull atIndex:index];
+    uint64_t rid = 0ull;
+    if (accelerationStructure) {
+        rid = [accelerationStructure gpuResourceID]._impl;
+    }
+    [self phxWriteU64:rid atIndex:index];
 }
 
 - (nullable id<MTLArgumentEncoder>)newArgumentEncoderForBufferAtIndex:(NSUInteger)index
@@ -2954,8 +3434,11 @@ static void phx_argenc_collect_struct(PhxMTLStructType *st,
 - (void)setIntersectionFunctionTable:(nullable id<MTLIntersectionFunctionTable>)intersectionFunctionTable
                              atIndex:(NSUInteger)index
 {
-    (void)intersectionFunctionTable;
-    [self phxWriteU64:0ull atIndex:index];
+    uint64_t rid = 0ull;
+    if (intersectionFunctionTable) {
+        rid = [intersectionFunctionTable gpuResourceID]._impl;
+    }
+    [self phxWriteU64:rid atIndex:index];
 }
 
 - (void)setIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __nullable [__nonnull])intersectionFunctionTables
@@ -3519,6 +4002,7 @@ static BOOL phx_compile_compute_variant(PhxMTLDevice *device,
     _primaryWG[0] = preX;
     _primaryWG[1] = preY;
     _primaryWG[2] = preZ;
+    _gpuHandle = [_device phxRegisterGpuHandleForObject:self];
     return self;
 }
 
@@ -3590,6 +4074,10 @@ static BOOL phx_compile_compute_variant(PhxMTLDevice *device,
 
 - (void)dealloc
 {
+    if (_device && _gpuHandle != 0ull) {
+        [_device phxUnregisterGpuHandle:_gpuHandle];
+        _gpuHandle = 0ull;
+    }
     [_wgVariants removeAllObjects];
     _wgVariants = nil;
     phx_free_isa_for_device(_device, &_isaAlloc, _isaTimeoutGen);
@@ -3621,7 +4109,7 @@ static BOOL phx_compile_compute_variant(PhxMTLDevice *device,
     return static_cast<NSUInteger>(_compiled.lds_bytes);
 }
 
-- (BOOL)supportIndirectCommandBuffers { return NO; }
+- (BOOL)supportIndirectCommandBuffers { return YES; }
 
 - (NSUInteger)allocatedSize
 {
@@ -3644,11 +4132,96 @@ static BOOL phx_compile_compute_variant(PhxMTLDevice *device,
 }
 
 - (MTLComputePipelineReflection *)reflection { return nil; }
-- (MTLResourceID)gpuResourceID { return MTLResourceID{ static_cast<uint64_t>(reinterpret_cast<uintptr_t>(self)) }; }
+- (MTLResourceID)gpuResourceID { return MTLResourceID{ _gpuHandle }; }
 - (MTLShaderValidation)shaderValidation { return MTLShaderValidationDisabled; }
 - (MTLSize)requiredThreadsPerThreadgroup { return MTLSizeMake(0u, 0u, 0u); }
 
+- (nullable id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function
+{
+    if (!function) return nil;
+    return [[PhxMTLFunctionHandle alloc] initWithDevice:_device
+                                                   name:function.name
+                                           functionType:function.functionType
+                                                  index:0u];
+}
+
+- (nullable id<MTLIntersectionFunctionTable>)newIntersectionFunctionTableWithDescriptor:(MTLIntersectionFunctionTableDescriptor *)descriptor
+{
+    return [[PhxMTLIntersectionFunctionTable alloc] initWithDevice:_device descriptor:descriptor];
+}
+
 @end
+
+/* M9D: Compile an Apple AIR [[object]] shader variant for a given workgroup size. */
+static BOOL phx_compile_object_variant(PhxMTLDevice *device,
+                                       PhxMTLFunction *fn,
+                                       NSArray<PhxMTLFunction *> *linkedFns,
+                                       NSArray<NSData *> *extraMtlbs,
+                                       uint32_t wgx,
+                                       uint32_t wgy,
+                                       uint32_t wgz,
+                                       phx_compiled_shader_t *outCompiled,
+                                       phx_slab_alloc_t *outIsaAlloc,
+                                       uint64_t *outTimeoutGen,
+                                       NSError *__autoreleasing *err)
+{
+    if (!device || !device->_dev || !device->_compiler || !fn ||
+        !fn->_library || !fn->_library->_mtlbData || !fn->_name) {
+        if (err) *err = phx_mtl_make_error(@"Object shader: invalid device or function", 340);
+        return NO;
+    }
+    std::vector<phx_func_const_t> funcConsts;
+    phx_collect_func_consts(fn, funcConsts);
+    PhxLinkedFuncPack linkPack;
+    linkPack.populate(linkedFns);
+    std::vector<const uint8_t *> extraPtrs;
+    std::vector<size_t> extraLens;
+    phx_collect_extra_mtlbs(extraMtlbs, extraPtrs, extraLens);
+
+    phx_compile_opts_t opts{};
+    opts.allow_fp16 = true;
+    opts.capture_disasm = false;
+    opts.capture_nir = false;
+    opts.bypass_cache = false;
+    opts.workgroup_size[0] = wgx;
+    opts.workgroup_size[1] = wgy;
+    opts.workgroup_size[2] = wgz;
+    opts.func_consts = funcConsts.empty() ? nullptr : funcConsts.data();
+    opts.num_func_consts = funcConsts.size();
+    opts.linked_funcs = linkPack.ptrs.empty() ? nullptr : linkPack.ptrs.data();
+    opts.num_linked_funcs = linkPack.ptrs.size();
+
+    const uint8_t *mtlbBytes = static_cast<const uint8_t *>(fn->_library->_mtlbData.bytes);
+    const size_t mtlbLen = fn->_library->_mtlbData.length;
+    const char *fnUtf8 = fn->_name.UTF8String;
+    if (!mtlbBytes || mtlbLen == 0u || !fnUtf8) {
+        if (err) *err = phx_mtl_make_error(@"Object shader: invalid library payload", 341);
+        return NO;
+    }
+    const int rc = phx_compile_metallib_object(device->_compiler,
+                                               mtlbBytes, mtlbLen, fnUtf8, &opts,
+                                               extraPtrs.empty() ? nullptr : extraPtrs.data(),
+                                               extraLens.empty() ? nullptr : extraLens.data(),
+                                               static_cast<uint32_t>(extraPtrs.size()),
+                                               outCompiled);
+    if (rc != 0 || !outCompiled->code || outCompiled->code_dw == 0u) {
+        if (err) {
+            NSString *msg = (outCompiled->error_msg[0] != '\0')
+                                ? [NSString stringWithUTF8String:outCompiled->error_msg]
+                                : [NSString stringWithFormat:@"Object shader compile failed (rc=%d)", rc];
+            *err = phx_mtl_make_error(msg, 342);
+        }
+        phx_compiled_shader_free(outCompiled);
+        return NO;
+    }
+    if (!phx_alloc_isa_for_device(device, outCompiled->code, outCompiled->code_dw,
+                                  @"Mesh pipeline Object", 343, 344,
+                                  outIsaAlloc, outTimeoutGen, err)) {
+        phx_compiled_shader_free(outCompiled);
+        return NO;
+    }
+    return YES;
+}
 
 /* ==========================================================================
  * PhxVsTopologyVariant
@@ -3882,6 +4455,14 @@ static BOOL phx_compile_compute_variant(PhxMTLDevice *device,
     _rasterizationEnabled = desc.isRasterizationEnabled ? YES : NO;
     _alphaToCoverageEnabled = desc.isAlphaToCoverageEnabled ? YES : NO;
     _dualSrcBlend = dualSrcBlend ? YES : NO;
+    _tessPartitionMode = desc.tessellationPartitionMode;
+    _maxTessellationFactor = desc.maxTessellationFactor ? desc.maxTessellationFactor : 16u;
+    if (_maxTessellationFactor > 64u) _maxTessellationFactor = 64u;
+    _tessFactorScaleEnabled = desc.isTessellationFactorScaleEnabled ? YES : NO;
+    _tessFactorFormat = desc.tessellationFactorFormat;
+    _tessControlPointIndexType = desc.tessellationControlPointIndexType;
+    _tessFactorStepFunction = desc.tessellationFactorStepFunction;
+    _tessOutputWindingOrder = desc.tessellationOutputWindingOrder;
     _vsExtraMtlbs = phx_collect_dynlib_mtlbs(desc.vertexPreloadedLibraries);
     _vsLinkedFns = phx_extract_linked_fns(desc.vertexLinkedFunctions);
     NSArray<NSData *> *psExtraMtlbs = phx_collect_dynlib_mtlbs(desc.fragmentPreloadedLibraries);
@@ -3997,6 +4578,7 @@ static BOOL phx_compile_compute_variant(PhxMTLDevice *device,
         return nil;
     }
 
+    _gpuHandle = [_device phxRegisterGpuHandleForObject:self];
     return self;
 }
 
@@ -4107,12 +4689,452 @@ static BOOL phx_compile_compute_variant(PhxMTLDevice *device,
     }
 }
 
+- (instancetype)initWithDevice:(PhxMTLDevice *)device
+                meshDescriptor:(MTLMeshRenderPipelineDescriptor *)desc
+                         error:(NSError *__autoreleasing *)err
+{
+    if (err) *err = nil;
+    self = [super init];
+    if (!self) return nil;
+
+    if (!device || !device->_dev || !desc) {
+        if (err) *err = phx_mtl_make_error(@"Mesh render pipeline: invalid device or descriptor", 350);
+        return nil;
+    }
+    desc = [desc copy];
+
+    const NSUInteger rawSamples = desc.rasterSampleCount ? desc.rasterSampleCount : 1u;
+    if (rawSamples != 1u && rawSamples != 2u && rawSamples != 4u && rawSamples != 8u) {
+        if (err) {
+            *err = phx_mtl_make_error(
+                [NSString stringWithFormat:@"Mesh render pipeline: unsupported rasterSampleCount=%lu",
+                                           static_cast<unsigned long>(rawSamples)],
+                351);
+        }
+        return nil;
+    }
+
+    if (!desc.meshFunction) {
+        if (err) *err = phx_mtl_make_error(@"Mesh render pipeline: missing meshFunction", 352);
+        return nil;
+    }
+    PhxMTLFunction *meshFn = phx_resolve_gl_function(device, desc.meshFunction, err);
+    if (!meshFn || !meshFn->_library || !meshFn->_library->_mtlbData || !meshFn->_name) {
+        if (err && !*err) *err = phx_mtl_make_error(@"Mesh render pipeline: invalid meshFunction", 352);
+        return nil;
+    }
+
+    PhxMTLFunction *objFn = nil;
+    if (desc.objectFunction) {
+        objFn = phx_resolve_gl_function(device, desc.objectFunction, err);
+        if (!objFn || !objFn->_library || !objFn->_library->_mtlbData || !objFn->_name) {
+            if (err && !*err) *err = phx_mtl_make_error(@"Mesh render pipeline: invalid objectFunction", 353);
+            return nil;
+        }
+    }
+
+    const bool useNullPs = (desc.fragmentFunction == nil);
+    PhxMTLFunction *psFn = useNullPs ? nil : phx_resolve_gl_function(device, desc.fragmentFunction, err);
+    if (!useNullPs && (!psFn || !psFn->_library || !psFn->_library->_mtlbData || !psFn->_name)) {
+        if (err && !*err) *err = phx_mtl_make_error(@"Mesh render pipeline: invalid fragmentFunction", 354);
+        return nil;
+    }
+
+    MTLPixelFormat colorFormats[8] = {};
+    gfx11_blend_state_t blends[8] = {};
+    uint32_t mrtColFmts[8] = {};
+    uint32_t numColorAttachments = 0u;
+    bool dualSrcBlend = false;
+
+    for (NSUInteger i = 0u; i < 8u; ++i) {
+        colorFormats[i] = MTLPixelFormatInvalid;
+        blends[i].write_mask = 0xFu;
+        mrtColFmts[i] = 0u;
+
+        MTLRenderPipelineColorAttachmentDescriptor *att = desc.colorAttachments[i];
+        if (!att) continue;
+        const MTLPixelFormat fmt = att.pixelFormat;
+        colorFormats[i] = fmt;
+
+        const MTLColorWriteMask wm = att.writeMask;
+        if (wm == MTLColorWriteMaskAll || (wm & 0x10u) != 0u) {
+            blends[i].write_mask = 0xFu;
+        } else {
+            blends[i].write_mask =
+                static_cast<uint8_t>(((wm & MTLColorWriteMaskRed)   ? 0x1u : 0u) |
+                                     ((wm & MTLColorWriteMaskGreen) ? 0x2u : 0u) |
+                                     ((wm & MTLColorWriteMaskBlue)  ? 0x4u : 0u) |
+                                     ((wm & MTLColorWriteMaskAlpha) ? 0x8u : 0u));
+        }
+        blends[i].enable = att.blendingEnabled ? true : false;
+        if (blends[i].enable) {
+            if (i == 0u &&
+                (phx_blend_factor_is_src1(att.sourceRGBBlendFactor) ||
+                 phx_blend_factor_is_src1(att.destinationRGBBlendFactor) ||
+                 phx_blend_factor_is_src1(att.sourceAlphaBlendFactor) ||
+                 phx_blend_factor_is_src1(att.destinationAlphaBlendFactor))) {
+                dualSrcBlend = true;
+            }
+            if (!phx_map_blend_factor(att.sourceRGBBlendFactor, &blends[i].src_rgb) ||
+                !phx_map_blend_factor(att.destinationRGBBlendFactor, &blends[i].dst_rgb) ||
+                !phx_map_blend_op(att.rgbBlendOperation, &blends[i].op_rgb) ||
+                !phx_map_blend_factor(att.sourceAlphaBlendFactor, &blends[i].src_a) ||
+                !phx_map_blend_factor(att.destinationAlphaBlendFactor, &blends[i].dst_a) ||
+                !phx_map_blend_op(att.alphaBlendOperation, &blends[i].op_a)) {
+                if (err) *err = phx_mtl_make_error(@"Mesh render pipeline: unsupported blend state", 355);
+                return nil;
+            }
+        }
+        if (fmt != MTLPixelFormatInvalid) {
+            bool rend = false;
+            if (!phx_mtl_format_info(fmt, nullptr, nullptr, nullptr, &rend) || !rend) {
+                if (err) *err = phx_mtl_make_error(@"Mesh render pipeline: unsupported color attachment format", 356);
+                return nil;
+            }
+            mrtColFmts[i] = phx_spi_col_fmt_for_pixel_format(fmt);
+            numColorAttachments = static_cast<uint32_t>(i + 1u);
+        }
+    }
+    if (dualSrcBlend && numColorAttachments >= 1u) {
+        mrtColFmts[1] = mrtColFmts[0];
+    }
+
+    if (desc.depthAttachmentPixelFormat != MTLPixelFormatInvalid) {
+        phx_ds_format_t dFmt = PHX_DS_FMT_INVALID;
+        if (!phx_mtl_is_depth_stencil_format(desc.depthAttachmentPixelFormat, &dFmt) ||
+            dFmt == PHX_DS_FMT_S8_UINT) {
+            if (err) *err = phx_mtl_make_error(@"Mesh render pipeline: unsupported depthAttachmentPixelFormat", 357);
+            return nil;
+        }
+    }
+    if (desc.stencilAttachmentPixelFormat != MTLPixelFormatInvalid) {
+        phx_ds_format_t sFmt = PHX_DS_FMT_INVALID;
+        if (!phx_mtl_is_depth_stencil_format(desc.stencilAttachmentPixelFormat, &sFmt) ||
+            (sFmt != PHX_DS_FMT_S8_UINT && sFmt != PHX_DS_FMT_D32_FLOAT_S8_UINT &&
+             sFmt != PHX_DS_FMT_D24_UNORM_S8_UINT)) {
+            if (err) *err = phx_mtl_make_error(@"Mesh render pipeline: unsupported stencilAttachmentPixelFormat", 358);
+            return nil;
+        }
+    }
+
+    _device = device;
+    _label = [desc.label copy];
+    _isMeshPipeline = YES;
+    _numColorAttachments = numColorAttachments;
+    for (NSUInteger i = 0u; i < 8u; ++i) {
+        _colorFormats[i] = colorFormats[i];
+        _blends[i] = blends[i];
+    }
+    _colorFormat0 = _colorFormats[0];
+    _blend0 = _blends[0];
+    _rasterSampleCount = static_cast<uint32_t>(rawSamples);
+    _depthFormat = desc.depthAttachmentPixelFormat;
+    _stencilFormat = desc.stencilAttachmentPixelFormat;
+    _objFn = objFn;
+    _meshFn = meshFn;
+    _vsFn = meshFn;
+    _psFn = psFn;
+    _fsName = (psFn && psFn->_name) ? [psFn->_name copy] : @"<null>";
+    _rasterizationEnabled = desc.isRasterizationEnabled ? YES : NO;
+    _alphaToCoverageEnabled = desc.isAlphaToCoverageEnabled ? YES : NO;
+    _dualSrcBlend = dualSrcBlend ? YES : NO;
+    _maxTotalThreadsPerObjTG = desc.maxTotalThreadsPerObjectThreadgroup
+                                   ? std::min<NSUInteger>(desc.maxTotalThreadsPerObjectThreadgroup, 1024u)
+                                   : 1024u;
+    _maxTotalThreadsPerMeshTG = desc.maxTotalThreadsPerMeshThreadgroup
+                                    ? std::min<NSUInteger>(desc.maxTotalThreadsPerMeshThreadgroup, 256u)
+                                    : 256u;
+    _maxTotalThreadgroupsPerMeshGrid = desc.maxTotalThreadgroupsPerMeshGrid
+                                           ? std::min<NSUInteger>(desc.maxTotalThreadgroupsPerMeshGrid, 65535u)
+                                           : 65535u;
+    _objWgVariants = [NSMutableDictionary dictionary];
+    _meshWgVariants = [NSMutableDictionary dictionary];
+    _vsVariants = [NSMutableDictionary dictionary];
+
+    /* Extract optional linked functions / preloaded libraries if present on macOS 14+ SDK. */
+    if ([desc respondsToSelector:@selector(objectLinkedFunctions)]) {
+        id lf = [desc performSelector:@selector(objectLinkedFunctions)];
+        _objLinkedFns = phx_extract_linked_fns(static_cast<MTLLinkedFunctions *>(lf));
+    }
+    if ([desc respondsToSelector:@selector(meshLinkedFunctions)]) {
+        id lf = [desc performSelector:@selector(meshLinkedFunctions)];
+        _vsLinkedFns = phx_extract_linked_fns(static_cast<MTLLinkedFunctions *>(lf));
+    }
+    NSArray<PhxMTLFunction *> *psLinkedFns = nil;
+    if ([desc respondsToSelector:@selector(fragmentLinkedFunctions)]) {
+        id lf = [desc performSelector:@selector(fragmentLinkedFunctions)];
+        psLinkedFns = phx_extract_linked_fns(static_cast<MTLLinkedFunctions *>(lf));
+    }
+
+    /* 1. Compile optional Object shader (primary WG = 32x1x1). */
+    if (_objFn) {
+        _objPrimaryWG[0] = 32u;
+        _objPrimaryWG[1] = 1u;
+        _objPrimaryWG[2] = 1u;
+        if (!phx_compile_object_variant(device, _objFn, _objLinkedFns, _objExtraMtlbs,
+                                        _objPrimaryWG[0], _objPrimaryWG[1], _objPrimaryWG[2],
+                                        &_obj, &_objAlloc, &_objTimeoutGen, err)) {
+            return nil;
+        }
+    }
+
+    /* 2. Compile Mesh shader (primary WG = 32x1x1 or maxTotalThreadsPerMeshThreadgroup if < 32). */
+    const uint32_t initMeshWgX = static_cast<uint32_t>(
+        std::min<NSUInteger>(32u, std::max<NSUInteger>(1u, _maxTotalThreadsPerMeshTG)));
+    _meshPrimaryWG[0] = initMeshWgX;
+    _meshPrimaryWG[1] = 1u;
+    _meshPrimaryWG[2] = 1u;
+
+    const uint8_t *msBytes = static_cast<const uint8_t *>(meshFn->_library->_mtlbData.bytes);
+    const size_t msLen = meshFn->_library->_mtlbData.length;
+    const char *msName = meshFn->_name.UTF8String;
+    if (!msBytes || msLen == 0u || !msName) {
+        if (err) *err = phx_mtl_make_error(@"Mesh render pipeline: invalid mesh library payload", 359);
+        return nil;
+    }
+
+    std::vector<phx_func_const_t> msConsts;
+    phx_collect_func_consts(meshFn, msConsts);
+    PhxLinkedFuncPack msLinkPack;
+    msLinkPack.populate(_vsLinkedFns);
+
+    phx_mesh_compile_opts_t msOpts{};
+    msOpts.workgroup_size[0] = _meshPrimaryWG[0];
+    msOpts.workgroup_size[1] = _meshPrimaryWG[1];
+    msOpts.workgroup_size[2] = _meshPrimaryWG[2];
+    msOpts.func_consts = msConsts.empty() ? nullptr : msConsts.data();
+    msOpts.num_func_consts = static_cast<uint32_t>(msConsts.size());
+    msOpts.linked_funcs = msLinkPack.ptrs.empty() ? nullptr : msLinkPack.ptrs.data();
+    msOpts.num_linked_funcs = static_cast<uint32_t>(msLinkPack.ptrs.size());
+    msOpts.capture_disasm = false;
+
+    int rc = phx_compile_metallib_mesh(msBytes, msLen, msName, &msOpts, &_vs);
+    if (rc != 0 || !_vs.code || _vs.code_dw == 0u) {
+        if (err) {
+            NSString *msg = (_vs.error_msg[0] != '\0')
+                                ? [NSString stringWithUTF8String:_vs.error_msg]
+                                : [NSString stringWithFormat:@"Mesh shader compile failed (rc=%d)", rc];
+            *err = phx_mtl_make_error(msg, 360);
+        }
+        return nil;
+    }
+
+    /* Payload size: descriptor override > max(object payload_size, mesh payload_size). */
+    const NSUInteger inferredPayload = std::max<NSUInteger>(_obj.payload_size, _vs.payload_size);
+    const NSUInteger reqPayload = desc.payloadMemoryLength ? desc.payloadMemoryLength : inferredPayload;
+    if (reqPayload > 32768u) {
+        if (err) *err = phx_mtl_make_error(@"Mesh render pipeline: payloadMemoryLength exceeds 32 KiB limit", 360);
+        return nil;
+    }
+    _payloadMemoryLength = reqPayload;
+
+    /* 3. Compile Fragment shader (passing vs_param_prim_mask for GFX11 PRIM_ATTR=1). */
+    if (useNullPs) {
+        rc = phx_compile_builtin_null_ps(false, &_ps);
+    } else {
+        const uint8_t *psBytes = static_cast<const uint8_t *>(psFn->_library->_mtlbData.bytes);
+        const size_t psLen = psFn->_library->_mtlbData.length;
+        const char *psName = psFn->_name.UTF8String;
+        if (!psBytes || psLen == 0u || !psName) {
+            if (err) *err = phx_mtl_make_error(@"Mesh render pipeline: invalid PS library payload", 361);
+            return nil;
+        }
+        std::vector<phx_func_const_t> psConsts;
+        phx_collect_func_consts(psFn, psConsts);
+        PhxLinkedFuncPack psLinkPack;
+        psLinkPack.populate(psLinkedFns);
+
+        phx_ps_compile_opts_t psOpts{};
+        psOpts.vs_param_slots = _vs.param_slots;
+        psOpts.vs_param_names = _vs.param_names;
+        psOpts.num_vs_params = _vs.num_param_exports;
+        psOpts.vs_param_prim_mask = _vs.param_prim_mask;
+        psOpts.func_consts = psConsts.empty() ? nullptr : psConsts.data();
+        psOpts.num_func_consts = static_cast<uint32_t>(psConsts.size());
+        psOpts.mrt_col_fmts = mrtColFmts;
+        psOpts.sample_count = _rasterSampleCount;
+        psOpts.linked_funcs = psLinkPack.ptrs.empty() ? nullptr : psLinkPack.ptrs.data();
+        psOpts.num_linked_funcs = static_cast<uint32_t>(psLinkPack.ptrs.size());
+        psOpts.dual_src_blend = dualSrcBlend;
+        psOpts.a8_mrt_mask = 0u;
+        psOpts.capture_disasm = false;
+        psOpts.cache_dir = device->_cacheDir ? device->_cacheDir.UTF8String : nullptr;
+
+        rc = phx_compile_metallib_fragment_v6(psBytes, psLen, psName, &psOpts, &_ps);
+    }
+    if (rc != 0 || !_ps.code || _ps.code_dw == 0u) {
+        if (err) {
+            NSString *msg = (_ps.error_msg[0] != '\0')
+                                ? [NSString stringWithUTF8String:_ps.error_msg]
+                                : [NSString stringWithFormat:@"Mesh pipeline PS compile failed (rc=%d)", rc];
+            *err = phx_mtl_make_error(msg, 362);
+        }
+        return nil;
+    }
+
+    if (!phx_alloc_isa_for_device(device, _vs.code, _vs.code_dw,
+                                  @"Mesh pipeline MS", 363, 364,
+                                  &_vsAlloc, &_vsTimeoutGen, err)) {
+        return nil;
+    }
+    if (!phx_alloc_isa_for_device(device, _ps.code, _ps.code_dw,
+                                  @"Mesh pipeline PS", 363, 365,
+                                  &_psAlloc, &_psTimeoutGen, err)) {
+        return nil;
+    }
+
+    _gpuHandle = [_device phxRegisterGpuHandleForObject:self];
+    return self;
+}
+
+- (BOOL)phxMeshVariantForWGX:(uint32_t)wgx
+                           y:(uint32_t)wgy
+                           z:(uint32_t)wgz
+                       outMs:(const phx_compiled_vs_t **)outMs
+                       outVa:(uint64_t *)outVa
+                       error:(NSError *__autoreleasing *)err
+{
+    if (err) *err = nil;
+    if (!outMs || !outVa || !_isMeshPipeline ||
+        wgx == 0u || wgy == 0u || wgz == 0u ||
+        wgx > 256u || wgy > 256u || wgz > 256u) {
+        if (err) *err = phx_mtl_make_error(@"Invalid mesh threadgroup dimensions", 366);
+        return NO;
+    }
+    const uint64_t prod = static_cast<uint64_t>(wgx) * wgy * wgz;
+    if (prod == 0u || prod > 256u) {
+        if (err) *err = phx_mtl_make_error(@"Mesh threadgroup size exceeds GFX11 limit (256)", 367);
+        return NO;
+    }
+    if (wgx == _meshPrimaryWG[0] && wgy == _meshPrimaryWG[1] && wgz == _meshPrimaryWG[2]) {
+        *outMs = &_vs;
+        *outVa = _vsAlloc.gpu_va;
+        return YES;
+    }
+    NSString *key = [NSString stringWithFormat:@"%u,%u,%u", wgx, wgy, wgz];
+    @synchronized(self) {
+        PhxVsTopologyVariant *hit = _meshWgVariants[key];
+        if (hit) {
+            *outMs = &hit->_vs;
+            *outVa = hit->_vsAlloc.gpu_va;
+            return YES;
+        }
+        if (!_device || !_device->_dev || !_meshFn || !_meshFn->_library ||
+            !_meshFn->_library->_mtlbData || !_meshFn->_name) {
+            if (err) *err = phx_mtl_make_error(@"Mesh variant: missing source function", 368);
+            return NO;
+        }
+        PhxVsTopologyVariant *var = [[PhxVsTopologyVariant alloc] init];
+        var->_device = _device;
+
+        std::vector<phx_func_const_t> msConsts;
+        phx_collect_func_consts(_meshFn, msConsts);
+        PhxLinkedFuncPack msLinkPack;
+        msLinkPack.populate(_vsLinkedFns);
+
+        phx_mesh_compile_opts_t msOpts{};
+        msOpts.workgroup_size[0] = wgx;
+        msOpts.workgroup_size[1] = wgy;
+        msOpts.workgroup_size[2] = wgz;
+        msOpts.func_consts = msConsts.empty() ? nullptr : msConsts.data();
+        msOpts.num_func_consts = static_cast<uint32_t>(msConsts.size());
+        msOpts.linked_funcs = msLinkPack.ptrs.empty() ? nullptr : msLinkPack.ptrs.data();
+        msOpts.num_linked_funcs = static_cast<uint32_t>(msLinkPack.ptrs.size());
+        msOpts.capture_disasm = false;
+
+        const uint8_t *msBytes = static_cast<const uint8_t *>(_meshFn->_library->_mtlbData.bytes);
+        const size_t msLen = _meshFn->_library->_mtlbData.length;
+        const int rc = phx_compile_metallib_mesh(msBytes, msLen, _meshFn->_name.UTF8String,
+                                                 &msOpts, &var->_vs);
+        if (rc != 0 || !var->_vs.code || var->_vs.code_dw == 0u) {
+            if (err) {
+                NSString *msg = (var->_vs.error_msg[0] != '\0')
+                                    ? [NSString stringWithUTF8String:var->_vs.error_msg]
+                                    : [NSString stringWithFormat:@"Mesh WG variant compile failed (rc=%d)", rc];
+                *err = phx_mtl_make_error(msg, 369);
+            }
+            return NO;
+        }
+        const uint32_t nexp = _vs.num_param_exports;
+        if (var->_vs.num_param_exports != nexp ||
+            var->_vs.param_prim_mask != _vs.param_prim_mask ||
+            nexp > PHX_GFX_MAX_VARYINGS ||
+            (nexp > 0u &&
+             memcmp(var->_vs.param_slots, _vs.param_slots,
+                    static_cast<size_t>(nexp) * sizeof(uint32_t)) != 0)) {
+            if (err) *err = phx_mtl_make_error(@"Mesh WG variant param_slots mismatch", 370);
+            return NO;
+        }
+        if (!phx_alloc_isa_for_device(_device, var->_vs.code, var->_vs.code_dw,
+                                      @"Mesh WG variant", 371, 372,
+                                      &var->_vsAlloc, &var->_isaTimeoutGen, err)) {
+            return NO;
+        }
+        _meshWgVariants[key] = var;
+        *outMs = &var->_vs;
+        *outVa = var->_vsAlloc.gpu_va;
+        return YES;
+    }
+}
+
+- (BOOL)phxObjVariantForWGX:(uint32_t)wgx
+                          y:(uint32_t)wgy
+                          z:(uint32_t)wgz
+                     outObj:(const phx_compiled_shader_t **)outObj
+                      outVa:(uint64_t *)outVa
+                      error:(NSError *__autoreleasing *)err
+{
+    if (err) *err = nil;
+    if (!outObj || !outVa || !_objFn ||
+        wgx == 0u || wgy == 0u || wgz == 0u ||
+        wgx > 1024u || wgy > 1024u || wgz > 1024u ||
+        static_cast<uint64_t>(wgx) * wgy * wgz > 1024u) {
+        if (err) *err = phx_mtl_make_error(@"Invalid object threadgroup dimensions", 373);
+        return NO;
+    }
+    if (wgx == _objPrimaryWG[0] && wgy == _objPrimaryWG[1] && wgz == _objPrimaryWG[2]) {
+        *outObj = &_obj;
+        *outVa = _objAlloc.gpu_va;
+        return YES;
+    }
+    NSString *key = [NSString stringWithFormat:@"%u,%u,%u", wgx, wgy, wgz];
+    @synchronized(self) {
+        PhxComputeWGVariant *hit = _objWgVariants[key];
+        if (hit) {
+            *outObj = &hit->_compiled;
+            *outVa = hit->_isaAlloc.gpu_va;
+            return YES;
+        }
+        PhxComputeWGVariant *var = [[PhxComputeWGVariant alloc] init];
+        var->_device = _device;
+        if (!phx_compile_object_variant(_device, _objFn, _objLinkedFns, _objExtraMtlbs,
+                                        wgx, wgy, wgz,
+                                        &var->_compiled, &var->_isaAlloc, &var->_isaTimeoutGen, err)) {
+            return NO;
+        }
+        _objWgVariants[key] = var;
+        *outObj = &var->_compiled;
+        *outVa = var->_isaAlloc.gpu_va;
+        return YES;
+    }
+}
+
 - (void)dealloc
 {
+    if (_device && _gpuHandle != 0ull) {
+        [_device phxUnregisterGpuHandle:_gpuHandle];
+        _gpuHandle = 0ull;
+    }
     [_vsVariants removeAllObjects];
     _vsVariants = nil;
+    [_objWgVariants removeAllObjects];
+    _objWgVariants = nil;
+    [_meshWgVariants removeAllObjects];
+    _meshWgVariants = nil;
+    phx_free_isa_for_device(_device, &_objAlloc, _objTimeoutGen);
     phx_free_isa_for_device(_device, &_vsAlloc, _vsTimeoutGen);
     phx_free_isa_for_device(_device, &_psAlloc, _psTimeoutGen);
+    phx_compiled_shader_free(&_obj);
     phx_compiled_vs_free(&_vs);
     phx_compiled_ps_free(&_ps);
 }
@@ -4130,7 +5152,7 @@ static BOOL phx_compile_compute_variant(PhxMTLDevice *device,
 - (NSUInteger)threadExecutionWidth { return 32u; }
 - (BOOL)threadgroupSizeMatchesTileSize { return NO; }
 - (NSUInteger)imageblockSampleLength { return 0u; }
-- (BOOL)supportIndirectCommandBuffers { return NO; }
+- (BOOL)supportIndirectCommandBuffers { return YES; }
 
 - (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)imageblockDimensions
 {
@@ -4140,29 +5162,53 @@ static BOOL phx_compile_compute_variant(PhxMTLDevice *device,
 
 - (NSUInteger)allocatedSize
 {
-    uint64_t total = _vsAlloc.size + _psAlloc.size;
+    uint64_t total = _vsAlloc.size + _psAlloc.size + _objAlloc.size;
     @synchronized(self) {
         for (NSNumber *k in _vsVariants) {
             PhxVsTopologyVariant *v = _vsVariants[k];
-            if (v) {
-                total += v->_vsAlloc.size;
-            }
+            if (v) total += v->_vsAlloc.size;
+        }
+        for (NSString *k in _meshWgVariants) {
+            PhxVsTopologyVariant *v = _meshWgVariants[k];
+            if (v) total += v->_vsAlloc.size;
+        }
+        for (NSString *k in _objWgVariants) {
+            PhxComputeWGVariant *v = _objWgVariants[k];
+            if (v) total += v->_isaAlloc.size;
         }
     }
     return static_cast<NSUInteger>(total);
 }
 
 - (MTLRenderPipelineReflection *)reflection { return nil; }
-- (NSUInteger)maxTotalThreadsPerObjectThreadgroup { return 0u; }
-- (NSUInteger)maxTotalThreadsPerMeshThreadgroup { return 0u; }
-- (NSUInteger)objectThreadExecutionWidth { return 0u; }
-- (NSUInteger)meshThreadExecutionWidth { return 0u; }
-- (NSUInteger)maxTotalThreadgroupsPerMeshGrid { return 0u; }
-- (MTLResourceID)gpuResourceID { return MTLResourceID{ static_cast<uint64_t>(reinterpret_cast<uintptr_t>(self)) }; }
+- (NSUInteger)maxTotalThreadsPerObjectThreadgroup { return _isMeshPipeline ? (_maxTotalThreadsPerObjTG ? _maxTotalThreadsPerObjTG : 1024u) : 0u; }
+- (NSUInteger)maxTotalThreadsPerMeshThreadgroup { return _isMeshPipeline ? (_maxTotalThreadsPerMeshTG ? _maxTotalThreadsPerMeshTG : 256u) : 0u; }
+- (NSUInteger)objectThreadExecutionWidth { return _isMeshPipeline ? 32u : 0u; }
+- (NSUInteger)meshThreadExecutionWidth { return _isMeshPipeline ? 32u : 0u; }
+- (NSUInteger)maxTotalThreadgroupsPerMeshGrid { return _isMeshPipeline ? (_maxTotalThreadgroupsPerMeshGrid ? _maxTotalThreadgroupsPerMeshGrid : 65535u) : 0u; }
+- (MTLResourceID)gpuResourceID { return MTLResourceID{ _gpuHandle }; }
 - (MTLShaderValidation)shaderValidation { return MTLShaderValidationDisabled; }
 - (MTLSize)requiredThreadsPerTileThreadgroup { return MTLSizeMake(0u, 0u, 0u); }
 - (MTLSize)requiredThreadsPerObjectThreadgroup { return MTLSizeMake(0u, 0u, 0u); }
 - (MTLSize)requiredThreadsPerMeshThreadgroup { return MTLSizeMake(0u, 0u, 0u); }
+
+- (nullable id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function
+                                                       stage:(MTLRenderStages)stage
+{
+    (void)stage;
+    if (!function) return nil;
+    return [[PhxMTLFunctionHandle alloc] initWithDevice:_device
+                                                   name:function.name
+                                           functionType:function.functionType
+                                                  index:0u];
+}
+
+- (nullable id<MTLIntersectionFunctionTable>)newIntersectionFunctionTableWithDescriptor:(MTLIntersectionFunctionTableDescriptor *)descriptor
+                                                                                  stage:(MTLRenderStages)stage
+{
+    (void)stage;
+    return [[PhxMTLIntersectionFunctionTable alloc] initWithDevice:_device descriptor:descriptor];
+}
 
 @end
 

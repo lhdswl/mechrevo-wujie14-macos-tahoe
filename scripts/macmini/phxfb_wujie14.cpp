@@ -50,6 +50,13 @@ static int phxfb_zerocopy_sysctl SYSCTL_HANDLER_ARGS;
 SYSCTL_PROC(_debug, OID_AUTO, phxfb_zerocopy, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
             NULL, 0, phxfb_zerocopy_sysctl, "I",
             "1 = DCN 3.1.4 VMID15 hardware zero-copy scanout (opt-in), 0 = SSE copy baseline");
+static int phxfb_bldark_sysctl SYSCTL_HANDLER_ARGS {
+    int v = gPhxBlDark ? 1 : 0;
+    return sysctl_handle_int(oidp, &v, 0, req);
+}
+SYSCTL_PROC(_debug, OID_AUTO, phxfb_bl_dark, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            NULL, 0, phxfb_bldark_sysctl, "I",
+            "1 = head 0 panel marked dark (gPhxBlDark); 0 = awake");
 SYSCTL_INT(_debug, OID_AUTO, phxfb_wake_deflash, CTLFLAG_RW | CTLFLAG_LOCKED, &gWakeDeflash, 0,
            "1 = cut PANEL_BLON before zcDisable and hold PANEL_BLON on display wake until fresh frame latches on OTG0");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_deflash_ok,      CTLFLAG_RD | CTLFLAG_LOCKED, &gBlDeflashOk,     "display wakes revealed after fresh-frame OTG0 VSYNC latch");
@@ -104,7 +111,7 @@ SYSCTL_QUAD(_debug, OID_AUTO, phxfb_vbl_late_us_max, CTLFLAG_RW | CTLFLAG_LOCKED
 
 static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias, &sysctl__debug_phxfb_vbl_staged, &sysctl__debug_phxfb_vbl_n,
                                               &sysctl__debug_phxfb_vbl_late_us_sum, &sysctl__debug_phxfb_vbl_late_us_max,
-                                              &sysctl__debug_phxfb_zerocopy,
+                                              &sysctl__debug_phxfb_zerocopy, &sysctl__debug_phxfb_bl_dark,
                                               &sysctl__debug_phxfb_wake_deflash, &sysctl__debug_phxfb_deflash_ok,
                                               &sysctl__debug_phxfb_deflash_tmo, &sysctl__debug_phxfb_deflash_flip_ms,
                                               &sysctl__debug_phxfb_deflash_last_ms, &sysctl__debug_phxfb_bl_zero_guard,
@@ -541,8 +548,8 @@ public:
             const uint32_t period = pc & 0xffff, bits = (pc >> 16) & 0xf;
             if (!period || !bits || !(cntl >> 31)) continue;
             const uint64_t duty = frac * period;
-            uint32_t cnt = (uint32_t)((duty >> bits) & 0xffff) + (uint32_t)((duty >> (bits - 1)) & 1);
-            if (cnt > 0xffff) cnt = 0xffff;
+            const uint64_t cnt64 = (duty >> bits) + ((duty >> (bits - 1)) & 1);
+            const uint32_t cnt = cnt64 > 0xffffu ? 0xffffu : (uint32_t)cnt64;
             r[kBlLock + q] = r[kBlLock + q] | 0x80000000u | 1u;                 // IGNORE_MASTER_LOCK_EN, REG_LOCK
             r[kBlCntl + q] = (cntl & ~0xffffu) | cnt;                           // BL_ACTIVE_INT_FRAC_CNT
             r[kBlLock + q] = (r[kBlLock + q] | 0x80000000u) & ~1u;
@@ -1633,6 +1640,15 @@ private:
     }
 public:
     void forceWake() {
+        if (!fHead) {
+            gWsAsleep = false;
+            if (fBlDark) {
+                PFBLOG("forceWake: clearing stuck fBlDark/gPhxBlDark via displayPower(true)");
+                displayPower(true);
+            } else {
+                gPhxBlDark = false;
+            }
+        }
         familyDidWake();
         blReapply();
     }
@@ -1860,12 +1876,25 @@ class PhxBacklight : public IODisplayParameterHandler {
     OSDeclareDefaultStructors(PhxBacklight)
     PhxAMDFB *fFB = nullptr;
     uint32_t fLevel = kBlMax;
+    const OSSymbol *fProbeBrightSym = nullptr;
+    const OSSymbol *fProbeLinearSym = nullptr;
 public:
     static PhxBacklight *withFramebuffer(PhxAMDFB *fb) {
         PhxBacklight *b = new PhxBacklight;
         if (b && !b->init()) OSSafeReleaseNULL(b);
-        if (b) { b->fFB = fb; fb->backlightRead(&b->fLevel); }
+        if (b) {
+            b->fFB = fb;
+            fb->backlightRead(&b->fLevel);
+            // Interned OSSymbols match IOGraphicsFamily's probe keys without adding KPI symbol link deps
+            b->fProbeBrightSym = OSSymbol::withCStringNoCopy(kIODisplayBrightnessProbeKey);
+            b->fProbeLinearSym = OSSymbol::withCStringNoCopy(kIODisplayLinearBrightnessProbeKey);
+        }
         return b;
+    }
+    void free() override {
+        OSSafeReleaseNULL(fProbeBrightSym);
+        OSSafeReleaseNULL(fProbeLinearSym);
+        IODisplayParameterHandler::free();
     }
     bool setDisplay(IODisplay *display) override {
         if (!display) return true;
@@ -1881,16 +1910,36 @@ public:
         // CoreBrightness sets the linear ones, as an Intel MacBook's framebuffer offers them
         const OSSymbol *linear[] = { gIODisplayLinearBrightnessKey, gIODisplayUsableLinearBrightnessKey };
         for (const OSSymbol *k : linear) { IODisplay::addParameter(params, k, 0, kBlMax); IODisplay::setParameter(params, k, (SInt32)fLevel); }
+        // CoreDisplay::Display::GetUserBrightness() / RefreshUserBrightness() probe these keys to map
+        // linear <-> perceptual slider brightness; without them GetUserBrightness() returns 1.0 (max) on error!
+        if (fProbeBrightSym) {
+            IODisplay::addParameter(params, fProbeBrightSym, 0, kBlMax);
+            IODisplay::setParameter(params, fProbeBrightSym, (SInt32)fLevel);
+        }
+        if (fProbeLinearSym) {
+            IODisplay::addParameter(params, fProbeLinearSym, 0, kBlMax);
+            IODisplay::setParameter(params, fProbeLinearSym, (SInt32)fLevel);
+        }
         // Display power-state parameter so AppleBacklightDisplay does not signal power via brightness 0/1/255
         IODisplay::addParameter(params, gIODisplayPowerStateKey, 0, kIODisplayPowerStateOn);
         IODisplay::setParameter(params, gIODisplayPowerStateKey, kIODisplayPowerStateOn);
         display->setProperty(gIODisplayParametersKey, params);
         params->release();
-        PFBLOG("backlight: brightness parameter on %s, %u of %u", display->getName(), fLevel, kBlMax);
+        PFBLOG("backlight: brightness parameter on %s, %u of %u (probe keys enabled)", display->getName(), fLevel, kBlMax);
         return true;
     }
     uint32_t fSets = 0;
-    bool doIntegerSet(OSDictionary *, const OSSymbol *paramName, UInt32 value) override {
+    bool doIntegerSet(OSDictionary *params, const OSSymbol *paramName, UInt32 value) override {
+        // Handle probe conversions purely in IODisplayParameters (1:1 linear <-> user) without touching hardware PWM
+        if ((fProbeBrightSym && paramName == fProbeBrightSym) ||
+            (fProbeLinearSym && paramName == fProbeLinearSym)) {
+            const uint32_t clamped = value > kBlMax ? kBlMax : value;
+            if (params) {
+                if (fProbeBrightSym) IODisplay::setParameter(params, fProbeBrightSym, (SInt32)clamped);
+                if (fProbeLinearSym) IODisplay::setParameter(params, fProbeLinearSym, (SInt32)clamped);
+            }
+            return true;
+        }
         setProperty("PhxLastParam", const_cast<OSSymbol *>(paramName)); setProperty("PhxLastValue", value, 32); setProperty("PhxSets", ++fSets, 32);
         fFB->trace(paramName->getCStringNoCopy(), 0x20202020, value);
         if (paramName == gIODisplayPowerStateKey) {
@@ -1911,6 +1960,11 @@ public:
         }
         if (!fFB->backlightSet(value)) return false;
         fLevel = value > kBlMax ? kBlMax : value;
+        if (params) {
+            IODisplay::setParameter(params, gIODisplayBrightnessKey, (SInt32)fLevel);
+            IODisplay::setParameter(params, gIODisplayLinearBrightnessKey, (SInt32)fLevel);
+            IODisplay::setParameter(params, gIODisplayUsableLinearBrightnessKey, (SInt32)fLevel);
+        }
         setProperty("PhxDark", fFB->backlightDark());
         return true;
     }

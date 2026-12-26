@@ -53,7 +53,8 @@ extern "C" {
 #define PHX_RES_TABLE_INLINE_SAMP_SRD_OFF  4928u  /*  16 * 16B =  256B */
 #define PHX_RES_TABLE_FBFETCH_SRD_OFF      5184u  /*   8 * 32B =  256B (32B aligned) */
 #define PHX_RES_TABLE_VTX_STRIDE_OFF       5440u  /*  32 * 4B  =  128B */
-#define PHX_RES_TABLE_MIN_BYTES            5568u
+#define PHX_RES_TABLE_TESS_INFO_OFF        5568u  /*  M9C tess info: u64 vtxVA, u64 cpIdxVA, u32 numCP, u32 cpIdxType */
+#define PHX_RES_TABLE_MIN_BYTES            5632u
 
 typedef enum phx_vertex_format {
     PHX_VTX_FMT_INVALID       = 0,
@@ -112,9 +113,11 @@ typedef enum phx_vertex_format {
 } phx_vertex_format_t;
 
 typedef enum phx_vertex_step {
-    PHX_VTX_STEP_CONSTANT     = 0,
-    PHX_VTX_STEP_PER_VERTEX   = 1,
-    PHX_VTX_STEP_PER_INSTANCE = 2,
+    PHX_VTX_STEP_CONSTANT                = 0,
+    PHX_VTX_STEP_PER_VERTEX              = 1,
+    PHX_VTX_STEP_PER_INSTANCE            = 2,
+    PHX_VTX_STEP_PER_PATCH               = 3,
+    PHX_VTX_STEP_PER_PATCH_CONTROL_POINT = 4,
 } phx_vertex_step_t;
 
 typedef struct phx_vertex_attr {
@@ -158,6 +161,21 @@ typedef struct phx_compiled_vs {
     bool uses_images;
     bool from_cache;
     char param_names[32][64];      /* AIR semantic field names matching param_slots[] */
+    /* M9C Tessellation metadata (0=none, 1=quad, 2=triangle) */
+    uint32_t patch_type;
+    uint32_t patch_control_points;
+    /* M9D Mesh Shader metadata (GFX11 NGG Fast-Launch-2) */
+    bool is_mesh;
+    uint32_t num_prim_param_exports;
+    uint32_t param_prim_mask;            /* bitmask over param_slots[0..31] */
+    uint32_t mesh_wg_size[3];
+    uint32_t mesh_max_vertices;
+    uint32_t mesh_max_primitives;
+    uint32_t spi_shader_idx_format;
+    uint32_t spi_shader_gs_meshlet_dim;
+    uint32_t spi_shader_gs_meshlet_exp_alloc;
+    uint32_t payload_size;
+    bool uses_grid_size;
 } phx_compiled_vs_t;
 
 typedef struct phx_compiled_ps {
@@ -206,6 +224,7 @@ typedef struct phx_ps_compile_opts {
     const uint32_t *vs_param_slots;
     const char (*vs_param_names)[64];
     uint32_t num_vs_params;
+    uint32_t vs_param_prim_mask;  /* M9D: bit p = vs_param_slots[p] is per-primitive (PRIM_ATTR) */
     const phx_func_const_t *func_consts;
     uint32_t num_func_consts;
     const uint32_t *mrt_col_fmts; /* NULL or 8 entries */
@@ -227,6 +246,25 @@ int phx_compile_metallib_vertex_v5(const uint8_t *mtlb,
                                    const char *func_name,
                                    const phx_vs_compile_opts_t *opts,
                                    phx_compiled_vs_t *out_vs);
+
+/* M9D: Compile an Apple AIR [[mesh]] shader to GFX11 NGG Fast-Launch-2 ISA. */
+typedef struct phx_mesh_compile_opts {
+    uint32_t workgroup_size[3];
+    const phx_func_const_t *func_consts;
+    uint32_t num_func_consts;
+    const uint8_t *const *extra_mtlbs;
+    const size_t *extra_mtlb_lens;
+    uint32_t num_extra_mtlbs;
+    const phx_linked_func_t *linked_funcs;
+    uint32_t num_linked_funcs;
+    bool capture_disasm;
+} phx_mesh_compile_opts_t;
+
+int phx_compile_metallib_mesh(const uint8_t *mtlb,
+                              size_t mtlb_size,
+                              const char *func_name,
+                              const phx_mesh_compile_opts_t *opts,
+                              phx_compiled_vs_t *out_ms);
 
 int phx_compile_metallib_fragment_v6(const uint8_t *mtlb,
                                      size_t mtlb_size,

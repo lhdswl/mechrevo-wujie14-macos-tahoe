@@ -88,6 +88,8 @@ typedef struct phx_compiled_shader {
     bool uses_textures;
     bool uses_images;
     bool from_cache;
+    bool is_object;
+    uint32_t payload_size;
     phx_binding_desc_t bindings[PHX_MAX_SHADER_BINDINGS];
     uint32_t num_bindings;
     uint32_t inline_sampler_srds[PHX_MAX_INLINE_SAMPLERS][4];
@@ -133,6 +135,17 @@ int phx_compile_metallib_compute_v2(phx_compiler_t *c,
                                     const size_t *extra_mtlb_lens,
                                     uint32_t num_extra_mtlbs,
                                     phx_compiled_shader_t *out);
+
+/* M9D: Compile an Apple AIR [[object]] shader to GFX11 Compute ISA. */
+int phx_compile_metallib_object(phx_compiler_t *c,
+                                const uint8_t *mtlb,
+                                size_t mtlb_size,
+                                const char *func_name,
+                                const phx_compile_opts_t *opts,
+                                const uint8_t *const *extra_mtlbs,
+                                const size_t *extra_mtlb_lens,
+                                uint32_t num_extra_mtlbs,
+                                phx_compiled_shader_t *out);
 
 /*
  * Free heap allocations inside a phx_compiled_shader_t and zero the struct.

@@ -786,6 +786,8 @@ static void phx_slab_free_bo_cb(void *ctx, phx_bo_t *bo)
         _srdSlabPoolInit = true;
     }
 
+    _handleRegistry = [NSMapTable strongToWeakObjectsMapTable];
+
     SEL initLimitsSel = sel_registerName("initLimits");
     if ([self respondsToSelector:initLimitsSel]) {
         typedef void (*InitLimitsFn)(id, SEL);
@@ -831,6 +833,10 @@ static void phx_slab_free_bo_cb(void *ctx, phx_bo_t *bo)
         _computeScratchBo = nullptr;
         _computeScratchWaveBytes = 0u;
     }
+    if (_sparseZeroBo) {
+        phx_bo_free(_dev, _sparseZeroBo);
+        _sparseZeroBo = nullptr;
+    }
     for (uint32_t si = 0u; si < kPhxSubmitRingSlots; ++si) {
         phx_submit_slot_t *s = &_submitSlots[si];
         if (s->ib_bo) {
@@ -868,6 +874,7 @@ static void phx_slab_free_bo_cb(void *ctx, phx_bo_t *bo)
     _resolveMsaaFloatPso = nil;
     _resolveMsaaUintPso = nil;
     _resolveMsaaSintPso = nil;
+    _extAuxPsos = nil;
     _blitExtLib = nil;
     _blitExtInitDone = false;
     _blitLib = nil;
@@ -1007,6 +1014,71 @@ static void phx_slab_free_bo_cb(void *ctx, phx_bo_t *bo)
     }
     pthread_mutex_unlock(&_lock);
     return rid;
+}
+
+- (uint64_t)phxRegisterGpuHandleForObject:(id)obj
+{
+    if (!obj || !_lockInit) return 0ull;
+    pthread_mutex_lock(&_lock);
+    uint64_t hid = _nextResId++;
+    if (hid == 0u) {
+        hid = _nextResId++;
+    }
+    if (!_handleRegistry) {
+        _handleRegistry = [NSMapTable strongToWeakObjectsMapTable];
+    }
+    [_handleRegistry setObject:obj forKey:@(hid)];
+    pthread_mutex_unlock(&_lock);
+    return hid;
+}
+
+- (void)phxUnregisterGpuHandle:(uint64_t)handle
+{
+    if (handle == 0ull || !_lockInit) return;
+    pthread_mutex_lock(&_lock);
+    [_handleRegistry removeObjectForKey:@(handle)];
+    pthread_mutex_unlock(&_lock);
+}
+
+- (id)phxLookupGpuHandle:(uint64_t)handle expectedClass:(Class)cls
+{
+    if (handle == 0ull || !_lockInit) return nil;
+    id obj = nil;
+    pthread_mutex_lock(&_lock);
+    obj = [_handleRegistry objectForKey:@(handle)];
+    pthread_mutex_unlock(&_lock);
+    if (obj && cls && ![obj isKindOfClass:cls]) {
+        return nil;
+    }
+    return obj;
+}
+
+- (phx_bo_t *)phxEnsureSparseZeroBo
+{
+    if (!_dev || !_lockInit) return nullptr;
+    pthread_mutex_lock(&_lock);
+    if (!_sparseZeroBo) {
+        phx_bo_t *zbo = nullptr;
+        int rc = phx_bo_alloc(_dev,
+                              PHX_SPARSE_TILE_BYTES,
+                              PHX_SPARSE_TILE_BYTES,
+                              PHX_AMDGPU_GEM_DOMAIN_GTT,
+                              0u,
+                              PHX_BO_CPU_MAP,
+                              0u,
+                              &zbo);
+        if (rc == 0 && zbo) {
+            if (zbo->cpu_ptr) {
+                memset(zbo->cpu_ptr, 0, PHX_SPARSE_TILE_BYTES);
+            }
+            _sparseZeroBo = zbo;
+        } else if (zbo) {
+            phx_bo_free(_dev, zbo);
+        }
+    }
+    phx_bo_t *ret = _sparseZeroBo;
+    pthread_mutex_unlock(&_lock);
+    return ret;
 }
 
 - (void)phxQuarantineBo:(phx_bo_t *)bo
@@ -1531,8 +1603,8 @@ static inline BOOL phx_iosurf_is_pinned_ws_scanout(PhxIOSurfaceBacking *b, bool 
 - (BOOL)supportsShaderBarycentricCoordinates { return NO; }
 - (BOOL)isDepth24Stencil8PixelFormatSupported { return YES; }
 - (BOOL)areProgrammableSamplePositionsSupported { return NO; }
-- (BOOL)supportsRaytracing { return NO; }
-- (BOOL)supportsRaytracingFromRender { return NO; }
+- (BOOL)supportsRaytracing { return YES; }
+- (BOOL)supportsRaytracingFromRender { return YES; }
 - (BOOL)supportsDynamicLibraries { return YES; }
 - (BOOL)supportsRenderDynamicLibraries { return YES; }
 - (BOOL)supportsFunctionPointers { return NO; }
@@ -1613,6 +1685,16 @@ static inline BOOL phx_iosurf_is_pinned_ws_scanout(PhxIOSurfaceBacking *b, bool 
     return [[PhxMTLArgumentEncoder alloc] initWithDevice:self arguments:arguments];
 }
 
+- (nullable id<MTLIndirectCommandBuffer>)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)descriptor
+                                                                maxCommandCount:(NSUInteger)maxCount
+                                                                        options:(MTLResourceOptions)options
+{
+    return [[PhxMTLIndirectCommandBuffer alloc] initWithDevice:self
+                                                    descriptor:descriptor
+                                               maxCommandCount:maxCount
+                                                       options:options];
+}
+
 - (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferBinding:(id<MTLBufferBinding>)bufferBinding
 {
     if (!bufferBinding) {
@@ -1651,7 +1733,97 @@ static inline BOOL phx_iosurf_is_pinned_ws_scanout(PhxIOSurfaceBacking *b, bool 
 - (uint64_t)peerGroupID { return 0ull; }
 - (uint32_t)peerIndex { return 0u; }
 - (uint32_t)peerCount { return 0u; }
-- (NSUInteger)sparseTileSizeInBytes { return 0u; }
+- (NSUInteger)sparseTileSizeInBytes { return static_cast<NSUInteger>(PHX_SPARSE_TILE_BYTES); }
+- (NSUInteger)sparseTileSizeInBytesForSparsePageSize:(MTLSparsePageSize)sparsePageSize
+{
+    (void)sparsePageSize;
+    return static_cast<NSUInteger>(PHX_SPARSE_TILE_BYTES);
+}
+- (MTLSize)sparseTileSizeWithTextureType:(MTLTextureType)textureType
+                             pixelFormat:(MTLPixelFormat)pixelFormat
+                             sampleCount:(NSUInteger)sampleCount
+{
+    bool dimOk = false;
+    phx_tex_dim_t dim = phx_mtl_tex_type_to_dim(textureType, &dimOk);
+    uint32_t bpe = 0u;
+    if (!dimOk || !phx_mtl_format_info(pixelFormat, &bpe, nullptr, nullptr, nullptr) || bpe == 0u) {
+        return MTLSizeMake(0u, 0u, 0u);
+    }
+    const bool isBC = phx_mtl_is_bc_format(pixelFormat);
+    const uint32_t bw = isBC ? 4u : 1u;
+    const uint32_t bh = isBC ? 4u : 1u;
+    const struct phxn_info *info = _dev ? phx_dev_info(_dev) : nullptr;
+    const uint32_t cfg = info ? info->gb_addr_config : 0u;
+    uint32_t tw = 0u, th = 0u, td = 0u;
+    if (phx_compute_gfx11_sparse_tile_size(bpe, bw, bh, dim,
+                                           static_cast<uint32_t>(sampleCount ? sampleCount : 1u),
+                                           cfg, &tw, &th, &td) != 0) {
+        return MTLSizeMake(0u, 0u, 0u);
+    }
+    return MTLSizeMake(tw, th, td);
+}
+- (MTLSize)sparseTileSizeWithTextureType:(MTLTextureType)textureType
+                             pixelFormat:(MTLPixelFormat)pixelFormat
+                             sampleCount:(NSUInteger)sampleCount
+                          sparsePageSize:(MTLSparsePageSize)sparsePageSize
+{
+    (void)sparsePageSize;
+    return [self sparseTileSizeWithTextureType:textureType pixelFormat:pixelFormat sampleCount:sampleCount];
+}
+- (void)convertSparsePixelRegions:(const MTLRegion *)pixelRegions
+                    toTileRegions:(MTLRegion *)tileRegions
+                     withTileSize:(MTLSize)tileSize
+                    alignmentMode:(MTLSparseTextureRegionAlignmentMode)mode
+                       numRegions:(NSUInteger)numRegions
+{
+    if (!pixelRegions || !tileRegions ||
+        tileSize.width == 0u || tileSize.height == 0u || tileSize.depth == 0u) {
+        return;
+    }
+    for (NSUInteger i = 0u; i < numRegions; ++i) {
+        const MTLRegion pr = pixelRegions[i];
+        const NSUInteger px0 = pr.origin.x, py0 = pr.origin.y, pz0 = pr.origin.z;
+        const NSUInteger px1 = px0 + pr.size.width;
+        const NSUInteger py1 = py0 + pr.size.height;
+        const NSUInteger pz1 = pz0 + pr.size.depth;
+        NSUInteger tx0, ty0, tz0, tx1, ty1, tz1;
+        if (mode == MTLSparseTextureRegionAlignmentModeInward) {
+            tx0 = (px0 + tileSize.width - 1u) / tileSize.width;
+            ty0 = (py0 + tileSize.height - 1u) / tileSize.height;
+            tz0 = (pz0 + tileSize.depth - 1u) / tileSize.depth;
+            tx1 = px1 / tileSize.width;
+            ty1 = py1 / tileSize.height;
+            tz1 = pz1 / tileSize.depth;
+        } else {
+            tx0 = px0 / tileSize.width;
+            ty0 = py0 / tileSize.height;
+            tz0 = pz0 / tileSize.depth;
+            tx1 = (px1 + tileSize.width - 1u) / tileSize.width;
+            ty1 = (py1 + tileSize.height - 1u) / tileSize.height;
+            tz1 = (pz1 + tileSize.depth - 1u) / tileSize.depth;
+        }
+        tileRegions[i].origin = MTLOriginMake(tx0, ty0, tz0);
+        tileRegions[i].size = MTLSizeMake((tx1 > tx0) ? (tx1 - tx0) : 0u,
+                                          (ty1 > ty0) ? (ty1 - ty0) : 0u,
+                                          (tz1 > tz0) ? (tz1 - tz0) : 0u);
+    }
+}
+- (void)convertSparseTileRegions:(const MTLRegion *)tileRegions
+                  toPixelRegions:(MTLRegion *)pixelRegions
+                    withTileSize:(MTLSize)tileSize
+                      numRegions:(NSUInteger)numRegions
+{
+    if (!tileRegions || !pixelRegions) return;
+    for (NSUInteger i = 0u; i < numRegions; ++i) {
+        const MTLRegion tr = tileRegions[i];
+        pixelRegions[i].origin = MTLOriginMake(tr.origin.x * tileSize.width,
+                                               tr.origin.y * tileSize.height,
+                                               tr.origin.z * tileSize.depth);
+        pixelRegions[i].size = MTLSizeMake(tr.size.width * tileSize.width,
+                                           tr.size.height * tileSize.height,
+                                           tr.size.depth * tileSize.depth);
+    }
+}
 - (NSArray<id<MTLCounterSet>> *)counterSets { return @[]; }
 - (BOOL)supportsPlacementSparse { return NO; }
 - (BOOL)supportsPrimitiveMotionBlur { return NO; }
@@ -2370,6 +2542,38 @@ static inline BOOL phx_iosurf_is_pinned_ws_scanout(PhxIOSurfaceBacking *b, bool 
 - (id<MTLFence>)newFence
 {
     return [[PhxMTLFence alloc] initWithDevice:self];
+}
+
+- (MTLAccelerationStructureSizes)accelerationStructureSizesWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor
+{
+    return phx_rt_calc_sizes(descriptor);
+}
+
+- (nullable id<MTLAccelerationStructure>)newAccelerationStructureWithSize:(NSUInteger)size
+{
+    return [[PhxMTLAccelerationStructure alloc] initWithDevice:self size:size];
+}
+
+- (nullable id<MTLAccelerationStructure>)newAccelerationStructureWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor
+{
+    const MTLAccelerationStructureSizes sz = phx_rt_calc_sizes(descriptor);
+    return [[PhxMTLAccelerationStructure alloc] initWithDevice:self size:sz.accelerationStructureSize];
+}
+
+- (MTLSizeAndAlign)heapAccelerationStructureSizeAndAlignWithSize:(NSUInteger)size
+{
+    const NSUInteger align = 256u;
+    if (size == 0u || size > NSUIntegerMax - (align - 1u)) {
+        return MTLSizeAndAlign{ 0u, align };
+    }
+    const NSUInteger sz = (size + align - 1u) & ~(align - 1u);
+    return MTLSizeAndAlign{ sz, align };
+}
+
+- (MTLSizeAndAlign)heapAccelerationStructureSizeAndAlignWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor
+{
+    const MTLAccelerationStructureSizes sz = phx_rt_calc_sizes(descriptor);
+    return [self heapAccelerationStructureSizeAndAlignWithSize:sz.accelerationStructureSize];
 }
 
 - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)descriptor
@@ -3540,6 +3744,52 @@ static bool phx_is_blocked_nn_library_path(NSString *path)
                                                options:options
                                             reflection:&refl
                                                  error:&err];
+        if (handler) {
+            handler(pso, refl, err);
+        }
+    });
+}
+
+- (id<MTLRenderPipelineState>)newRenderPipelineStateWithMeshDescriptor:(MTLMeshRenderPipelineDescriptor *)descriptor
+                                                               options:(MTLPipelineOption)options
+                                                            reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection
+                                                                 error:(NSError *__autoreleasing *)error
+{
+    (void)options;
+    if (reflection) {
+        *reflection = nil;
+    }
+    if (error) {
+        *error = nil;
+    }
+    PhxMTLRenderPipelineState *pso =
+        [[PhxMTLRenderPipelineState alloc] initWithDevice:self
+                                           meshDescriptor:descriptor
+                                                    error:error];
+    if (pso && reflection && options != MTLPipelineOptionNone) {
+        PhxMTLRenderPipelineReflection *r = [[PhxMTLRenderPipelineReflection alloc] init];
+        r->_objectBindings = pso->_objFn ? [pso->_objFn phxArguments] : @[];
+        r->_meshBindings = pso->_meshFn ? [pso->_meshFn phxArguments] : @[];
+        r->_fragmentArguments = pso->_psFn ? [pso->_psFn phxArguments] : @[];
+        *reflection = (MTLRenderPipelineReflection *)r;
+    }
+    return pso;
+}
+
+- (void)newRenderPipelineStateWithMeshDescriptor:(MTLMeshRenderPipelineDescriptor *)descriptor
+                                         options:(MTLPipelineOption)options
+                               completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)completionHandler
+{
+    MTLMeshRenderPipelineDescriptor *descCopy = [descriptor copy];
+    MTLNewRenderPipelineStateWithReflectionCompletionHandler handler = [completionHandler copy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *err = nil;
+        MTLRenderPipelineReflection *refl = nil;
+        id<MTLRenderPipelineState> pso =
+            [self newRenderPipelineStateWithMeshDescriptor:descCopy
+                                                   options:options
+                                                reflection:&refl
+                                                     error:&err];
         if (handler) {
             handler(pso, refl, err);
         }

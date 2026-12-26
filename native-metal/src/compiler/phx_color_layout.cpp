@@ -730,3 +730,199 @@ extern "C" int phx_compute_gfx11_color_layout(uint32_t bpe,
                                              is_render_target, false,
                                              gb_addr_config, out);
 }
+
+extern "C" int phx_compute_gfx11_sparse_layout(uint32_t bpe,
+                                               uint32_t blk_w,
+                                               uint32_t blk_h,
+                                               phx_tex_dim_t dim,
+                                               uint32_t width,
+                                               uint32_t height,
+                                               uint32_t depth,
+                                               uint32_t array_layers,
+                                               uint32_t num_levels,
+                                               uint32_t samples,
+                                               bool is_render_target,
+                                               uint32_t gb_addr_config,
+                                               phx_sparse_layout_t *out)
+{
+    if (!out) return -EINVAL;
+    std::memset(out, 0, sizeof(*out));
+    if (!valid_bpe(bpe) || width == 0u || width > kPhxMaxDim ||
+        num_levels == 0u || num_levels > PHX_COLOR_MAX_MIP_LEVELS ||
+        !valid_samples(samples) || (blk_w != 1u && blk_w != 4u) ||
+        blk_h != blk_w || (blk_w > 1u && samples > 1u)) {
+        return -EINVAL;
+    }
+
+    bool is_3d = false, is_cube = false, is_array = false;
+    uint32_t eff_height = height;
+    uint32_t eff_depth = 1u;
+    uint32_t eff_layers = array_layers;
+    switch (dim) {
+    case PHX_TEX_DIM_2D:
+        if (height == 0u || height > kPhxMaxDim || depth != 1u ||
+            array_layers == 0u || array_layers > kPhxMaxArrayLayers ||
+            (samples > 1u && num_levels > 1u)) return -EINVAL;
+        if (array_layers > 1u) is_array = true;
+        break;
+    case PHX_TEX_DIM_2D_ARRAY:
+        if (height == 0u || height > kPhxMaxDim || depth != 1u ||
+            array_layers == 0u || array_layers > kPhxMaxArrayLayers || samples != 1u) return -EINVAL;
+        is_array = true;
+        break;
+    case PHX_TEX_DIM_3D:
+        if (height == 0u || height > kPhxMaxDim || depth == 0u || depth > kPhxMaxDepth || samples != 1u) return -EINVAL;
+        is_3d = true;
+        eff_depth = depth;
+        eff_layers = 1u;
+        break;
+    case PHX_TEX_DIM_CUBE:
+        if (height != width || depth != 1u || samples != 1u) return -EINVAL;
+        is_cube = true;
+        eff_layers = 6u;
+        break;
+    case PHX_TEX_DIM_CUBE_ARRAY:
+        if (height != width || depth != 1u || array_layers < 6u || array_layers > 2046u ||
+            (array_layers % 6u) != 0u || samples != 1u) return -EINVAL;
+        is_array = true;
+        break;
+    case PHX_TEX_DIM_2D_MSAA:
+        if (height == 0u || height > kPhxMaxDim || depth != 1u ||
+            array_layers == 0u || array_layers > kPhxMaxArrayLayers || num_levels != 1u) return -EINVAL;
+        if (array_layers > 1u) is_array = true;
+        break;
+    default:
+        return -ENOTSUP;
+    }
+
+    const bool is_bc = (blk_w > 1u || blk_h > 1u);
+    uint64_t surf_flags = RADEON_SURF_PRT | RADEON_SURF_DISABLE_DCC |
+                          RADEON_SURF_NO_FMASK | RADEON_SURF_SHAREABLE;
+    if (!is_render_target || is_bc) {
+        surf_flags |= RADEON_SURF_NO_RENDER_TARGET;
+    }
+
+    const uint32_t cfg = (gb_addr_config != 0u) ? gb_addr_config : kPhxDefaultGbAddrConfig;
+    std::lock_guard<std::mutex> lock(g_color_layout_cache.mutex);
+    const struct radeon_info *info = nullptr;
+    struct ac_addrlib *addrlib = get_addrlib_locked(g_color_layout_cache, cfg, &info);
+    if (!addrlib) return -ENOMEM;
+
+    struct ac_surf_config config;
+    std::memset(&config, 0, sizeof(config));
+    config.info.width = width;
+    config.info.height = eff_height;
+    config.info.depth = eff_depth;
+    config.info.samples = static_cast<uint8_t>(samples);
+    config.info.storage_samples = static_cast<uint8_t>(samples);
+    config.info.levels = static_cast<uint8_t>(num_levels);
+    config.info.array_size = static_cast<uint16_t>(is_3d ? 1u : eff_layers);
+    config.is_1d = false;
+    config.is_3d = is_3d;
+    config.is_cube = is_cube;
+    config.is_array = is_array;
+    config.blk_w = static_cast<uint8_t>(blk_w);
+    config.blk_h = static_cast<uint8_t>(blk_h);
+    config.bpe = static_cast<uint8_t>(bpe);
+    config.surf_flags = surf_flags;
+    config.modifier = DRM_FORMAT_MOD_INVALID;
+
+    struct radeon_surf surf;
+    std::memset(&surf, 0, sizeof(surf));
+    int r = ac_compute_surface(addrlib, info, &config, RADEON_SURF_MODE_2D, &surf);
+    if (r != 0 || surf.u.gfx9.swizzle_mode == 0u) {
+        config.surf_flags |= RADEON_SURF_FORCE_SWIZZLE_MODE;
+        config.gfx9.swizzle_mode = (is_3d && !is_render_target) ? kPhxSw64KbSX : kPhxSw64KbRX;
+        std::memset(&surf, 0, sizeof(surf));
+        r = ac_compute_surface(addrlib, info, &config, RADEON_SURF_MODE_2D, &surf);
+        if (r != 0 || surf.u.gfx9.swizzle_mode == 0u) {
+            return -EIO;
+        }
+    }
+    if (surf.total_size == 0u || surf.prt_tile_width == 0u || surf.prt_tile_height == 0u) {
+        return -EIO;
+    }
+
+    const uint64_t align = (surf.alignment_log2 < 63u) ? (uint64_t{1} << surf.alignment_log2) : 65536ull;
+    const uint64_t total_va = (surf.total_size + PHX_SPARSE_TILE_BYTES - 1ull) & ~(PHX_SPARSE_TILE_BYTES - 1ull);
+    const uint64_t slice_sz = surf.u.gfx9.surf_slice_size ? surf.u.gfx9.surf_slice_size : total_va;
+
+    phx_color_layout_v2_t &c = out->color;
+    c.swizzle_mode = surf.u.gfx9.swizzle_mode;
+    c.surf_size = total_va;
+    c.surf_alignment = (align < PHX_SPARSE_TILE_BYTES) ? PHX_SPARSE_TILE_BYTES : align;
+    c.slice_size = slice_sz;
+    c.pitch_pixels = surf.u.gfx9.surf_pitch;
+    c.epitch = surf.u.gfx9.epitch;
+    c.tile_swizzle = 0u; /* PRT requires pipeBankXor == 0 */
+    c.dim = dim;
+    c.width = width;
+    c.height = eff_height;
+    c.depth = eff_depth;
+    c.array_layers = eff_layers;
+    c.num_levels = num_levels;
+    c.samples = samples;
+    c.is_linear = false;
+    c.blk_w = blk_w;
+    c.blk_h = blk_h;
+    c.base_mip_width = surf.u.gfx9.base_mip_width;
+    c.base_mip_height = surf.u.gfx9.base_mip_height;
+
+    out->tile_width_blks = surf.prt_tile_width;
+    out->tile_height_blks = surf.prt_tile_height;
+    out->tile_depth_blks = surf.prt_tile_depth ? surf.prt_tile_depth : 1u;
+    out->tile_width_texels = out->tile_width_blks * blk_w;
+    out->tile_height_texels = out->tile_height_blks * blk_h;
+    out->tile_depth_texels = out->tile_depth_blks;
+    out->first_mip_in_tail = (surf.first_mip_tail_level < num_levels)
+                                 ? surf.first_mip_tail_level
+                                 : num_levels;
+    out->total_va_bytes = total_va;
+
+    for (uint32_t lvl = 0u; lvl < num_levels; ++lvl) {
+        uint32_t mw = width >> lvl;
+        uint32_t mh = eff_height >> lvl;
+        uint32_t md = eff_depth >> lvl;
+        c.mips[lvl].width = mw ? mw : 1u;
+        c.mips[lvl].height = mh ? mh : 1u;
+        c.mips[lvl].depth = md ? md : 1u;
+        out->prt_level_offset[lvl] = surf.u.gfx9.prt_level_offset[lvl];
+        out->prt_level_pitch[lvl] = surf.u.gfx9.prt_level_pitch[lvl];
+    }
+
+    if (out->first_mip_in_tail < num_levels) {
+        /* On GFX10/11 64 KiB PRT surfaces, all tail mip levels pack into one 64 KiB macro-block
+         * at prt_level_offset[first_mip_in_tail] & ~65535 (preceding higher mip levels). */
+        out->tail_size_bytes = PHX_SPARSE_TILE_BYTES;
+    } else {
+        out->tail_size_bytes = 0ull;
+    }
+
+    return 0;
+}
+
+extern "C" int phx_compute_gfx11_sparse_tile_size(uint32_t bpe,
+                                                  uint32_t blk_w,
+                                                  uint32_t blk_h,
+                                                  phx_tex_dim_t dim,
+                                                  uint32_t samples,
+                                                  uint32_t gb_addr_config,
+                                                  uint32_t *out_w,
+                                                  uint32_t *out_h,
+                                                  uint32_t *out_d)
+{
+    if (!out_w || !out_h || !out_d) return -EINVAL;
+    phx_sparse_layout_t sl{};
+    const uint32_t probe_d = (dim == PHX_TEX_DIM_3D) ? 64u : 1u;
+    const uint32_t probe_l = (dim == PHX_TEX_DIM_CUBE || dim == PHX_TEX_DIM_CUBE_ARRAY) ? 6u : 1u;
+    int rc = phx_compute_gfx11_sparse_layout(bpe, blk_w, blk_h, dim,
+                                             1024u, 1024u, probe_d, probe_l,
+                                             1u, samples ? samples : 1u,
+                                             /*is_render_target=*/false,
+                                             gb_addr_config, &sl);
+    if (rc != 0) return rc;
+    *out_w = sl.tile_width_texels;
+    *out_h = sl.tile_height_texels;
+    *out_d = sl.tile_depth_texels;
+    return 0;
+}
