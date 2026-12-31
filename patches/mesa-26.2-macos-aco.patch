@@ -1,0 +1,603 @@
+diff --git a/meson.build b/meson.build
+index 3aed8ca..e006892 100644
+--- a/meson.build
++++ b/meson.build
+@@ -984,13 +984,7 @@ if with_clc
+   dep_clc = dependency('libclc')
+ endif
+ 
+-with_gfx_compute = [
+-  with_any_opengl,
+-  with_any_vk,
+-  with_clc,
+-  with_gallium_va and with_video_encode,
+-  with_gallium_mediafoundation and with_video_encode,
+-].contains(true)
++with_gfx_compute = true
+ if with_gfx_compute
+   pre_args += '-DHAVE_GFX_COMPUTE'
+ endif
+diff --git a/src/amd/addrlib/meson.build b/src/amd/addrlib/meson.build
+index 4f673b4..e12dea7 100644
+--- a/src/amd/addrlib/meson.build
++++ b/src/amd/addrlib/meson.build
+@@ -49,7 +49,7 @@ files_addrlib = files(
+ )
+ 
+ # Skip the addrlib definition of ADDR_FASTCALL so as not to use regparm.
+-cpp_args_addrlib = ['-DADDR_FASTCALL=', '-DADDR_ALLOW_SIMD=1']
++cpp_args_addrlib = ['-DADDR_FASTCALL=', '-DADDR_ALLOW_SIMD=1', '-DHAVE_TSERVER']
+ 
+ if host_machine.endian() == 'little'
+   cpp_args_addrlib += '-DLITTLEENDIAN_CPU'
+diff --git a/src/amd/common/ac_drm_fourcc.h b/src/amd/common/ac_drm_fourcc.h
+index 9ef1406..ae51e42 100644
+--- a/src/amd/common/ac_drm_fourcc.h
++++ b/src/amd/common/ac_drm_fourcc.h
+@@ -7,7 +7,7 @@
+ #ifndef AC_DRM_FOURCC_H
+ #define AC_DRM_FOURCC_H
+ 
+-#ifdef _WIN32
++#if defined(_WIN32) || !defined(HAVE_LIBDRM)
+ #include <stdint.h>
+ typedef uint64_t __u64;
+ #define DRM_FORMAT_MOD_VENDOR_NONE    0
+diff --git a/src/amd/common/ac_gpu_info.c b/src/amd/common/ac_gpu_info.c
+index 8211617..7ca3748 100644
+--- a/src/amd/common/ac_gpu_info.c
++++ b/src/amd/common/ac_gpu_info.c
+@@ -30,7 +30,8 @@
+ #define ASICREV_IS_MI200(r)      ASICREV_IS(r, MI200)
+ #define ASICREV_IS_GFX940(r)     ASICREV_IS(r, GFX940)
+ 
+-#ifdef _WIN32
++#if defined(_WIN32) || !defined(HAVE_LIBDRM)
++#include <errno.h>
+ static int drmGetCap(int fd, uint64_t capability, uint64_t *value)
+ {
+    return -EINVAL;
+@@ -42,10 +43,14 @@ static int drmGetDevice2(int fd, uint32_t flags, drmDevicePtr *device)
+ {
+    return -ENODEV;
+ }
++#ifdef _WIN32
+ static intptr_t readlink(const char *path, char *buf, size_t bufsiz)
+ {
+    return -1;
+ }
++#else
++#include <unistd.h>
++#endif
+ static char *
+ drmGetFormatModifierName(uint64_t modifier)
+ {
+diff --git a/src/amd/common/ac_linux_drm.h b/src/amd/common/ac_linux_drm.h
+index 3843b25..96d8b30 100644
+--- a/src/amd/common/ac_linux_drm.h
++++ b/src/amd/common/ac_linux_drm.h
+@@ -9,7 +9,7 @@
+ #include <stdbool.h>
+ #include <stdint.h>
+ 
+-#if !defined(_WIN32)
++#if !defined(_WIN32) && defined(HAVE_LIBDRM)
+ #include "drm-uapi/amdgpu_drm.h"
+ #include "amdgpu.h"
+ #else
+@@ -318,14 +318,14 @@ struct drm_amdgpu_userq_wait;
+ struct amdgpu_va;
+ typedef struct amdgpu_va *amdgpu_va_handle;
+ 
+-#endif /* !defined(_WIN32) */
++#endif /* !defined(_WIN32) && defined(HAVE_LIBDRM) */
+ 
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+ 
+-/* All functions are static inline stubs on Windows. */
+-#ifdef _WIN32
++/* All functions are static inline stubs on Windows or without libdrm. */
++#if defined(_WIN32) || !defined(HAVE_LIBDRM)
+ #define __U_STUB__
+ #endif
+ #include "util/u_stub.h"
+@@ -336,7 +336,7 @@ struct util_sync_provider;
+ struct radeon_info;
+ 
+ typedef union ac_drm_bo {
+-#ifdef _WIN32
++#if defined(_WIN32) || !defined(HAVE_LIBDRM)
+    void *abo;
+ #else
+    amdgpu_bo_handle abo;
+diff --git a/src/amd/common/ac_surface.c b/src/amd/common/ac_surface.c
+index 51100cf..421dafb 100644
+--- a/src/amd/common/ac_surface.c
++++ b/src/amd/common/ac_surface.c
+@@ -23,7 +23,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ 
+-#ifdef _WIN32
++#if defined(_WIN32) || !defined(HAVE_LIBDRM)
+ #define AMDGPU_TILING_ARRAY_MODE_SHIFT			0
+ #define AMDGPU_TILING_ARRAY_MODE_MASK			0xf
+ #define AMDGPU_TILING_PIPE_CONFIG_SHIFT			4
+diff --git a/src/amd/common/meson.build b/src/amd/common/meson.build
+index d0ff6c7..15a0b0c 100644
+--- a/src/amd/common/meson.build
++++ b/src/amd/common/meson.build
+@@ -198,14 +198,14 @@ if with_gfx_compute
+   )
+ endif
+ 
+-if not with_platform_windows
++if not with_platform_windows and dep_libdrm_amdgpu.found()
+   amd_common_files += files(
+     'ac_linux_drm.c',
+   )
+ endif
+ 
+ link_with = [ libamdgpu_addrlib ]
+-c_args = ['-DADDR_FASTCALL=']
++c_args = ['-DADDR_FASTCALL=', '-DHAVE_TSERVER']
+ if with_amdgpu_virtio
+   c_args += ['-DHAVE_AMDGPU_VIRTIO', '-DENABLE_DRM_AMDGPU']
+   amd_common_files += files(
+diff --git a/src/amd/compiler/aco_live_var_analysis.cpp b/src/amd/compiler/aco_live_var_analysis.cpp
+index dcc9338..abfc852 100644
+--- a/src/amd/compiler/aco_live_var_analysis.cpp
++++ b/src/amd/compiler/aco_live_var_analysis.cpp
+@@ -83,6 +83,43 @@ struct live_ctx {
+    Program* program;
+    int32_t worklist;
+    uint32_t handled_once;
++   std::vector<uint64_t> dirty_words;
++
++   void init_dirty(size_t n)
++   {
++      size_t nw = (n + 63u) / 64u;
++      dirty_words.assign(nw, ~uint64_t(0));
++      if (nw && (n & 63u))
++         dirty_words.back() = (uint64_t(1) << (n & 63u)) - 1u;
++   }
++
++   void mark_dirty(unsigned idx)
++   {
++      dirty_words[idx >> 6] |= (uint64_t(1) << (idx & 63u));
++      worklist = std::max<int32_t>(worklist, (int32_t)idx);
++   }
++
++   int32_t pop_highest_dirty()
++   {
++      if (worklist < 0)
++         return -1;
++      int32_t w = worklist >> 6;
++      uint32_t bit = (uint32_t)(worklist & 63);
++      uint64_t mask = (bit == 63u) ? ~uint64_t(0) : ((uint64_t(1) << (bit + 1u)) - 1u);
++      uint64_t word = dirty_words[w] & mask;
++      while (!word) {
++         if (--w < 0) {
++            worklist = -1;
++            return -1;
++         }
++         word = dirty_words[w];
++      }
++      unsigned hi = 63u - (unsigned)__builtin_clzll(word);
++      dirty_words[w] &= ~(uint64_t(1) << hi);
++      int32_t idx = (w << 6) | (int32_t)hi;
++      worklist = idx - 1;
++      return idx;
++   }
+ };
+ 
+ bool
+@@ -495,7 +532,7 @@ process_live_temps_per_block(live_ctx& ctx, Block* block)
+             insn->opcode == aco_opcode::p_phi ? block->logical_preds : block->linear_preds;
+          for (unsigned i = 0; i < preds.size(); i++) {
+             if (insn->operands[i].isTemp())
+-               ctx.worklist = std::max<int>(ctx.worklist, preds[i]);
++               ctx.mark_dirty(preds[i]);
+          }
+       }
+       definition.setKill(!n);
+@@ -521,7 +558,10 @@ process_live_temps_per_block(live_ctx& ctx, Block* block)
+       if (block->linear_preds.size()) {
+          assert(block->logical_preds.empty() ||
+                 block->logical_preds.back() <= block->linear_preds.back());
+-         ctx.worklist = std::max<int>(ctx.worklist, block->linear_preds.back());
++         for (unsigned pred : block->linear_preds)
++            ctx.mark_dirty(pred);
++         for (unsigned pred : block->logical_preds)
++            ctx.mark_dirty(pred);
+       } else {
+          ASSERTED bool is_valid = validate_ir(ctx.program);
+          assert(!is_valid);
+@@ -719,13 +759,14 @@ live_var_analysis(Program* program)
+ 
+    live_ctx ctx;
+    ctx.program = program;
+-   ctx.worklist = program->blocks.size() - 1;
++   ctx.worklist = (int32_t)program->blocks.size() - 1;
+    ctx.handled_once = program->blocks.size();
++   ctx.init_dirty(program->blocks.size());
+ 
+    /* this implementation assumes that the block idx corresponds to the block's position in
+     * program->blocks vector */
+-   while (ctx.worklist >= 0) {
+-      process_live_temps_per_block(ctx, &program->blocks[ctx.worklist--]);
++   for (int32_t idx = ctx.pop_highest_dirty(); idx >= 0; idx = ctx.pop_highest_dirty()) {
++      process_live_temps_per_block(ctx, &program->blocks[idx]);
+    }
+ 
+    /* calculate the program's register demand and number of waves */
+diff --git a/src/amd/compiler/aco_lower_to_cssa.cpp b/src/amd/compiler/aco_lower_to_cssa.cpp
+index 4268e21..ebba1c1 100644
+--- a/src/amd/compiler/aco_lower_to_cssa.cpp
++++ b/src/amd/compiler/aco_lower_to_cssa.cpp
+@@ -270,6 +270,8 @@ try_merge_merge_set(cssa_ctx& ctx, Temp dst, merge_set& set_b)
+    auto def_node_it = ctx.merge_node_table.find(dst.id());
+    uint32_t index = def_node_it->second.index;
+    merge_set& set_a = ctx.merge_sets[index];
++   if (set_a.size() + set_b.size() > 64u)
++      return false;
+    std::vector<Temp> dom; /* stack of the traversal */
+    merge_set union_set;   /* the new merged merge-set */
+    uint32_t i_a = 0;
+diff --git a/src/amd/compiler/aco_spill.cpp b/src/amd/compiler/aco_spill.cpp
+index 3e238f1..bc5b684 100644
+--- a/src/amd/compiler/aco_spill.cpp
++++ b/src/amd/compiler/aco_spill.cpp
+@@ -75,8 +75,9 @@ struct spill_ctx {
+    std::vector<loop_info> loop;
+ 
+    std::vector<use_info> ssa_infos;
+-   std::vector<std::pair<RegClass, std::unordered_set<uint32_t>>> interferences;
++   std::vector<std::pair<RegClass, std::vector<uint32_t>>> interferences;
+    std::vector<std::vector<uint32_t>> affinities;
++   std::vector<uint32_t> affinity_group;
+    std::vector<bool> is_reloaded;
+    aco::unordered_map<Temp, remat_info> remat;
+    std::set<Instruction*> unused_remats;
+@@ -107,61 +108,89 @@ struct spill_ctx {
+ 
+    void add_affinity(uint32_t first, uint32_t second)
+    {
+-      unsigned found_first = affinities.size();
+-      unsigned found_second = affinities.size();
+-      for (unsigned i = 0; i < affinities.size(); i++) {
+-         std::vector<uint32_t>& vec = affinities[i];
+-         for (uint32_t entry : vec) {
+-            if (entry == first)
+-               found_first = i;
+-            else if (entry == second)
+-               found_second = i;
+-         }
+-      }
+-      if (found_first == affinities.size() && found_second == affinities.size()) {
++      if (first == second)
++         return;
++      uint32_t g1 = affinity_group[first];
++      uint32_t g2 = affinity_group[second];
++      if (g1 == UINT32_MAX && g2 == UINT32_MAX) {
++         uint32_t gid = (uint32_t)affinities.size();
+          affinities.emplace_back(std::vector<uint32_t>({first, second}));
+-      } else if (found_first < affinities.size() && found_second == affinities.size()) {
+-         affinities[found_first].push_back(second);
+-      } else if (found_second < affinities.size() && found_first == affinities.size()) {
+-         affinities[found_second].push_back(first);
+-      } else if (found_first != found_second) {
+-         /* merge second into first */
+-         affinities[found_first].insert(affinities[found_first].end(),
+-                                        affinities[found_second].begin(),
+-                                        affinities[found_second].end());
+-         affinities.erase(std::next(affinities.begin(), found_second));
+-      } else {
+-         assert(found_first == found_second);
++         affinity_group[first] = gid;
++         affinity_group[second] = gid;
++      } else if (g1 != UINT32_MAX && g2 == UINT32_MAX) {
++         affinities[g1].push_back(second);
++         affinity_group[second] = g1;
++      } else if (g2 != UINT32_MAX && g1 == UINT32_MAX) {
++         affinities[g2].push_back(first);
++         affinity_group[first] = g2;
++      } else if (g1 != g2) {
++         if (affinities[g1].size() < affinities[g2].size())
++            std::swap(g1, g2);
++         for (uint32_t entry : affinities[g2])
++            affinity_group[entry] = g1;
++         affinities[g1].insert(affinities[g1].end(),
++                               affinities[g2].begin(),
++                               affinities[g2].end());
++         affinities[g2].clear();
+       }
+    }
+ 
+    uint32_t add_to_spills(Temp to_spill, aco::unordered_map<Temp, uint32_t>& spills)
+    {
+       const uint32_t spill_id = allocate_spill_id(to_spill.regClass());
+-      for (auto pair : spills)
+-         add_interference(spill_id, pair.second);
++      const RegType my_type = to_spill.type();
++      /* Directed (hi -> lo) interference storage: spill_id is strictly greater than
++       * every existing spill ID, so append all live neighbors directly into
++       * interferences[spill_id] with zero random writes to older vectors. */
++      auto& vec = interferences[spill_id].second;
++      vec.reserve(spills.size() + (loop.empty() ? 0u : loop.back().spills.size()));
++      for (const auto& pair : spills) {
++         if (interferences[pair.second].first.type() == my_type)
++            vec.push_back(pair.second);
++      }
+       if (!loop.empty()) {
+-         for (auto pair : loop.back().spills)
+-            add_interference(spill_id, pair.second);
++         for (const auto& pair : loop.back().spills) {
++            if (interferences[pair.second].first.type() != my_type)
++               continue;
++            auto it = spills.find(pair.first);
++            if (it == spills.end() || it->second != pair.second)
++               vec.push_back(pair.second);
++         }
+       }
+ 
+       spills[to_spill] = spill_id;
+       return spill_id;
+    }
+ 
++   static void push_interference(std::vector<uint32_t>& vec, uint32_t val)
++   {
++      if (!vec.empty() && vec.back() == val)
++         return;
++      if (vec.size() >= 256u && vec.size() == vec.capacity()) {
++         std::sort(vec.begin(), vec.end());
++         vec.erase(std::unique(vec.begin(), vec.end()), vec.end());
++         if (vec.size() * 4u > vec.capacity() * 3u)
++            vec.reserve(vec.capacity() * 2u);
++      }
++      vec.push_back(val);
++   }
++
+    void add_interference(uint32_t first, uint32_t second)
+    {
++      if (first == second)
++         return;
+       if (interferences[first].first.type() != interferences[second].first.type())
+          return;
+ 
+-      bool inserted = interferences[first].second.insert(second).second;
+-      if (inserted)
+-         interferences[second].second.insert(first);
++      uint32_t hi = first > second ? first : second;
++      uint32_t lo = first > second ? second : first;
++      push_interference(interferences[hi].second, lo);
+    }
+ 
+    uint32_t allocate_spill_id(RegClass rc)
+    {
+-      interferences.emplace_back(rc, std::unordered_set<uint32_t>());
++      interferences.emplace_back(rc, std::vector<uint32_t>());
++      affinity_group.push_back(UINT32_MAX);
+       is_reloaded.push_back(false);
+       return next_spill_id++;
+    }
+@@ -447,6 +476,11 @@ init_live_in_vars(spill_ctx& ctx, Block* block, unsigned block_idx)
+    if (block->linear_preds.size() == 1 && !(block->kind & block_kind_loop_exit)) {
+       /* keep variables spilled */
+       unsigned pred_idx = block->linear_preds[0];
++      size_t est_spills = ctx.spills_exit[pred_idx].size();
++      if (!block->logical_preds.empty() && block->logical_preds[0] != pred_idx)
++         est_spills += ctx.spills_exit[block->logical_preds[0]].size();
++      if (est_spills)
++         ctx.spills_entry[block_idx].reserve(est_spills);
+       for (std::pair<Temp, uint32_t> pair : ctx.spills_exit[pred_idx]) {
+          if (pair.first.type() != RegType::sgpr)
+             continue;
+@@ -1163,6 +1197,8 @@ spill_block(spill_ctx& ctx, unsigned block_idx)
+    }
+ 
+    assert(ctx.spills_exit[block_idx].empty());
++   if (!ctx.spills_entry[block_idx].empty())
++      ctx.spills_exit[block_idx].reserve(ctx.spills_entry[block_idx].size());
+    ctx.spills_exit[block_idx] = ctx.spills_entry[block_idx];
+    process_block(ctx, block_idx, block, spilled_registers);
+ 
+@@ -1394,7 +1430,9 @@ spill_vgpr(spill_ctx& ctx, Block& block, std::vector<aco_ptr<Instruction>>& inst
+       for (unsigned i = 0; i < temp.size(); i++) {
+          Temp elem = split->definitions[i].getTemp();
+          if (i < lds_slots) {
+-            bld.ds(aco_opcode::ds_write_addtid_b32, bld.m0(ctx.lds_m0_zero), elem, lds_offset);
++            Instruction* instr =
++               bld.ds(aco_opcode::ds_write_addtid_b32, bld.m0(ctx.lds_m0_zero), elem, lds_offset);
++            instr->ds().sync = memory_sync_info(storage_vgpr_spill, semantic_private);
+             lds_offset += workgroup_size * 4;
+          } else if (ctx.program->gfx_level >= GFX9) {
+             bld.scratch(aco_opcode::scratch_store_dword, Operand(v1), ctx.scratch_rsrc, elem,
+@@ -1409,7 +1447,9 @@ spill_vgpr(spill_ctx& ctx, Block& block, std::vector<aco_ptr<Instruction>>& inst
+          }
+       }
+    } else if (lds_slots) {
+-      bld.ds(aco_opcode::ds_write_addtid_b32, bld.m0(ctx.lds_m0_zero), temp, lds_offset);
++      Instruction* instr =
++         bld.ds(aco_opcode::ds_write_addtid_b32, bld.m0(ctx.lds_m0_zero), temp, lds_offset);
++      instr->ds().sync = memory_sync_info(storage_vgpr_spill, semantic_private);
+    } else if (ctx.program->gfx_level >= GFX9) {
+       bld.scratch(aco_opcode::scratch_store_dword, Operand(v1), ctx.scratch_rsrc, temp, offset,
+                   memory_sync_info(storage_vgpr_spill, semantic_private));
+@@ -1457,8 +1497,10 @@ reload_vgpr(spill_ctx& ctx, Block& block, std::vector<aco_ptr<Instruction>>& ins
+          Temp tmp = bld.tmp(v1.resize(MIN2(def.bytes() - i * 4, 4)));
+          vec->operands[i] = Operand(tmp);
+          if (i < lds_slots) {
+-            bld.ds(aco_opcode::ds_read_addtid_b32, Definition(tmp), bld.m0(ctx.lds_m0_zero),
+-                   lds_offset);
++            Instruction* instr =
++               bld.ds(aco_opcode::ds_read_addtid_b32, Definition(tmp), bld.m0(ctx.lds_m0_zero),
++                      lds_offset);
++            instr->ds().sync = memory_sync_info(storage_vgpr_spill, semantic_private);
+             lds_offset += workgroup_size * 4;
+          } else if (ctx.program->gfx_level >= GFX9) {
+             bld.scratch(aco_opcode::scratch_load_dword, Definition(tmp), Operand(v1),
+@@ -1476,7 +1518,9 @@ reload_vgpr(spill_ctx& ctx, Block& block, std::vector<aco_ptr<Instruction>>& ins
+       }
+       bld.insert(vec);
+    } else if (lds_slots) {
+-      bld.ds(aco_opcode::ds_read_addtid_b32, def, bld.m0(ctx.lds_m0_zero), lds_offset);
++      Instruction* instr =
++         bld.ds(aco_opcode::ds_read_addtid_b32, def, bld.m0(ctx.lds_m0_zero), lds_offset);
++      instr->ds().sync = memory_sync_info(storage_vgpr_spill, semantic_private);
+    } else if (ctx.program->gfx_level >= GFX9) {
+       bld.scratch(aco_opcode::scratch_load_dword, def, Operand(v1), ctx.scratch_rsrc, offset,
+                   memory_sync_info(storage_vgpr_spill, semantic_private));
+@@ -1543,7 +1587,7 @@ assign_spill_slots_helper(spill_ctx& ctx, RegType type, std::vector<bool>& is_as
+ 
+    /* assign slots for ids with affinities first */
+    for (std::vector<uint32_t>& vec : ctx.affinities) {
+-      if (ctx.interferences[vec[0]].first.type() != type)
++      if (vec.empty() || ctx.interferences[vec[0]].first.type() != type)
+          continue;
+ 
+       for (unsigned id : vec) {
+@@ -1564,6 +1608,17 @@ assign_spill_slots_helper(spill_ctx& ctx, RegType type, std::vector<bool>& is_as
+             is_assigned[id] = true;
+          }
+       }
++
++      /* Propagate out-of-order affinity assignments to any unassigned lower-id
++       * neighbor (since edges are stored directed as hi -> lo). */
++      for (unsigned id : vec) {
++         if (!ctx.is_reloaded[id])
++            continue;
++         for (unsigned other : ctx.interferences[id].second) {
++            if (!is_assigned[other] && ctx.is_reloaded[other])
++               ctx.interferences[other].second.push_back(id);
++         }
++      }
+    }
+ 
+    /* assign slots for ids without affinities */
+@@ -1623,6 +1678,8 @@ assign_spill_slots(spill_ctx& ctx, unsigned spills_to_vgpr)
+ 
+    /* first, handle affinities: just merge all interferences into both spill ids */
+    for (std::vector<uint32_t>& vec : ctx.affinities) {
++      if (vec.empty())
++         continue;
+       for (unsigned i = 0; i < vec.size(); i++) {
+          for (unsigned j = i + 1; j < vec.size(); j++) {
+             assert(vec[i] != vec[j]);
+@@ -1644,6 +1701,8 @@ assign_spill_slots(spill_ctx& ctx, unsigned spills_to_vgpr)
+       assert(is_assigned[id] || !ctx.is_reloaded[id]);
+ 
+    for (std::vector<uint32_t>& vec : ctx.affinities) {
++      if (vec.empty())
++         continue;
+       for (unsigned i = 0; i < vec.size(); i++) {
+          for (unsigned j = i + 1; j < vec.size(); j++) {
+             assert(is_assigned[vec[i]] == is_assigned[vec[j]]);
+diff --git a/src/amd/compiler/aco_util.h b/src/amd/compiler/aco_util.h
+index 82d754f..b36627f 100644
+--- a/src/amd/compiler/aco_util.h
++++ b/src/amd/compiler/aco_util.h
+@@ -266,18 +266,22 @@ public:
+ 
+    void* allocate(size_t size, size_t alignment)
+    {
+-      buffer->current_idx = align(buffer->current_idx, alignment);
++      buffer->current_idx = align64(buffer->current_idx, alignment);
+       if (buffer->current_idx + size <= buffer->data_size) {
+          uint8_t* ptr = &buffer->data[buffer->current_idx];
+          buffer->current_idx += size;
+          return ptr;
+       }
+ 
+-      /* create new larger buffer */
++      /* create new larger buffer (cap doubling at 256 MiB to avoid multi-GiB over-allocation) */
++      constexpr size_t max_chunk_size = 256ull * 1024ull * 1024ull;
+       size_t total_size = buffer->data_size + sizeof(Buffer);
+-      do {
++      if (total_size < max_chunk_size) {
++         total_size = MIN2(total_size * 2, max_chunk_size);
++      }
++      while (total_size - sizeof(Buffer) < size) {
+          total_size *= 2;
+-      } while (total_size - sizeof(Buffer) < size);
++      }
+       Buffer* next = buffer;
+       buffer = (Buffer*)malloc(total_size);
+       buffer->next = next;
+@@ -491,7 +495,7 @@ struct IDSet {
+       return std::make_pair(Iterator{this, it, id}, true);
+    }
+ 
+-   bool insert(const IDSet other)
++   bool insert(const IDSet& other)
+    {
+       bool inserted = false;
+ 
+@@ -557,7 +561,7 @@ struct IDSet {
+    size_t size() const
+    {
+       size_t bits_set = 0;
+-      for (auto block : words) {
++      for (const auto& block : words) {
+          for (uint64_t word : block.second)
+             bits_set += util_bitcount64(word);
+       }
+@@ -572,7 +576,7 @@ struct IDSet {
+    bool operator==(const IDSet& other) const
+    {
+       auto it = words.begin();
+-      for (auto block : other.words) {
++      for (const auto& block : other.words) {
+          if (block.second == block_t{0})
+             continue;
+          while (it != words.end() && it->second == block_t{0})
+diff --git a/src/amd/meson.build b/src/amd/meson.build
+index 92fe3d1..96a07bd 100644
+--- a/src/amd/meson.build
++++ b/src/amd/meson.build
+@@ -7,7 +7,7 @@ if with_tools.contains('drm-shim')
+   subdir('drm-shim')
+ endif
+ 
+-if with_amd_vk or with_gallium_radeonsi
++if true # ninpia: standalone ACO/NIR/common build
+   subdir('addrlib')
+   subdir('common')
+   if amd_with_llvm
+diff --git a/src/compiler/nir/nir_opt_loop.c b/src/compiler/nir/nir_opt_loop.c
+index 04384aa..cfabffc 100644
+--- a/src/compiler/nir/nir_opt_loop.c
++++ b/src/compiler/nir/nir_opt_loop.c
+@@ -572,11 +572,14 @@ merge_terminators(nir_builder *b, nir_if *dest_if, nir_if *src_if)
+    m_state.after_src_if = nir_after_cf_node(&src_if->cf_node);
+    m_state.old_break_block = break_blk;
+    m_state.continue_block = continue_blk_c.block;
+-   /* Use _safe because nir_rematerialize_deref_in_use_blocks might remove dead derefs. */
+-   nir_foreach_instr_reverse_safe(instr, m_state.continue_block) {
++   /* Rematerialize/delete derefs in forward order first: nir_deref_instr_remove_if_unused
++    * walks upward and removes parent derefs too, which invalidates reverse-safe iteration. */
++   nir_foreach_instr_safe(instr, m_state.continue_block) {
+       if (instr->type == nir_instr_type_deref)
+          nir_rematerialize_deref_in_use_blocks(nir_instr_as_deref(instr));
+-      else
++   }
++   nir_foreach_instr_reverse_safe(instr, m_state.continue_block) {
++      if (instr->type != nir_instr_type_deref)
+          nir_foreach_def(instr, insert_phis_after_terminator_merge, &m_state);
+    }
+ 
+diff --git a/src/meson.build b/src/meson.build
+index c36f44b..d885efd 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -83,7 +83,7 @@ endif
+ if with_vdrm
+   subdir('virtio/vdrm')
+ endif
+-if with_gallium_radeonsi or with_amd_vk or with_gallium_r300 or with_gallium_r600
++if true # ninpia: build amd/addrlib, amd/common, amd/compiler standalone
+   subdir('amd')
+ endif
+ if with_any_broadcom

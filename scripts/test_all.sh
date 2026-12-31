@@ -41,6 +41,11 @@ clang++ -arch x86_64 -mmacosx-version-min=15.0 -std=c++17 -O1 -g -fsanitize=addr
     "${ROOT}/daemons/test_ninpiappcd_unit.cpp" -o "${TMP_OUT}/test_ninpiappcd_unit"
 "${TMP_OUT}/test_ninpiappcd_unit"
 
+clang -arch x86_64 -mmacosx-version-min=15.0 -std=c11 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+    -I"${ROOT}/tools" \
+    "${ROOT}/tools/test_ninpia_ucode_hdr_unit.c" -o "${TMP_OUT}/test_ninpia_ucode_hdr_unit"
+"${TMP_OUT}/test_ninpia_ucode_hdr_unit"
+
 echo "=== [3/6] NinpiaVCN 4.0.2 ASan+UBSan DPB/Zero-Copy v2.1 tests ==="
 clang -arch x86_64 -mmacosx-version-min=15.0 -std=c11 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
     -I"${ROOT}/vcn" -framework CoreFoundation -framework IOKit -framework IOSurface \

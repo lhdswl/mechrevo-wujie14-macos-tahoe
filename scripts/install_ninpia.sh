@@ -105,7 +105,11 @@ mkdir -p "${BACKUP_DIR}/LaunchDaemons"
 [[ -d "/Applications/NinpiaBar.app" ]] && ditto "/Applications/NinpiaBar.app" "${BACKUP_DIR}/NinpiaBar.app"
 [[ -d "/Library/Extensions/PhxAccel.kext" ]] && ditto "/Library/Extensions/PhxAccel.kext" "${BACKUP_DIR}/PhxAccel.kext"
 KC="/Library/KernelCollections/AuxiliaryKernelExtensions.kc"
-[[ -f "${KC}" ]] && cp -p "${KC}" "${BACKUP_DIR}/AuxiliaryKernelExtensions.kc"
+if [[ -f "${KC}" ]]; then
+    cp -p "${KC}" "${BACKUP_DIR}/AuxiliaryKernelExtensions.kc"
+else
+    touch "${BACKUP_DIR}/no-prior-auxkc"
+fi
 for leg_ld in local.phxboot.plist local.phxcppcd.plist local.phxs0ixd.plist local.hdmid.plist local.vcnboot.plist; do
     [[ -f "/Library/LaunchDaemons/${leg_ld}" ]] && cp -p "/Library/LaunchDaemons/${leg_ld}" "${BACKUP_DIR}/LaunchDaemons/${leg_ld}"
 done
@@ -162,6 +166,14 @@ for vsrc in \
     [[ -f "${vsrc}" && ! -f "${NINPIA_SHARED}/display/vbios.bin" ]] && \
         install -m 0644 -o root -g wheel "${vsrc}" "${NINPIA_SHARED}/display/vbios.bin"
 done
+# Auto-extract host ACPI VFCT VBIOS if not yet present (running under sudo here)
+if [[ ! -s "${NINPIA_SHARED}/display/vbios.bin" && -x "${ROOT}/scripts/setup_deps.sh" ]]; then
+    bash "${ROOT}/scripts/setup_deps.sh" --vbios >/dev/null 2>&1 || true
+    if [[ -s "${ROOT}/firmware/vbios.bin" ]]; then
+        install -m 0644 -o root -g wheel "${ROOT}/firmware/vbios.bin" "${NINPIA_SHARED}/display/vbios.bin"
+        echo "  [OK] Auto-extracted host ACPI VFCT VBIOS -> ${NINPIA_SHARED}/display/vbios.bin"
+    fi
+fi
 if [[ -f "/Users/Shared/gpu/hdmi/edp_globals.txt" && ! -f "${NINPIA_SHARED}/display/edp_globals.txt" ]]; then
     install -m 0644 -o root -g wheel "/Users/Shared/gpu/hdmi/edp_globals.txt" "${NINPIA_SHARED}/display/edp_globals.txt"
 fi
@@ -311,33 +323,149 @@ if [[ "${MODE}" != "full" ]]; then
     exit 0
 fi
 
-echo "=== [4/5] Staging NinpiaDisplay.kext (/L/E) + NinpiaKMD/NinpiaS0ix (OC_EFI) ==="
+echo "=== [4/5] Pre-checking Firmware, SIP & OpenCore ESP, then Staging Kexts ==="
+# Mandatory firmware check BEFORE modifying AuxKC or OpenCore config.plist on --cutover
+MISSING_FW=()
+for req_fw in \
+    psp_13_0_4_toc.bin \
+    gc_11_0_1_pfp.bin gc_11_0_1_me.bin gc_11_0_1_mec.bin \
+    sdma_6_0_1.bin gc_11_0_1_mes_2.bin gc_11_0_1_mes1.bin \
+    gc_11_0_1_imu.bin gc_11_0_1_rlc.bin vcn_4_0_2.bin; do
+    [[ -s "${NINPIA_SHARED}/fw/${req_fw}" ]] || MISSING_FW+=("${req_fw}")
+done
+if [[ "${#MISSING_FW[@]}" -gt 0 ]]; then
+    echo "ERROR: Missing required AMD Phoenix microcode in ${NINPIA_SHARED}/fw/:" >&2
+    printf '  - %s\n' "${MISSING_FW[@]}" >&2
+    echo "Run 'bash ${ROOT}/scripts/setup_deps.sh --firmware' (or pass NINPIA_FW_DIR=/path/to/amdgpu-fw) first." >&2
+    if [[ "${CUTOVER}" -eq 1 ]]; then
+        echo "Aborted BEFORE touching AuxKC or OpenCore config.plist." >&2
+        exit 1
+    fi
+fi
+if [[ ! -s "${NINPIA_SHARED}/display/dcn_3_1_4_dmcub.bin" || ! -s "${NINPIA_SHARED}/display/vbios.bin" ]]; then
+    echo "  [WARN] dcn_3_1_4_dmcub.bin or vbios.bin missing in ${NINPIA_SHARED}/display/"
+    echo "         Boot, Metal 3 & VCN still work, but S0i3 wake and HDMI/DP require both files."
+fi
+if csrutil status 2>/dev/null | grep -Fq "enabled"; then
+    echo "  [WARN] SIP appears enabled (csrutil status). Set OpenCore csr-active-config=03080000 for kmutil AuxKC!" >&2
+fi
+
+# Safely locate the OpenCore ESP containing EFI/OC/config.plist (honors OC_EFI_DEV / OC_EFI_MNT)
+OC_DEV=""
+OC_MNT=""
+NEED_UNMOUNT=0
+find_oc_efi() {
+    if [[ -n "${OC_EFI_MNT:-}" ]]; then
+        [[ -f "${OC_EFI_MNT}/EFI/OC/config.plist" ]] || {
+            echo "ERROR: OC_EFI_MNT=${OC_EFI_MNT} does not contain EFI/OC/config.plist" >&2
+            return 1
+        }
+        OC_MNT="${OC_EFI_MNT}"
+        OC_DEV="$(df "${OC_MNT}" | awk 'NR==2{print $1}')"
+        return 0
+    fi
+    if [[ -n "${OC_EFI_DEV:-}" ]]; then
+        OC_DEV="${OC_EFI_DEV}"
+        OC_MNT="$(diskutil info "${OC_DEV}" 2>/dev/null | awk -F': +' '/Mount Point/{print $2}')"
+        if [[ -z "${OC_MNT}" ]]; then
+            diskutil mount "${OC_DEV}" >/dev/null
+            NEED_UNMOUNT=1
+            OC_MNT="$(diskutil info "${OC_DEV}" | awk -F': +' '/Mount Point/{print $2}')"
+        fi
+        [[ -n "${OC_MNT}" && -f "${OC_MNT}/EFI/OC/config.plist" ]] || {
+            [[ "${NEED_UNMOUNT}" -eq 1 ]] && diskutil unmount "${OC_DEV}" >/dev/null 2>&1 || true
+            echo "ERROR: OC_EFI_DEV=${OC_DEV} does not contain EFI/OC/config.plist" >&2
+            return 1
+        }
+        return 0
+    fi
+
+    # Probe EFI and small FAT32 (< 2 GiB) partitions via diskutil list -plist (never touches APFS/ext4/NTFS)
+    local cand_lines
+    cand_lines="$(python3 - <<'PY'
+import plistlib, subprocess
+raw = subprocess.check_output(["diskutil", "list", "-plist"])
+pl = plistlib.loads(raw)
+for d in pl.get("AllDisksAndPartitions", []):
+    for p in d.get("Partitions", []):
+        dev = p.get("DeviceIdentifier", "")
+        content = p.get("Content", "")
+        size = int(p.get("Size", 0))
+        mnt = p.get("MountPoint", "")
+        if not dev:
+            continue
+        if content == "EFI" or (content in ("Microsoft Basic Data", "DOS_FAT_32") and 0 < size <= 2 * 1024 * 1024 * 1024):
+            print(f"/dev/{dev}\t{mnt}")
+PY
+)"
+    local found_devs=()
+    local found_mnts=()
+    local found_premounted=()
+    while IFS=$'\t' read -r dev mnt; do
+        [[ -z "${dev}" ]] && continue
+        local did_ro=0
+        if [[ -z "${mnt}" ]]; then
+            if diskutil mount readOnly "${dev}" >/dev/null 2>&1; then
+                did_ro=1
+                mnt="$(diskutil info "${dev}" 2>/dev/null | awk -F': +' '/Mount Point/{print $2}')"
+            fi
+        fi
+        if [[ -n "${mnt}" && -f "${mnt}/EFI/OC/config.plist" ]]; then
+            found_devs+=("${dev}")
+            found_mnts+=("${mnt}")
+            found_premounted+=("$((1 - did_ro))")
+        fi
+        if [[ "${did_ro}" -eq 1 ]]; then
+            diskutil unmount "${dev}" >/dev/null 2>&1 || true
+        fi
+    done <<< "${cand_lines}"
+
+    if [[ "${#found_devs[@]}" -eq 0 ]]; then
+        echo "ERROR: Could not auto-detect an OpenCore ESP containing EFI/OC/config.plist." >&2
+        echo "Re-run with explicit device: OC_EFI_DEV=/dev/diskXsY sudo bash $0 --cutover" >&2
+        return 1
+    elif [[ "${#found_devs[@]}" -gt 1 ]]; then
+        echo "ERROR: Multiple OpenCore ESPs found; refusing to guess:" >&2
+        for i in "${!found_devs[@]}"; do
+            echo "  - ${found_devs[$i]}" >&2
+        done
+        echo "Re-run with explicit device: OC_EFI_DEV=/dev/diskXsY sudo bash $0 --cutover" >&2
+        return 1
+    fi
+    OC_DEV="${found_devs[0]}"
+    if [[ "${found_premounted[0]}" -eq 1 ]]; then
+        OC_MNT="${found_mnts[0]}"
+        NEED_UNMOUNT=0
+    else
+        diskutil mount "${OC_DEV}" >/dev/null
+        NEED_UNMOUNT=1
+        OC_MNT="$(diskutil info "${OC_DEV}" 2>/dev/null | awk -F': +' '/Mount Point/{print $2}')"
+    fi
+    return 0
+}
+
+find_oc_efi
+printf '%s\n' "${OC_DEV}" > "${BACKUP_DIR}/oc_dev.txt"
+
 rm -rf "/Library/Extensions/NinpiaDisplay.kext.new"
 ditto "${BUILD}/NinpiaDisplay.kext" "/Library/Extensions/NinpiaDisplay.kext.new"
 chown -R root:wheel "/Library/Extensions/NinpiaDisplay.kext.new"
 rm -rf "/Library/Extensions/NinpiaDisplay.kext"
 mv "/Library/Extensions/NinpiaDisplay.kext.new" "/Library/Extensions/NinpiaDisplay.kext"
 
-OC_DEV="/dev/disk0s2"
-OC_MNT="$(diskutil info "${OC_DEV}" | awk -F': +' '/Mount Point/{print $2}')"
-NEED_UNMOUNT=0
-if [[ -z "${OC_MNT}" ]]; then
-    diskutil mount "${OC_DEV}" >/dev/null
-    NEED_UNMOUNT=1
-    OC_MNT="$(diskutil info "${OC_DEV}" | awk -F': +' '/Mount Point/{print $2}')"
-fi
-[[ -n "${OC_MNT}" && -f "${OC_MNT}/EFI/OC/config.plist" ]] || {
-    echo "ERROR: OC_EFI (${OC_DEV}) config.plist not found" >&2
-    exit 1
-}
-
 cp "${OC_MNT}/EFI/OC/config.plist" "${OC_MNT}/EFI/OC/config.plist.bak-${TS}"
 cp "${OC_MNT}/EFI/OC/config.plist" "${BACKUP_DIR}/config.plist"
+# Update rollback symlinks only after config.plist is captured (so --userspace snapshots never shadow a full backup)
+if [[ ! -e "${ORIGIN_LINK}" ]]; then
+    ln -sfn "${BACKUP_DIR}" "${ORIGIN_LINK}"
+fi
+ln -sfn "${BACKUP_DIR}" "${LATEST_LINK}"
+mkdir -p "${OC_MNT}/EFI/OC/Kexts"
 rm -rf "${OC_MNT}/EFI/OC/Kexts/NinpiaS0ix.kext" "${OC_MNT}/EFI/OC/Kexts/NinpiaKMD.kext"
 ditto "${BUILD}/NinpiaS0ix.kext" "${OC_MNT}/EFI/OC/Kexts/NinpiaS0ix.kext"
 ditto "${BUILD}/NinpiaKMD.kext" "${OC_MNT}/EFI/OC/Kexts/NinpiaKMD.kext"
 sync
-echo "  [OK] Staged NinpiaS0ix.kext & NinpiaKMD.kext on ${OC_MNT}/EFI/OC/Kexts (backup: config.plist.bak-${TS})"
+echo "  [OK] Staged NinpiaS0ix.kext & NinpiaKMD.kext on ${OC_DEV} (${OC_MNT}/EFI/OC/Kexts, backup: config.plist.bak-${TS})"
 
 if [[ "${CUTOVER}" -ne 1 ]]; then
     [[ "${NEED_UNMOUNT}" -eq 1 ]] && diskutil unmount "${OC_DEV}" >/dev/null 2>&1 || true
@@ -411,16 +539,21 @@ with open(src, "rb") as f:
     pl = plistlib.load(f)
 
 kadd = pl.setdefault("Kernel", {}).setdefault("Add", [])
-disable_prefixes = ("PhxS0ix", "PhxCPPC", "PhxBringup")
+disable_prefixes = ("PhxS0ix", "PhxCPPC", "PhxBringup", "NootedRed", "WhateverGreen")
 seen = set()
+disabled_conflicts = []
 for item in kadd:
     bp = item.get("BundlePath", "")
     if any(bp.startswith(p) for p in disable_prefixes):
+        if item.get("Enabled"):
+            disabled_conflicts.append(bp)
         item["Enabled"] = False
     if bp in ("NinpiaS0ix.kext", "NinpiaKMD.kext"):
         item["Enabled"] = True
         item["Arch"] = "x86_64"
         seen.add(bp)
+if disabled_conflicts:
+    print("  [INFO] Disabled conflicting GPU/PM kexts in config.plist:", ", ".join(disabled_conflicts))
 
 def make_entry(name, comment):
     return {
@@ -448,6 +581,8 @@ if isinstance(ba, str):
     toks = [t for t in ba.split() if t.split("=", 1)[0] not in legacy_keys]
     if "-v" not in toks:
         toks.insert(0, "-v")
+    if "amfi=0x80" not in toks:
+        print("  [WARN] boot-args does not contain 'amfi=0x80' — ad-hoc signed Metal/VCN bundles require amfi=0x80 + AMFIPass.kext!")
     nv["boot-args"] = " ".join(toks)
 del_list = pl.setdefault("NVRAM", {}).setdefault("Delete", {}).setdefault(guid, [])
 if isinstance(del_list, list) and "boot-args" not in del_list:

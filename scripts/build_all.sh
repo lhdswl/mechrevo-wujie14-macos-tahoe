@@ -13,7 +13,20 @@ else
 fi
 [[ -d "${MKSDK}/Headers" ]] || {
     echo "ERROR: MacKernelSDK not found at ${MKSDK}." >&2
-    echo "Clone Acidanthera/MacKernelSDK into ${ROOT}/third_party/MacKernelSDK or set MAC_KERNEL_SDK." >&2
+    echo "Run 'make deps' (or 'bash scripts/setup_deps.sh --macksdk') or set MAC_KERNEL_SDK." >&2
+    exit 1
+}
+
+if [[ -n "${MESA_ACO_MK:-}" ]]; then
+    MESA_MK="${MESA_ACO_MK}"
+elif [[ -f "${ROOT}/third_party/mesa-aco/mesa_aco.mk" ]]; then
+    MESA_MK="${ROOT}/third_party/mesa-aco/mesa_aco.mk"
+else
+    MESA_MK="${ROOT}/../build-cache/mesa-aco/mesa_aco.mk"
+fi
+[[ -f "${MESA_MK}" ]] || {
+    echo "ERROR: Mesa 26.2 static ACO/NIR makefile not found at ${MESA_MK}." >&2
+    echo "Run 'make deps' (or 'bash scripts/setup_deps.sh --mesa') or set MESA_ACO_MK." >&2
     exit 1
 }
 

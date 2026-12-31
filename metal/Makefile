@@ -122,6 +122,9 @@ $(OBJ_DIR)/NinpiaMTLCommand.o: src/frontend/NinpiaMTLCommand.mm src/frontend/Nin
 bundle: $(OUT_BIN)
 
 $(OUT_BIN): $(FRONTEND_OBJS) $(CORE_OBJS) $(COMPILER_OBJS) src/frontend/NinpiaMTLDriver_Info.plist | $(OBJ_DIR)
+ifndef MESA_ACO_BUILD
+	$(error Mesa 26.2 static NIR/ACO/Addrlib not found ($(MESA_ACO_MK)). Run 'make deps' from repo root or pass MESA_ACO_MK=...)
+endif
 	@mkdir -p $(OUT_BUNDLE)/Contents/MacOS
 	$(CXX) -bundle -arch x86_64 -mmacosx-version-min=15.0 -fobjc-arc \
 		-Wl,-exported_symbol,_OBJC_CLASS_\$$_NinpiaMTLDevice \

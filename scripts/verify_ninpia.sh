@@ -24,7 +24,7 @@ chk "NinpiaAMDFramebuffer active + IOPowerManagement online (CurrentPowerState=1
 chk "NinpiaAccelerator active (Metal 3 GPU claimed)" bash -c "ioreg -rc NinpiaAccelerator -d0 2>/dev/null | grep -q NinpiaAccelerator"
 chk "OpenGL-over-Metal armed (IOGLBundleName == AppleMetalOpenGLRenderer)" bash -c "ioreg -rc NinpiaAccelerator -d0 2>/dev/null | grep -Fq 'AppleMetalOpenGLRenderer'"
 chk "HEVC VideoToolbox HW encode armed (Root board-id active)" bash -c "test \"\$(sysctl -n debug.ninpia_hevc_boardid 2>/dev/null || echo 0)\" -eq 1 && ioreg -d 1 -r -n Root 2>/dev/null | grep -Fq 'Mac-27AD2F918AE68F61'"
-chk "GPU model published (AMD Radeon 780M)" bash -c "ioreg -rc NinpiaAccelerator -d0 2>/dev/null | grep -Fq 'AMD Radeon 780M'"
+chk "GPU model published (AMD Radeon 780M/760M/740M)" bash -c "ioreg -rc NinpiaAccelerator -d0 2>/dev/null | grep -Eq 'AMD Radeon 7[468]0M'"
 chk "DisplayPipe WindowServer transactions live (iop_ok > 0)" test "$(sysctl -n debug.ninpia_disp_iop_ok 2>/dev/null || echo 0)" -gt 0
 chk "AppleBacklightDisplay matched + NinpiaBacklight + DisplayServices brightness live" bash -c "ioreg -rn backlight -c NinpiaBacklight -d0 2>/dev/null | grep -q NinpiaBacklight && ioreg -rc AppleBacklightDisplay -d1 2>/dev/null | grep -Fq '\"brightness\"=' && python3 -c 'import ctypes; ds=ctypes.CDLL(\"/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices\"); cg=ctypes.CDLL(\"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics\"); ds.DisplayServicesCanChangeBrightness.restype=ctypes.c_bool; assert ds.DisplayServicesCanChangeBrightness(cg.CGMainDisplayID())'"
 chk "MPCC OGAM v2 hardware Gamma LUT ready (pwr_fails == 0)" bash -c "sysctl -n debug.ninpia_fb_gamma_stat 2>/dev/null | grep -q 'pwr_fails=0'"
@@ -32,7 +32,7 @@ chk "Embedded AMD CPPC active (supported == 1, enable == 1)" test "$(sysctl -n d
 chk "0-WRMSR idle invariant (idle_epp_ac/dc == -1)" test "$(sysctl -n debug.ninpia_s0ix_clpc_idle_epp_ac 2>/dev/null || echo 0)" -eq -1 -a "$(sysctl -n debug.ninpia_s0ix_clpc_idle_epp_dc 2>/dev/null || echo 0)" -eq -1
 chk "S0i3 DCN invariant (debug.ninpia_pm_dcn_s0i3 == 127)" test "$(sysctl -n debug.ninpia_pm_dcn_s0i3 2>/dev/null || echo 0)" -eq 127
 chk "True S0i3 kernel armed (cstate=2 oshint=1 d3hot=64)" test "$(sysctl -n debug.ninpia_s0ix_cstate 2>/dev/null || echo 0)" -eq 2 -a "$(sysctl -n debug.ninpia_s0ix_oshint 2>/dev/null || echo 0)" -eq 1 -a "$(sysctl -n debug.ninpia_s0ix_d3hot 2>/dev/null || echo 0)" -eq 64
-chk "AX200 PCIe ASPM L1.2 active (2:0.0 ASPM=2)" bash -c "sysctl -n debug.ninpia_s0ix_pcie_aspm 2>/dev/null | grep -Fq '2:0.0(8086:2723) ASPM=2'"
+chk "PCIe ASPM L1.2 telemetry active (AX200 ASPM=2 if present)" bash -c "out=\"\$(sysctl -n debug.ninpia_s0ix_pcie_aspm 2>/dev/null || true)\"; test -n \"\$out\" && { ! grep -Fq '8086:2723' <<< \"\$out\" || grep -Fq '(8086:2723) ASPM=2' <<< \"\$out\"; }"
 chk "External 4-head display & S0i3 KMD hooks active" bash -c "sysctl -n debug.ninpia_fb1_hw >/dev/null 2>&1 && sysctl -n debug.ninpia_wake_flags >/dev/null 2>&1"
 chk "4-head external hotplug daemon active (HDMI + dual USB-C DP)" bash -c "ps -Ao args | grep -q 'ninpiahdmid.sh$' && ps -Ao args | grep -q 'ninpiahdmid.sh dp$' && ps -Ao args | grep -q 'ninpiahdmid.sh dp2$'"
 chk "SMU DPM range active (dpm_max >= 1200 MHz)" test "$(sysctl -n debug.ninpia_pm_dpm_max 2>/dev/null || echo 0)" -ge 1200

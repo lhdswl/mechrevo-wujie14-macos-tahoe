@@ -22,6 +22,7 @@
 #include <unistd.h>
 
 #include "ninpia/NinpiaKmdAbi.h"
+#include "ninpia_ucode_hdr.h"
 #include "amd_mit/mes_v11_api_def.h"
 #include "amd_mit/v11_structs.h"
 #include "amd_mit/clearstate_defs.h"
@@ -452,6 +453,35 @@ static bool query_fb_layout(BringupCtx *c) {
     return ok && c->fb_mc != 0 && c->fb_phys != 0 && c->fb_size >= 0x10000000ull;
 }
 
+static int read_fw_header(const char *path, uint8_t hdr[256], size_t *out_len) {
+    struct stat st;
+    if (stat(path, &st) != 0 || st.st_size < 256) {
+        fprintf(stderr, "ninpiabringup: missing or truncated firmware %s\n", path);
+        return -1;
+    }
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        fprintf(stderr, "ninpiabringup: cannot open %s: %s\n", path, strerror(errno));
+        return -1;
+    }
+    ssize_t n = read(fd, hdr, 256);
+    close(fd);
+    if (n != 256) return -1;
+    *out_len = (size_t)st.st_size;
+    return 0;
+}
+
+static int load_fw_slices(const BringupCtx *c, const char *fw_dir, const char *file,
+                          const ninpia_fw_slice_t *slices, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        if (load_ip_fw(c, fw_dir, file, slices[i].off, slices[i].size,
+                       slices[i].fw_type, slices[i].stage_off, NULL) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
 static int step_psp(BringupCtx *c, const char *fw_dir) {
     printf("[1/4] PSP 13.0.4 firmware load & SMU EnableGfxImu...\n");
     fflush(stdout);
@@ -485,10 +515,17 @@ static int step_psp(BringupCtx *c, const char *fw_dir) {
         return -1;
     }
 
+    uint8_t hdr[256];
+    size_t flen = 0, uoff = 0, usz = 0;
+
     snprintf(path, sizeof(path), "%s/psp_13_0_4_toc.bin", fw_dir);
-    if (stage_fw_slice(c, path, 256, 2304, 0) != 0) return -1;
+    if (read_fw_header(path, hdr, &flen) != 0 || !ninpia_ucode_parse_common(hdr, sizeof(hdr), flen, &uoff, &usz)) {
+        fprintf(stderr, "ninpiabringup: invalid psp_13_0_4_toc.bin header\n");
+        return -1;
+    }
+    if (stage_fw_slice(c, path, uoff, usz, 0) != 0) return -1;
     const uint64_t toc_mc = c->fb_mc + VRAM_FW_BUF_OFF;
-    uint64_t toc_in[8] = { 7ull, 0x20ull, toc_mc & 0xFFFFFFFFull, toc_mc >> 32, 0x900ull, 0ull, 0ull, 0ull };
+    uint64_t toc_in[8] = { 7ull, 0x20ull, toc_mc & 0xFFFFFFFFull, toc_mc >> 32, usz, 0ull, 0ull, 0ull };
     (void)psp_ctl(c, toc_in, 8, out);
     uint64_t tmr_size = (out[0] == 0 && out[2] >= 0x1000000ull && out[2] <= 0x05000000ull) ? out[2] : VRAM_TMR_SIZE;
     tmr_size = (tmr_size + 0xFFFFFull) & ~0xFFFFFull;
@@ -512,36 +549,51 @@ static int step_psp(BringupCtx *c, const char *fw_dir) {
         }
     }
 
-    static const struct { const char *f; size_t off; size_t sz; uint32_t ty; uint64_t boff; } fws[] = {
-        { "gc_11_0_1_pfp.bin",   256,    263168, 2,  0x000000 },
-        { "gc_11_0_1_me.bin",    256,    263168, 1,  0x100000 },
-        { "gc_11_0_1_mec.bin",   256,    267904, 4,  0x200000 },
-        { "sdma_6_0_1.bin",      256,    17408,  71, 0x380000 },
-        { "sdma_6_0_1.bin",      17664,  16896,  72, 0x3C0000 },
-        { "gc_11_0_1_mes_2.bin", 256,    132288, 33, 0x400000 },
-        { "gc_11_0_1_mes_2.bin", 132544, 131072, 34, 0x440000 },
-        { "gc_11_0_1_mes1.bin",  256,    103984, 81, 0x480000 },
-        { "gc_11_0_1_mes1.bin",  104240, 131072, 82, 0x4C0000 },
-        { "gc_11_0_1_imu.bin",   256,    66048,  68, 0x500000 },
-        { "gc_11_0_1_imu.bin",   66304,  66048,  69, 0x600000 },
-        { "gc_11_0_1_rlc.bin",   25344,  2560,   20, 0x700000 },
-        { "gc_11_0_1_rlc.bin",   27904,  21104,  21, 0x720000 },
-        { "gc_11_0_1_rlc.bin",   49008,  66048,  26, 0x800000 },
-        { "gc_11_0_1_rlc.bin",   115056, 33280,  48, 0x840000 },
-        { "gc_11_0_1_rlc.bin",   148336, 8704,   25, 0x880000 },
-        { "gc_11_0_1_rlc.bin",   256,    25088,  8,  0x300000 },
+    /* Header-driven IP firmware loading (supports any upstream linux-firmware/amdgpu revision) */
+    static const struct { const char *f; uint32_t ty; uint64_t boff; } flat_fws[] = {
+        { "gc_11_0_1_pfp.bin", 2u, 0x000000ull },
+        { "gc_11_0_1_me.bin",  1u, 0x100000ull },
+        { "gc_11_0_1_mec.bin", 4u, 0x200000ull },
     };
-    for (size_t i = 0; i < sizeof(fws) / sizeof(fws[0]); i++) {
-        if (load_ip_fw(c, fw_dir, fws[i].f, fws[i].off, fws[i].sz, fws[i].ty, fws[i].boff, NULL) != 0)
+    for (size_t i = 0; i < sizeof(flat_fws) / sizeof(flat_fws[0]); i++) {
+        snprintf(path, sizeof(path), "%s/%s", fw_dir, flat_fws[i].f);
+        if (read_fw_header(path, hdr, &flen) != 0 || !ninpia_ucode_parse_common(hdr, sizeof(hdr), flen, &uoff, &usz)) {
+            fprintf(stderr, "ninpiabringup: invalid %s header\n", flat_fws[i].f);
+            return -1;
+        }
+        if (load_ip_fw(c, fw_dir, flat_fws[i].f, uoff, usz, flat_fws[i].ty, flat_fws[i].boff, NULL) != 0)
             return -1;
     }
 
+    ninpia_fw_slice_t pair[2];
+    snprintf(path, sizeof(path), "%s/sdma_6_0_1.bin", fw_dir);
+    if (read_fw_header(path, hdr, &flen) != 0 || !ninpia_ucode_parse_sdma(hdr, sizeof(hdr), flen, pair) ||
+        load_fw_slices(c, fw_dir, "sdma_6_0_1.bin", pair, 2) != 0) return -1;
+
+    snprintf(path, sizeof(path), "%s/gc_11_0_1_mes_2.bin", fw_dir);
+    if (read_fw_header(path, hdr, &flen) != 0 ||
+        !ninpia_ucode_parse_mes(hdr, sizeof(hdr), flen, 33u, 0x400000ull, 34u, 0x440000ull, pair) ||
+        load_fw_slices(c, fw_dir, "gc_11_0_1_mes_2.bin", pair, 2) != 0) return -1;
+
+    snprintf(path, sizeof(path), "%s/gc_11_0_1_mes1.bin", fw_dir);
+    if (read_fw_header(path, hdr, &flen) != 0 ||
+        !ninpia_ucode_parse_mes(hdr, sizeof(hdr), flen, 81u, 0x480000ull, 82u, 0x4C0000ull, pair) ||
+        load_fw_slices(c, fw_dir, "gc_11_0_1_mes1.bin", pair, 2) != 0) return -1;
+
+    snprintf(path, sizeof(path), "%s/gc_11_0_1_imu.bin", fw_dir);
+    if (read_fw_header(path, hdr, &flen) != 0 || !ninpia_ucode_parse_imu(hdr, sizeof(hdr), flen, pair) ||
+        load_fw_slices(c, fw_dir, "gc_11_0_1_imu.bin", pair, 2) != 0) return -1;
+
+    ninpia_fw_slice_t rlc[6];
+    snprintf(path, sizeof(path), "%s/gc_11_0_1_rlc.bin", fw_dir);
+    if (read_fw_header(path, hdr, &flen) != 0 || !ninpia_ucode_parse_rlc(hdr, sizeof(hdr), flen, rlc) ||
+        load_fw_slices(c, fw_dir, "gc_11_0_1_rlc.bin", rlc, 6) != 0) return -1;
+
     /* VCN 4.0.2 firmware load (GFX_FW_TYPE_VCN = 13 per psp_gfx_if.h) */
-    struct stat st;
     snprintf(path, sizeof(path), "%s/vcn_4_0_2.bin", fw_dir);
-    if (stat(path, &st) == 0 && st.st_size > 256) {
-        c->vcn_fw_sz = (uint32_t)(st.st_size - 256);
-        if (load_ip_fw(c, fw_dir, "vcn_4_0_2.bin", 256, c->vcn_fw_sz, 13u, 0x900000, &c->vcn_fw_mc) == 0) {
+    if (read_fw_header(path, hdr, &flen) == 0 && ninpia_ucode_parse_common(hdr, sizeof(hdr), flen, &uoff, &usz)) {
+        c->vcn_fw_sz = (uint32_t)usz;
+        if (load_ip_fw(c, fw_dir, "vcn_4_0_2.bin", uoff, usz, 13u, 0x900000ull, &c->vcn_fw_mc) == 0) {
             printf("  VCN 4.0.2 FW loaded to TMR mc=0x%llx (%u B)\n",
                    (unsigned long long)c->vcn_fw_mc, c->vcn_fw_sz);
         }
@@ -1240,12 +1292,13 @@ static int step_vcn(BringupCtx *c, const char *fw_dir) {
     /* Load VCN 4.0.2 FW into PSP TMR while VCN is cold off (step_psp already loads it on cold boot) */
     if (cold_off && c->vcn_fw_mc == 0ull && fw_dir) {
         char path[512];
-        struct stat st;
+        uint8_t hdr[256];
+        size_t flen = 0, uoff = 0, usz = 0;
         snprintf(path, sizeof(path), "%s/vcn_4_0_2.bin", fw_dir);
-        if (stat(path, &st) == 0 && st.st_size > 256) {
-            c->vcn_fw_sz = (uint32_t)(st.st_size - 256);
+        if (read_fw_header(path, hdr, &flen) == 0 && ninpia_ucode_parse_common(hdr, sizeof(hdr), flen, &uoff, &usz)) {
+            c->vcn_fw_sz = (uint32_t)usz;
             uint64_t tmr_mc = 0ull;
-            if (load_ip_fw(c, fw_dir, "vcn_4_0_2.bin", 256, c->vcn_fw_sz, 13u, 0x900000, &tmr_mc) == 0 &&
+            if (load_ip_fw(c, fw_dir, "vcn_4_0_2.bin", uoff, usz, 13u, 0x900000ull, &tmr_mc) == 0 &&
                 tmr_mc >= c->fb_mc && tmr_mc < c->fb_mc + c->fb_size) {
                 c->vcn_fw_mc = tmr_mc;
                 printf("  VCN 4.0.2 FW loaded to TMR mc=0x%llx (%u B)\n",

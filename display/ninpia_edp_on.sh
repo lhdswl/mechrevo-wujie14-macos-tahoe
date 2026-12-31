@@ -165,9 +165,14 @@ CURTAIN_HELD=1
 sysctl -w debug.ninpia_fb_wake_curtain=1 debug.ninpia_fb_zerocopy=0 >/dev/null 2>&1 || true
 
 load_dmub_fw() {
-    local try
+    local try fw_file="${DISP}/dcn_3_1_4_dmcub.bin" fw_sz=350880
+    if [ -f "${fw_file}" ]; then
+        local fbytes
+        fbytes="$(stat -f%z "${fw_file}" 2>/dev/null || echo 0)"
+        [ "${fbytes}" -gt 256 ] && fw_sz=$(( fbytes - 256 ))
+    fi
     for try in 1 2 3; do
-        if "$P" loadfw "${DISP}/dcn_3_1_4_dmcub.bin" 256 350880 51 0x900000; then
+        if "$P" loadfw "${fw_file}" 256 "${fw_sz}" 51 0x900000; then
             return 0
         fi
         echo "edp-on: loadfw DMUB attempt ${try}/3 failed; retrying..."

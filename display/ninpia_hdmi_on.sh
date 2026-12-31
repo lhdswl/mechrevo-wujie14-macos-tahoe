@@ -33,8 +33,13 @@ fi
 
 fw_st="$("$P" regs 0x36a3 | awk '/^0x/{print $2}')"
 fw_ver="$("$P" regs 0x36a4 | awk '/^0x/{print $2}')"
-if [ "${fw_st:-}" != "0x00000003" ] || { [ "${fw_ver:-}" != "0x08005600" ] && [ "${fw_ver:-}" != "0x08005700" ]; }; then
-    "$P" loadfw "${DISP}/dcn_3_1_4_dmcub.bin" 256 350880 51 0x900000 2>&1 | grep loadfw >> "$L" || true
+if [ "${fw_st:-}" != "0x00000003" ] || [ -z "${fw_ver:-}" ] || [ "${fw_ver}" = "0x00000000" ] || [ "${fw_ver}" = "0xffffffff" ]; then
+    dmcub_sz=350880
+    if [ -f "${DISP}/dcn_3_1_4_dmcub.bin" ]; then
+        fbytes="$(stat -f%z "${DISP}/dcn_3_1_4_dmcub.bin" 2>/dev/null || echo 0)"
+        [ "${fbytes}" -gt 256 ] && dmcub_sz=$(( fbytes - 256 ))
+    fi
+    "$P" loadfw "${DISP}/dcn_3_1_4_dmcub.bin" 256 "${dmcub_sz}" 51 0x900000 2>&1 | grep loadfw >> "$L" || true
     "${DMUB}" start "${DISP}/vbios.bin" >/dev/null 2>&1 || { echo "DMUB did not start"; exit 2; }
 fi
 

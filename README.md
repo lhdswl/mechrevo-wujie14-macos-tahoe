@@ -59,9 +59,11 @@
 
 ```text
 ninpia/
-├── Makefile                  # 顶层构建/测试/审计/预检入口
+├── Makefile                  # 顶层依赖/构建/测试/审计/预检入口
 ├── LICENSE / NOTICE          # MIT 许可证与第三方商业友好组件声明
 ├── LICENSES/                 # MIT, BSD-2-Clause-Patent, BSD-3-Clause, LICENSE.amdgpu
+├── docs/                     # 从零安装与 OpenCore 配置指南（INSTALL.md / INSTALL_EN.md）
+├── patches/                  # Mesa 26.2 macOS 静态 ACO/NIR 补丁（mesa-26.2-macos-aco.patch）
 ├── include/ninpia/           # 跨层共享 ABI、AMD 寄存器定义与多机型板级画像
 ├── kexts/
 │   ├── NinpiaS0ix/           # 真硬件 S0i3 + 每核 CLPC + 虚拟 E-Core + 内置 CPPC
@@ -78,20 +80,21 @@ ninpia/
 
 ---
 
-## 独立从零构建指南
+## 独立从零构建与安装指南
 
-### 1. 准备构建依赖
+> 首次在新机安装请先阅读完整的 **[OpenCore 前置条件与从零安装指南（docs/INSTALL.md）](docs/INSTALL.md)**（涵盖 BIOS 设置、SIP/AMFI 启动参数、冲突驱动清理、多 ESP 指定、非 2880×1800 面板 S0i3 说明与应急回滚）。
 
-1. **Xcode Command Line Tools**（`Apple clang`，支持 `-arch x86_64 -mmacosx-version-min=15.0`）与 `python3`。
-2. **Acidanthera `MacKernelSDK`**（BSD-3-Clause，用于编译 3 个内核扩展）：
-   ```bash
-   git clone --depth 1 https://github.com/acidanthera/MacKernelSDK third_party/MacKernelSDK
-   ```
-   （也可通过环境变量 `MAC_KERNEL_SDK=/path/to/MacKernelSDK` 指定。）
-3. **Mesa 26.2 静态 `NIR / ACO / Addrlib` 库**（MIT，固定提交 `85fda3b36405bcaea8bffc64aa4f2651dc90770d`，仅构建 `libaco.a`, `libamd_common.a`, `libaddrlib.a`, `libnir.a`, `libcompiler.a`, `libmesa_util*.a`, `libblake3.a`）：
-   - 将生成的 `mesa_aco.mk` 置于 `third_party/mesa-aco/mesa_aco.mk`，或通过 `MESA_ACO_MK=/path/to/mesa_aco.mk` 传入。
-4. **AMD Phoenix 微码与本机 VBIOS**（运行时需要，不提交至 Git）：
-   - 从上游 `linux-firmware/amdgpu/` 获取未修改的 Phoenix 固件（`gc_11_0_1_*.bin`, `psp_13_0_*.bin`, `sdma_6_0_1.bin`, `dcn_3_1_4_dmcub.bin`, `vcn_4_0_2.bin`）与本机 ACPI `VFCT` 导出的 `vbios.bin`，放入 `firmware/` 目录或通过 `NINPIA_FW_DIR=/path/to/fw` 交给安装脚本。
+### 1. 一键准备构建依赖与 AMD 固件
+
+仅需已安装 Xcode Command Line Tools（`Apple clang`）与 `python3`，执行：
+
+```bash
+# 自动准备 MacKernelSDK、应用 patches/mesa-26.2-macos-aco.patch 并编译 Mesa 26.2 静态 NIR/ACO/Addrlib，
+# 以及从上游 linux-firmware/amdgpu 下载 11 个 AMD Phoenix 微码（ninpiabringup 动态解析标准固件头，兼容任意版本）
+make deps
+```
+
+（也可分步执行 `bash scripts/setup_deps.sh --macksdk` / `--mesa` / `--firmware` / `sudo ... --vbios`，或通过 `MAC_KERNEL_SDK` / `MESA_ACO_MK` / `NINPIA_FW_DIR` 指定本地路径。）
 
 ### 2. 编译、单测与零污染审计
 
@@ -109,16 +112,20 @@ make preflight
 ### 3. 安装、热更新、回滚与实机验收
 
 ```bash
-# 纯用户态热更新（Metal / VCN / 工具守护 / NinpiaBar，更新后重启受影响应用即可生效）
+# 首次全新安装与切换（自动探测 OpenCore ESP、校验微码齐全、自动提取 ACPI VFCT VBIOS 并完整备份；
+# 多 ESP 机器可传 OC_EFI_DEV=/dev/diskXsY）
+sudo bash scripts/install_ninpia.sh --cutover
+
+# 纯用户态热更新（Metal / VCN / 工具守护 / NinpiaBar，无需重建 AuxKC）
 sudo bash scripts/install_ninpia.sh --userspace
 
-# 完整安装或更新（含 kext、AuxKC 与 OpenCore EFI 自动备份，支持一键回滚）
+# 完整更新（含 kext、AuxKC 与 OpenCore EFI 自动备份）
 sudo bash scripts/install_ninpia.sh --update
 
-# 一键回滚至最近备份
+# 一键回滚至首次安装前备份
 sudo bash scripts/rollback_ninpia.sh
 
-# 重启后全量验收（32/32 基础健康 + 25/25 硬件在环 HIL + 性能/功耗基准 + 实时契约校验）
+# 重启后全量验收（基础健康 + 25/25 硬件在环 HIL + 实时契约校验 + 性能/功耗基准）
 bash scripts/verify_ninpia.sh
 sudo bash scripts/test_ninpia_hil.sh
 make contracts

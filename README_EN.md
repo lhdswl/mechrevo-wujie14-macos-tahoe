@@ -55,20 +55,22 @@
 
 ---
 
-## Standalone Build Guide
+## Standalone Build & Installation Guide
 
-### 1. Prerequisites
+> For first-time setup on a fresh machine, read the complete **[OpenCore Prerequisites & Fresh Installation Guide (docs/INSTALL_EN.md)](docs/INSTALL_EN.md)** (BIOS settings, SIP/AMFI boot-args, conflicting kext handling, multi-ESP override, non-2880×1800 panel S0i3 notes, and rollback).
 
-1. **Xcode Command Line Tools** (`Apple clang`, targeting `-arch x86_64 -mmacosx-version-min=15.0`) and `python3`.
-2. **Acidanthera `MacKernelSDK`** (BSD-3-Clause, required for kext compilation):
-   ```bash
-   git clone --depth 1 https://github.com/acidanthera/MacKernelSDK third_party/MacKernelSDK
-   ```
-   (Or point `MAC_KERNEL_SDK=/path/to/MacKernelSDK`.)
-3. **Mesa 26.2 Static `NIR / ACO / Addrlib` Libraries** (MIT, pinned commit `85fda3b36405bcaea8bffc64aa4f2651dc90770d`, building only `libaco.a`, `libamd_common.a`, `libaddrlib.a`, `libnir.a`, `libcompiler.a`, `libmesa_util*.a`, `libblake3.a`):
-   - Place the generated `mesa_aco.mk` at `third_party/mesa-aco/mesa_aco.mk`, or override with `MESA_ACO_MK=/path/to/mesa_aco.mk`.
-4. **AMD Phoenix Microcode & Host VBIOS** (runtime only, not committed to Git):
-   - Place unmodified upstream `linux-firmware/amdgpu` microcode (`gc_11_0_1_*.bin`, `psp_13_0_*.bin`, `sdma_6_0_1.bin`, `dcn_3_1_4_dmcub.bin`, `vcn_4_0_2.bin`) and host ACPI `VFCT` `vbios.bin` in `firmware/` or pass `NINPIA_FW_DIR=/path/to/fw` during installation.
+### 1. One-Command Dependency & Firmware Setup
+
+Requires Xcode Command Line Tools (`Apple clang`) and `python3`:
+
+```bash
+# Automatically clones MacKernelSDK, applies patches/mesa-26.2-macos-aco.patch and builds static
+# Mesa 26.2 NIR/ACO/Addrlib archives, and fetches the 11 AMD Phoenix microcode .bin files from
+# upstream linux-firmware/amdgpu (offsets are parsed dynamically from standard AMD headers)
+make deps
+```
+
+(Individual steps: `bash scripts/setup_deps.sh --macksdk` / `--mesa` / `--firmware` / `sudo ... --vbios`, or override via `MAC_KERNEL_SDK`, `MESA_ACO_MK`, `NINPIA_FW_DIR`.)
 
 ### 2. Build, Unit Tests & Clean-Room Audit
 
@@ -86,16 +88,20 @@ make preflight
 ### 3. Install, Update, Rollback & Hardware-in-the-Loop Verification
 
 ```bash
+# First-time atomic install & cutover (auto-detects OpenCore ESP, verifies required microcode,
+# auto-extracts host ACPI VFCT VBIOS, and backs up config.plist/AuxKC; pass OC_EFI_DEV=/dev/diskXsY if multiple ESPs)
+sudo bash scripts/install_ninpia.sh --cutover
+
 # Userspace hot-update (Metal / VCN / tools / daemons / NinpiaBar)
 sudo bash scripts/install_ninpia.sh --userspace
 
-# Full install or update (stages kexts, AuxKC & OpenCore EFI with automatic backup)
+# Full update (stages kexts, AuxKC & OpenCore EFI with automatic backup)
 sudo bash scripts/install_ninpia.sh --update
 
-# One-command rollback to previous backup
+# One-command rollback to pre-ninpia backup
 sudo bash scripts/rollback_ninpia.sh
 
-# Post-reboot full verification (32/32 baseline + 25/25 HIL + live contracts + perf/power bench)
+# Post-reboot full verification (baseline + 25/25 HIL + live contracts + perf/power bench)
 bash scripts/verify_ninpia.sh
 sudo bash scripts/test_ninpia_hil.sh
 make contracts
