@@ -1,0 +1,487 @@
+#!/usr/bin/env bash
+# install_ninpia.sh — Atomic full-stack installer & pure-ninpia cutover tool.
+#
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 ninpia Contributors
+#
+# Usage:
+#   bash ninpia/scripts/install_ninpia.sh --preflight     # Read-only artifact & invariant check (no sudo)
+#   sudo bash ninpia/scripts/install_ninpia.sh --userspace # Install bundles, tools, daemons & NinpiaBar (no reboot)
+#   sudo bash ninpia/scripts/install_ninpia.sh             # Stage full stack (safe: leaves config.plist & AuxKC untouched)
+#   sudo bash ninpia/scripts/install_ninpia.sh --cutover   # Full atomic cutover to 100% pure ninpia boot (backups + OC_EFI + AuxKC + LaunchDaemons)
+#   sudo bash ninpia/scripts/install_ninpia.sh --update    # Update an active pure-ninpia install while preserving the original pre-ninpia rollback backup
+#
+# Safety:
+#   - NEVER touches Linux/rEFInd/Windows partitions or macOS SSV.
+#   - Preserves /Users/Shared/ninpia-backup-origin forever so 1-command rollback always restores pre-ninpia state.
+#   - Always backs up OC_EFI/EFI/OC/config.plist (config.plist.bak-YYYYMMDD-HHMMSS), AuxKC, /L/E kexts, LaunchDaemons & Video Plug-Ins.
+#   - Strict ERR rollback restores prior system state if any cutover step fails.
+
+set -eu
+
+MODE="full"
+CUTOVER=0
+case "${1:-}" in
+    --preflight)    MODE="preflight" ;;
+    --userspace)    MODE="userspace" ;;
+    --cutover|--update|--switch-auxkc) MODE="full"; CUTOVER=1 ;;
+    "")             MODE="full" ;;
+    *) echo "Usage: $0 [--preflight|--userspace|--cutover|--update]" >&2; exit 1 ;;
+esac
+
+if [[ "${MODE}" != "preflight" && ${EUID} -ne 0 ]]; then
+    echo "ERROR: root (sudo) required for ${MODE} install" >&2
+    exit 1
+fi
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+BUILD="${ROOT}/build"
+NINPIA_SHARED="/Users/Shared/ninpia"
+GPU_BUNDLE_DIR="/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/NinpiaGPU"
+VPLUG_DIR="${GPU_BUNDLE_DIR}/VideoPlugIns"
+TS="$(date +%Y%m%d-%H%M%S)"
+BACKUP_DIR="/Users/Shared/ninpia-backup-${TS}"
+LATEST_LINK="/Users/Shared/ninpia-backup-latest"
+ORIGIN_LINK="/Users/Shared/ninpia-backup-origin"
+
+echo "=== [1/5] Preflight Verification of all ninpia Artifacts ==="
+for k in NinpiaS0ix NinpiaDisplay NinpiaKMD; do
+    kbin="${BUILD}/${k}.kext/Contents/MacOS/${k}"
+    [[ -f "${kbin}" ]] || { echo "ERROR: missing ${kbin}" >&2; exit 1; }
+    file "${kbin}" | grep -Fq "Mach-O 64-bit kext bundle x86_64"
+    codesign --verify --strict "${BUILD}/${k}.kext"
+    echo "  [OK] ${k}.kext UUID=$(dwarfdump --uuid "${kbin}" | awk 'NR==1{print $2}')"
+done
+
+MTL_BIN="${BUILD}/NinpiaMTLDriver.bundle/Contents/MacOS/NinpiaMTLDriver"
+[[ -f "${MTL_BIN}" ]] || { echo "ERROR: missing ${MTL_BIN}" >&2; exit 1; }
+otool -l "${MTL_BIN}" | grep -A4 LC_BUILD_VERSION | grep -Fq "minos 15.0"
+nm -gU "${MTL_BIN}" | grep -Fq "_OBJC_CLASS_\$_NinpiaMTLDevice"
+codesign --verify --strict "${BUILD}/NinpiaMTLDriver.bundle"
+echo "  [OK] NinpiaMTLDriver.bundle UUID=$(dwarfdump --uuid "${MTL_BIN}" | awk 'NR==1{print $2}')"
+
+for b in NinpiaVADriver AMDRadeonVADriver2 NinpiaAV1VideoDecoder NinpiaAV1VideoEncoder; do
+    vbin="${BUILD}/vcn/${b}.bundle/Contents/MacOS/${b}"
+    [[ -f "${vbin}" ]] || { echo "ERROR: missing ${vbin}" >&2; exit 1; }
+    otool -l "${vbin}" | grep -A4 LC_BUILD_VERSION | grep -Fq "minos 15.0"
+    codesign --verify --strict "${BUILD}/vcn/${b}.bundle"
+    echo "  [OK] ${b}.bundle UUID=$(dwarfdump --uuid "${vbin}" | awk 'NR==1{print $2}')"
+done
+
+for tool in ninpiactl ninpiadisp ninpiabringup ninpiaddc ninpiafbcfg ninpia_userwake ninpiadmub ninpias0ixd ninpiahdmid_wait ninpiappcd; do
+    tbin="${BUILD}/bin/${tool}"
+    [[ -x "${tbin}" ]] || { echo "ERROR: missing ${tbin}" >&2; exit 1; }
+    otool -l "${tbin}" | grep -A4 LC_BUILD_VERSION | grep -Fq "minos 15.0"
+    codesign --verify --strict "${tbin}"
+done
+for dsh in ninpia_edp_on.sh ninpia_hdmi_on.sh ninpia_hdmi_off.sh ninpia_dp_on.sh ninpia_dp_off.sh ninpia_streams.sh ninpiamode.py; do
+    [[ -x "${BUILD}/display/${dsh}" ]] || { echo "ERROR: missing ${BUILD}/display/${dsh}" >&2; exit 1; }
+done
+for lp in "${ROOT}"/daemons/launchd/local.ninpia*.plist; do
+    plutil -lint "${lp}" >/dev/null
+done
+echo "  [OK] Tools, daemons, display suite & LaunchDaemon plists verified (minos 15.0, x86_64)"
+
+APP_BIN="${BUILD}/NinpiaBar.app/Contents/MacOS/NinpiaBar"
+[[ -x "${APP_BIN}" ]] || { echo "ERROR: missing ${APP_BIN}" >&2; exit 1; }
+otool -l "${APP_BIN}" | grep -A4 LC_BUILD_VERSION | grep -Fq "minos 15.0"
+codesign --verify --strict "${BUILD}/NinpiaBar.app"
+echo "  [OK] NinpiaBar.app UUID=$(dwarfdump --uuid "${APP_BIN}" | awk 'NR==1{print $2}')"
+
+if [[ "${MODE}" == "preflight" ]]; then
+    echo "PASS: ninpia preflight checks passed (read-only, zero system files modified)"
+    exit 0
+fi
+
+echo "=== [2/5] Backing up existing configuration to ${BACKUP_DIR} ==="
+# Preserve the original pre-ninpia rollback backup forever before taking an incremental snapshot
+if [[ ! -e "${ORIGIN_LINK}" && -d "${LATEST_LINK}/PhxAccel.kext" ]]; then
+    ORIGIN_REAL="$(cd "${LATEST_LINK}" && pwd -P)"
+    ln -sfn "${ORIGIN_REAL}" "${ORIGIN_LINK}"
+    echo "  [OK] Pinned pre-ninpia origin rollback backup -> ${ORIGIN_REAL}"
+fi
+mkdir -p "${BACKUP_DIR}/LaunchDaemons"
+[[ -d "${NINPIA_SHARED}" ]] && ditto "${NINPIA_SHARED}" "${BACKUP_DIR}/ninpia-shared"
+[[ -d "/Applications/NinpiaBar.app" ]] && ditto "/Applications/NinpiaBar.app" "${BACKUP_DIR}/NinpiaBar.app"
+[[ -d "/Library/Extensions/PhxAccel.kext" ]] && ditto "/Library/Extensions/PhxAccel.kext" "${BACKUP_DIR}/PhxAccel.kext"
+KC="/Library/KernelCollections/AuxiliaryKernelExtensions.kc"
+[[ -f "${KC}" ]] && cp -p "${KC}" "${BACKUP_DIR}/AuxiliaryKernelExtensions.kc"
+for leg_ld in local.phxboot.plist local.phxcppcd.plist local.phxs0ixd.plist local.hdmid.plist local.vcnboot.plist; do
+    [[ -f "/Library/LaunchDaemons/${leg_ld}" ]] && cp -p "/Library/LaunchDaemons/${leg_ld}" "${BACKUP_DIR}/LaunchDaemons/${leg_ld}"
+done
+for leg_vp in PhxAV1VideoDecoder.bundle PhxAV1VideoEncoder.bundle; do
+    [[ -L "/Library/Video/Plug-Ins/${leg_vp}" || -e "/Library/Video/Plug-Ins/${leg_vp}" ]] && \
+        cp -a "/Library/Video/Plug-Ins/${leg_vp}" "${BACKUP_DIR}/${leg_vp}"
+done
+if [[ -d "${BACKUP_DIR}/PhxAccel.kext" ]]; then
+    [[ ! -e "${ORIGIN_LINK}" ]] && ln -sfn "${BACKUP_DIR}" "${ORIGIN_LINK}"
+    ln -sfn "${BACKUP_DIR}" "${LATEST_LINK}"
+elif [[ ! -e "${LATEST_LINK}" ]]; then
+    ln -sfn "${BACKUP_DIR}" "${LATEST_LINK}"
+fi
+
+echo "=== [3/5] Installing ninpia runtime tools, daemons, display suite, Metal 3 & VCN 4.0.2 bundles ==="
+mkdir -p "${NINPIA_SHARED}/bin" "${NINPIA_SHARED}/ctl" "${NINPIA_SHARED}/fw" "${NINPIA_SHARED}/.run" "${NINPIA_SHARED}/display/plans"
+CTL_USER="${SUDO_USER:-$(stat -f '%Su' /dev/console 2>/dev/null || true)}"
+if [[ -n "${CTL_USER}" && "${CTL_USER}" != "root" && "${CTL_USER}" != "loginwindow" ]]; then
+    chown "${CTL_USER}:staff" "${NINPIA_SHARED}/ctl"
+    chmod 0750 "${NINPIA_SHARED}/ctl"
+else
+    chown root:staff "${NINPIA_SHARED}/ctl"
+    chmod 0770 "${NINPIA_SHARED}/ctl"
+fi
+for f in ninpiactl ninpiadisp ninpiabringup ninpiaddc ninpiafbcfg ninpia_userwake ninpiadmub ninpias0ixd ninpiahdmid_wait ninpiappcd ninpiahdmid.sh ninpiappcd.sh ninpiaboot.sh verify_ninpia.sh test_ninpia_hil.sh test_ninpia_s0i3.sh ninpia_diag.sh; do
+    install -m 0755 -o root -g wheel "${BUILD}/bin/${f}" "${NINPIA_SHARED}/bin/${f}"
+done
+for dsh in ninpia_edp_on.sh ninpia_hdmi_on.sh ninpia_hdmi_off.sh ninpia_dp_on.sh ninpia_dp_off.sh ninpia_streams.sh ninpiamode.py; do
+    install -m 0755 -o root -g wheel "${BUILD}/display/${dsh}" "${NINPIA_SHARED}/display/${dsh}"
+done
+cp -f "${BUILD}/display/plans/"plan_*.txt "${NINPIA_SHARED}/display/plans/"
+chmod 0644 "${NINPIA_SHARED}/display/plans/"plan_*.txt
+# Stage AMD Phoenix microcode (.bin from linux-firmware/amdgpu) if provided via NINPIA_FW_DIR or ./firmware
+for fwdir in "${NINPIA_FW_DIR:-}" "${ROOT}/firmware" "/Users/Shared/gpu/fw"; do
+    if [[ -n "${fwdir}" && -d "${fwdir}" ]]; then
+        cp -n "${fwdir}"/*.bin "${NINPIA_SHARED}/fw/" 2>/dev/null || true
+    fi
+done
+# Stage DCN 3.1.4 DMCUB firmware, ACPI VFCT VBIOS, and eDP globals into standalone /Users/Shared/ninpia/display/
+for fsrc in \
+    "${NINPIA_FW_DIR:-}/dcn_3_1_4_dmcub.bin" \
+    "${ROOT}/firmware/dcn_3_1_4_dmcub.bin" \
+    "${NINPIA_SHARED}/fw/dcn_3_1_4_dmcub.bin" \
+    "${ROOT}/../hardware-profile/linux-firmware-wujie14/dcn_3_1_4_dmcub.bin" \
+    "/Users/Shared/gpu/hdmi/dcn_3_1_4_dmcub.bin"; do
+    [[ -f "${fsrc}" && ! -f "${NINPIA_SHARED}/display/dcn_3_1_4_dmcub.bin" ]] && \
+        install -m 0644 -o root -g wheel "${fsrc}" "${NINPIA_SHARED}/display/dcn_3_1_4_dmcub.bin"
+done
+for vsrc in \
+    "${NINPIA_FW_DIR:-}/vbios.bin" \
+    "${ROOT}/firmware/vbios.bin" \
+    "/Users/Shared/gpu/hdmi/vbios.bin" \
+    "${ROOT}/../scripts/macos/ext-display/vbios.bin"; do
+    [[ -f "${vsrc}" && ! -f "${NINPIA_SHARED}/display/vbios.bin" ]] && \
+        install -m 0644 -o root -g wheel "${vsrc}" "${NINPIA_SHARED}/display/vbios.bin"
+done
+if [[ -f "/Users/Shared/gpu/hdmi/edp_globals.txt" && ! -f "${NINPIA_SHARED}/display/edp_globals.txt" ]]; then
+    install -m 0644 -o root -g wheel "/Users/Shared/gpu/hdmi/edp_globals.txt" "${NINPIA_SHARED}/display/edp_globals.txt"
+fi
+[[ ! -f "${NINPIA_SHARED}/ctl/awdl" ]] && printf 'auto\n' > "${NINPIA_SHARED}/ctl/awdl"
+[[ ! -f "${NINPIA_SHARED}/ctl/gpu-cap" ]] && printf 'race\n' > "${NINPIA_SHARED}/ctl/gpu-cap"
+[[ ! -f "${NINPIA_SHARED}/ctl/ax200-aspm" ]] && printf '1\n' > "${NINPIA_SHARED}/ctl/ax200-aspm"
+[[ ! -f "${NINPIA_SHARED}/ctl/sleep-mode" ]] && printf 's0i3\n' > "${NINPIA_SHARED}/ctl/sleep-mode"
+[[ ! -f "${NINPIA_SHARED}/ctl/rsmu-auto" ]] && printf 'auto\n' > "${NINPIA_SHARED}/ctl/rsmu-auto"
+[[ ! -f "${NINPIA_SHARED}/ctl/auto-boost" ]] && printf '1\n' > "${NINPIA_SHARED}/ctl/auto-boost"
+[[ ! -f "${NINPIA_SHARED}/ctl/vbl-relax" ]] && printf 'auto\n' > "${NINPIA_SHARED}/ctl/vbl-relax"
+if [[ ! -f "${NINPIA_SHARED}/ctl/lpm" ]]; then
+    printf 'auto\n' > "${NINPIA_SHARED}/ctl/lpm"
+elif [[ "$(cat "${NINPIA_SHARED}/ctl/lpm" 2>/dev/null)" == "off" && "$(cat "${NINPIA_SHARED}/ctl/clpc" 2>/dev/null)" == "auto" ]]; then
+    # Option A White-Mac adaptive default: auto-enable macOS LPM on Battery, auto-disable on AC
+    printf 'auto\n' > "${NINPIA_SHARED}/ctl/lpm"
+fi
+if [[ -n "${CTL_USER}" && "${CTL_USER}" != "root" && "${CTL_USER}" != "loginwindow" ]]; then
+    chown "${CTL_USER}:staff" "${NINPIA_SHARED}/ctl/"* 2>/dev/null || true
+    chmod 0644 "${NINPIA_SHARED}/ctl/"* 2>/dev/null || true
+else
+    chmod 0664 "${NINPIA_SHARED}/ctl/"* 2>/dev/null || true
+fi
+rm -f "${NINPIA_SHARED}/boot-off" "/var/db/ninpiaboot.pending"
+nvram -d ninpiafb-boot >/dev/null 2>&1 || true
+nvram IONVRAM-FORCESYNCNOW-PROPERTY=ninpiafb >/dev/null 2>&1 || true
+touch "${NINPIA_SHARED}/boot-m2"
+
+atomic_install_bundle() {
+    local src="$1" dst="$2" link_path="$3"
+    local parent base stage old bname src_bin dst_bin src_uuid dst_uuid src_plist dst_plist
+    parent="$(dirname "${dst}")"
+    base="$(basename "${dst}")"
+    bname="${base%.bundle}"
+    src_bin="${src}/Contents/MacOS/${bname}"
+    dst_bin="${dst}/Contents/MacOS/${bname}"
+
+    # Skip swapping live bundle inode when Mach-O UUID + Info.plist + signature are identical
+    # (prevents running WebKit/VT/iconservices processes from showing ".old." stale-inode warnings).
+    if [[ -f "${src_bin}" && -f "${dst_bin}" ]]; then
+        src_uuid="$(dwarfdump --uuid "${src_bin}" 2>/dev/null | awk 'NR==1{print $2}')"
+        dst_uuid="$(dwarfdump --uuid "${dst_bin}" 2>/dev/null | awk 'NR==1{print $2}')"
+        src_plist="$(shasum -a 256 "${src}/Contents/Info.plist" 2>/dev/null | awk '{print $1}')"
+        dst_plist="$(shasum -a 256 "${dst}/Contents/Info.plist" 2>/dev/null | awk '{print $1}')"
+        if [[ -n "${src_uuid}" && "${src_uuid}" == "${dst_uuid}" && "${src_plist}" == "${dst_plist}" ]] && \
+           codesign --verify --strict "${dst}" >/dev/null 2>&1; then
+            mkdir -p "$(dirname "${link_path}")"
+            ln -sfn "${dst}" "${link_path}"
+            echo "  [OK] ${base} unchanged (UUID=${dst_uuid}) — preserved live inode"
+            return 0
+        fi
+    fi
+
+    stage="${parent}/.${base}.new.${TS}"
+    old="${parent}/.${base}.old.${TS}"
+    mkdir -p "${parent}" "$(dirname "${link_path}")"
+    rm -rf "${stage}" "${old}"
+    ditto --noqtn "${src}" "${stage}"
+    chown -R root:wheel "${stage}"
+    chmod -R go-w "${stage}"
+    codesign --force --sign - "${stage}" >/dev/null
+    codesign --verify --strict "${stage}"
+    [[ -e "${dst}" ]] && mv "${dst}" "${old}"
+    mv "${stage}" "${dst}"
+    rm -rf "${old}"
+    ln -sfn "${dst}" "${link_path}"
+}
+
+atomic_install_bundle "${BUILD}/NinpiaMTLDriver.bundle" "${GPU_BUNDLE_DIR}/NinpiaMTLDriver.bundle" "/Library/GPUBundles/NinpiaMTLDriver.bundle"
+if [[ ! -f "/Library/GPUBundles/ninpia-mtl-allow.txt" ]]; then
+    cat > "/Library/GPUBundles/ninpia-mtl-allow.txt" <<'ALLOWEOF'
+# ninpia: Metal 3 enabled for desktop/apps; skip background indexing & sandboxed thumbnail daemons
+-mediaanalysisd
+-photoanalysisd
+-Spotlight
+-ImageThumbnailExtension
+*
+!WindowServer
+ALLOWEOF
+    chmod 0644 "/Library/GPUBundles/ninpia-mtl-allow.txt"
+elif ! grep -qx -- '-ImageThumbnailExtension' "/Library/GPUBundles/ninpia-mtl-allow.txt"; then
+    # QuickLook quicklook-thumbnail-secure.sb hardcodes exact Apple IOAccel class names;
+    # deny ImageThumbnailExtension cleanly so CoreGraphics handles thumbnails with 0 Seatbelt audit hits.
+    python3 - <<'PY'
+from pathlib import Path
+p = Path("/Library/GPUBundles/ninpia-mtl-allow.txt")
+lines = p.read_text().splitlines()
+out = []
+inserted = False
+for ln in lines:
+    if not inserted and ln.strip() == "*":
+        out.append("-ImageThumbnailExtension")
+        inserted = True
+    out.append(ln)
+if not inserted:
+    out.append("-ImageThumbnailExtension")
+p.write_text("\n".join(out) + "\n")
+PY
+    chmod 0644 "/Library/GPUBundles/ninpia-mtl-allow.txt"
+fi
+atomic_install_bundle "${BUILD}/vcn/NinpiaVADriver.bundle" "${GPU_BUNDLE_DIR}/NinpiaVADriver.bundle" "/Library/GPUBundles/NinpiaVADriver.bundle"
+atomic_install_bundle "${BUILD}/vcn/AMDRadeonVADriver2.bundle" "${GPU_BUNDLE_DIR}/AMDRadeonVADriver2.bundle" "/Library/GPUBundles/AMDRadeonVADriver2.bundle"
+atomic_install_bundle "${BUILD}/vcn/NinpiaAV1VideoDecoder.bundle" "${VPLUG_DIR}/NinpiaAV1VideoDecoder.bundle" "/Library/Video/Plug-Ins/NinpiaAV1VideoDecoder.bundle"
+atomic_install_bundle "${BUILD}/vcn/NinpiaAV1VideoEncoder.bundle" "${VPLUG_DIR}/NinpiaAV1VideoEncoder.bundle" "/Library/Video/Plug-Ins/NinpiaAV1VideoEncoder.bundle"
+
+rm -rf "/Applications/NinpiaBar.app.new"
+ditto "${BUILD}/NinpiaBar.app" "/Applications/NinpiaBar.app.new"
+rm -rf "/Applications/NinpiaBar.app"
+mv "/Applications/NinpiaBar.app.new" "/Applications/NinpiaBar.app"
+
+# Switch console user's LaunchAgent from legacy WujieBar -> NinpiaBar
+TARGET_USER="${SUDO_USER:-$(stat -f '%Su' /dev/console 2>/dev/null || true)}"
+if [[ -n "${TARGET_USER}" && "${TARGET_USER}" != "root" ]]; then
+    TARGET_UID="$(id -u "${TARGET_USER}" 2>/dev/null || true)"
+    TARGET_HOME="$(eval echo "~${TARGET_USER}")"
+    LA_DIR="${TARGET_HOME}/Library/LaunchAgents"
+    if [[ -n "${TARGET_UID}" && -d "${TARGET_HOME}/Library" ]]; then
+        mkdir -p "${LA_DIR}"
+        if [[ -f "${LA_DIR}/com.wujie14.wujiebar.plist" ]]; then
+            cp -p "${LA_DIR}/com.wujie14.wujiebar.plist" "${BACKUP_DIR}/com.wujie14.wujiebar.plist" 2>/dev/null || true
+            launchctl bootout "gui/${TARGET_UID}/com.wujie14.wujiebar" >/dev/null 2>&1 || true
+            rm -f "${LA_DIR}/com.wujie14.wujiebar.plist"
+        fi
+        pkill -u "${TARGET_USER}" -x WujieBar >/dev/null 2>&1 || true
+        install -m 0644 -o "${TARGET_USER}" -g staff "${ROOT}/apps/NinpiaBar/com.ninpia.ninpiabar.plist" "${LA_DIR}/com.ninpia.ninpiabar.plist"
+        chown -R "${TARGET_USER}:staff" "/Applications/NinpiaBar.app"
+        launchctl bootout "gui/${TARGET_UID}/com.ninpia.ninpiabar" >/dev/null 2>&1 || true
+        launchctl bootstrap "gui/${TARGET_UID}" "${LA_DIR}/com.ninpia.ninpiabar.plist" >/dev/null 2>&1 || true
+        echo "  [OK] Switched menu bar LaunchAgent to NinpiaBar.app (${TARGET_USER})"
+    fi
+fi
+
+if [[ "${MODE}" != "full" ]]; then
+    # Sync LaunchDaemon plist for local.ninpiappcd if updated (e.g. bash -> native C++ zero-fork daemon)
+    if [[ -f "/Library/LaunchDaemons/local.ninpiappcd.plist" ]] && \
+       ! cmp -s "${ROOT}/daemons/launchd/local.ninpiappcd.plist" "/Library/LaunchDaemons/local.ninpiappcd.plist"; then
+        install -m 0644 -o root -g wheel "${ROOT}/daemons/launchd/local.ninpiappcd.plist" "/Library/LaunchDaemons/local.ninpiappcd.plist"
+        launchctl bootout system/local.ninpiappcd >/dev/null 2>&1 || true
+        launchctl bootstrap system /Library/LaunchDaemons/local.ninpiappcd.plist >/dev/null 2>&1 || true
+        echo "  [OK] Updated local.ninpiappcd LaunchDaemon to native C++ zero-fork ninpiappcd"
+    else
+        launchctl kickstart -k system/local.ninpiappcd >/dev/null 2>&1 || true
+    fi
+    launchctl kickstart -k system/local.ninpias0ixd >/dev/null 2>&1 || true
+    launchctl kickstart -k system/local.ninpiahdmid >/dev/null 2>&1 || true
+    echo "=== [4/5] Skipped kext/EFI staging (--userspace mode) ==="
+    echo "PASS: ninpia userspace installation complete!"
+    exit 0
+fi
+
+echo "=== [4/5] Staging NinpiaDisplay.kext (/L/E) + NinpiaKMD/NinpiaS0ix (OC_EFI) ==="
+rm -rf "/Library/Extensions/NinpiaDisplay.kext.new"
+ditto "${BUILD}/NinpiaDisplay.kext" "/Library/Extensions/NinpiaDisplay.kext.new"
+chown -R root:wheel "/Library/Extensions/NinpiaDisplay.kext.new"
+rm -rf "/Library/Extensions/NinpiaDisplay.kext"
+mv "/Library/Extensions/NinpiaDisplay.kext.new" "/Library/Extensions/NinpiaDisplay.kext"
+
+OC_DEV="/dev/disk0s2"
+OC_MNT="$(diskutil info "${OC_DEV}" | awk -F': +' '/Mount Point/{print $2}')"
+NEED_UNMOUNT=0
+if [[ -z "${OC_MNT}" ]]; then
+    diskutil mount "${OC_DEV}" >/dev/null
+    NEED_UNMOUNT=1
+    OC_MNT="$(diskutil info "${OC_DEV}" | awk -F': +' '/Mount Point/{print $2}')"
+fi
+[[ -n "${OC_MNT}" && -f "${OC_MNT}/EFI/OC/config.plist" ]] || {
+    echo "ERROR: OC_EFI (${OC_DEV}) config.plist not found" >&2
+    exit 1
+}
+
+cp "${OC_MNT}/EFI/OC/config.plist" "${OC_MNT}/EFI/OC/config.plist.bak-${TS}"
+cp "${OC_MNT}/EFI/OC/config.plist" "${BACKUP_DIR}/config.plist"
+rm -rf "${OC_MNT}/EFI/OC/Kexts/NinpiaS0ix.kext" "${OC_MNT}/EFI/OC/Kexts/NinpiaKMD.kext"
+ditto "${BUILD}/NinpiaS0ix.kext" "${OC_MNT}/EFI/OC/Kexts/NinpiaS0ix.kext"
+ditto "${BUILD}/NinpiaKMD.kext" "${OC_MNT}/EFI/OC/Kexts/NinpiaKMD.kext"
+sync
+echo "  [OK] Staged NinpiaS0ix.kext & NinpiaKMD.kext on ${OC_MNT}/EFI/OC/Kexts (backup: config.plist.bak-${TS})"
+
+if [[ "${CUTOVER}" -ne 1 ]]; then
+    [[ "${NEED_UNMOUNT}" -eq 1 ]] && diskutil unmount "${OC_DEV}" >/dev/null 2>&1 || true
+    echo "=== [5/5] Staging complete (config.plist, AuxKC & LaunchDaemons untouched) ==="
+    echo "To perform the full atomic cutover to pure ninpia boot, run:"
+    echo "  sudo bash ${ROOT}/scripts/install_ninpia.sh --cutover"
+    exit 0
+fi
+
+echo "=== [5/5] Atomic Cutover to 100% Pure ninpia (AuxKC + OC_EFI config.plist + LaunchDaemons) ==="
+cutover_rollback() {
+    local rc=$?
+    echo "WARNING: cutover interrupted (rc=${rc}); rolling back automatically..." >&2
+    [[ -f "${BACKUP_DIR}/config.plist" && -d "${OC_MNT}/EFI/OC" ]] && cp "${BACKUP_DIR}/config.plist" "${OC_MNT}/EFI/OC/config.plist"
+    if [[ -d "${BACKUP_DIR}/PhxAccel.kext" && ! -d "/Library/Extensions/PhxAccel.kext" ]]; then
+        ditto "${BACKUP_DIR}/PhxAccel.kext" "/Library/Extensions/PhxAccel.kext"
+        chown -R root:wheel "/Library/Extensions/PhxAccel.kext"
+    fi
+    [[ -f "${BACKUP_DIR}/AuxiliaryKernelExtensions.kc" ]] && cp -p "${BACKUP_DIR}/AuxiliaryKernelExtensions.kc" "${KC}"
+    for f in "${BACKUP_DIR}/LaunchDaemons/"*.plist; do
+        [[ -f "${f}" ]] && cp -p "${f}" "/Library/LaunchDaemons/$(basename "${f}")"
+    done
+    rm -f /Library/LaunchDaemons/local.ninpia*.plist
+    [[ "${NEED_UNMOUNT}" -eq 1 ]] && diskutil unmount "${OC_DEV}" >/dev/null 2>&1 || true
+    exit "${rc}"
+}
+trap cutover_rollback ERR
+
+# 5a. Rebuild & verify AuxiliaryKernelExtensions.kc exclusively for NinpiaDisplay (+ AppleHDA if present)
+rm -rf "/Library/Extensions/PhxAccel.kext"
+NEW_KC="${KC}.ninpia-new.$$"
+LOG="/var/log/ninpia-kmutil.log"
+EXTRA=(--bundle-path /Library/Extensions/NinpiaDisplay.kext)
+WANT=(com.ninpia.NinpiaDisplay)
+HDA="/Library/Extensions/AppleHDA.kext"
+if [[ -d "${HDA}" ]]; then
+    for b in "${HDA}" \
+             "${HDA}/Contents/PlugIns/IOHDAFamily.kext" \
+             "${HDA}/Contents/PlugIns/AppleHDAController.kext" \
+             "${HDA}/Contents/PlugIns/DspFuncLib.kext" \
+             "${HDA}/Contents/PlugIns/AppleHDAHardwareConfigDriver.kext" \
+             "${HDA}/Contents/PlugIns/AppleMikeyDriver.kext"; do
+        [[ -d "${b}" ]] && EXTRA+=(--bundle-path "${b}")
+    done
+    WANT+=(com.apple.driver.AppleHDA)
+fi
+rm -f "${NEW_KC}"
+kmutil create -n aux --volume-root / --allow-missing-kdk --kernel /System/Library/Kernels/kernel \
+    -B /System/Library/KernelCollections/BootKernelExtensions.kc \
+    -S /System/Library/KernelCollections/SystemKernelExtensions.kc \
+    --repository /Library/Extensions --repository /Library/Apple/System/Library/Extensions \
+    "${EXTRA[@]}" -A "${NEW_KC}" -z > "${LOG}" 2>&1
+INS="$(kmutil inspect -a x86_64 -A "${NEW_KC}" 2>/dev/null)"
+for bid in "${WANT[@]}"; do
+    grep -q "^${bid}[[:space:]]" <<< "${INS}" || {
+        echo "ERROR: ${bid} missing from rebuilt AuxKC (see ${LOG})" >&2
+        rm -f "${NEW_KC}"
+        exit 1
+    }
+done
+mv -f "${NEW_KC}" "${KC}"
+echo "  [OK] AuxiliaryKernelExtensions.kc published with com.ninpia.NinpiaDisplay"
+
+# 5b. Switch OC_EFI/EFI/OC/config.plist to NinpiaS0ix + NinpiaKMD (disable legacy PhxS0ix/PhxCPPC/PhxBringup, keep -v)
+CFG="${OC_MNT}/EFI/OC/config.plist"
+CFG_TMP="${CFG}.ninpia-new.$$"
+python3 - "${CFG}" "${CFG_TMP}" <<'PY'
+import plistlib, sys
+src, dst = sys.argv[1], sys.argv[2]
+with open(src, "rb") as f:
+    pl = plistlib.load(f)
+
+kadd = pl.setdefault("Kernel", {}).setdefault("Add", [])
+disable_prefixes = ("PhxS0ix", "PhxCPPC", "PhxBringup")
+seen = set()
+for item in kadd:
+    bp = item.get("BundlePath", "")
+    if any(bp.startswith(p) for p in disable_prefixes):
+        item["Enabled"] = False
+    if bp in ("NinpiaS0ix.kext", "NinpiaKMD.kext"):
+        item["Enabled"] = True
+        item["Arch"] = "x86_64"
+        seen.add(bp)
+
+def make_entry(name, comment):
+    return {
+        "Arch": "x86_64",
+        "BundlePath": f"{name}.kext",
+        "Comment": comment,
+        "Enabled": True,
+        "ExecutablePath": f"Contents/MacOS/{name}",
+        "MaxKernel": "",
+        "MinKernel": "",
+        "PlistPath": "Contents/Info.plist",
+    }
+
+if "NinpiaS0ix.kext" not in seen:
+    kadd.append(make_entry("NinpiaS0ix", "ninpia S0i3 + CLPC + Virtual E-Core + Embedded AMD CPPC"))
+if "NinpiaKMD.kext" not in seen:
+    kadd.append(make_entry("NinpiaKMD", "ninpia AMD Phoenix KMD (GPUVM/SMU/PSP/Rings/VCN)"))
+
+# Keep -v verbose boot enabled for safety and strip unused legacy stack boot-args
+guid = "7C436110-AB2A-4BBB-A880-FE41995C9F82"
+nv = pl.setdefault("NVRAM", {}).setdefault("Add", {}).setdefault(guid, {})
+ba = nv.get("boot-args", "")
+if isinstance(ba, str):
+    legacy_keys = {"phxdebug", "phxfb2", "phxfb3"}
+    toks = [t for t in ba.split() if t.split("=", 1)[0] not in legacy_keys]
+    if "-v" not in toks:
+        toks.insert(0, "-v")
+    nv["boot-args"] = " ".join(toks)
+del_list = pl.setdefault("NVRAM", {}).setdefault("Delete", {}).setdefault(guid, [])
+if isinstance(del_list, list) and "boot-args" not in del_list:
+    del_list.append("boot-args")
+
+with open(dst, "wb") as f:
+    plistlib.dump(pl, f, fmt=plistlib.FMT_XML, sort_keys=True)
+PY
+plutil -lint "${CFG_TMP}" >/dev/null
+mv -f "${CFG_TMP}" "${CFG}"
+sync
+[[ "${NEED_UNMOUNT}" -eq 1 ]] && diskutil unmount "${OC_DEV}" >/dev/null 2>&1 || true
+echo "  [OK] OC_EFI config.plist switched to NinpiaS0ix + NinpiaKMD (-v preserved)"
+
+# 5c. Swap LaunchDaemons & remove duplicate legacy AV1 VideoToolbox plugins
+for leg_ld in local.phxboot.plist local.phxcppcd.plist local.phxs0ixd.plist local.hdmid.plist local.vcnboot.plist; do
+    rm -f "/Library/LaunchDaemons/${leg_ld}"
+done
+for lp in "${ROOT}"/daemons/launchd/local.ninpia*.plist; do
+    install -m 0644 -o root -g wheel "${lp}" "/Library/LaunchDaemons/$(basename "${lp}")"
+done
+for leg_vp in PhxAV1VideoDecoder.bundle PhxAV1VideoEncoder.bundle; do
+    rm -rf "/Library/Video/Plug-Ins/${leg_vp}"
+done
+rm -f /Users/Shared/ninpia/boot-off /var/db/ninpiaboot.pending
+nvram -d ninpiafb-boot >/dev/null 2>&1 || true
+nvram IONVRAM-FORCESYNCNOW-PROPERTY=ninpiafb >/dev/null 2>&1 || true
+launchctl kickstart -k system/local.ninpiappcd >/dev/null 2>&1 || true
+launchctl kickstart -k system/local.ninpias0ixd >/dev/null 2>&1 || true
+launchctl kickstart -k system/local.ninpiahdmid >/dev/null 2>&1 || true
+trap - ERR
+
+echo ""
+echo "PASS: 100% Pure ninpia cutover complete! Reboot now to boot exclusively on ninpia."
+echo "  Post-reboot verify : bash ${ROOT}/scripts/verify_ninpia.sh"
+echo "  1-command rollback : sudo bash ${ROOT}/scripts/rollback_ninpia.sh"
+echo "  Emergency fallback : boot with -ninpiadisplayoff or restore OC_EFI/EFI/OC/config.plist.bak-${TS}"

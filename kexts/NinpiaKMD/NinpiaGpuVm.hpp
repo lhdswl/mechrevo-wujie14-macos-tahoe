@@ -1,0 +1,219 @@
+/*
+ * NinpiaGpuVm.hpp — Clean-room 4-level AMD GFXHUB 3.0.3 & MMHUB 3.0.1 GPUVM manager.
+ *
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 ninpia Contributors
+ */
+#ifndef NINPIA_GPU_VM_HPP
+#define NINPIA_GPU_VM_HPP
+
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOLocks.h>
+#include <stdint.h>
+#include "ninpia/NinpiaKmdAbi.h"
+#include "NinpiaKmdPolicies.hpp"
+
+class NinpiaKMD;
+
+namespace ninpia::kmd {
+
+class GpuVmManager {
+public:
+    static constexpr uint32_t kMaxClients     = 64u;
+    static constexpr uint32_t kMaxPtPages     = 4096u;
+    static constexpr uint32_t kPtHashSize     = 8192u; /* Power-of-2 open-addressed PA->idx hash (load <= 0.5) */
+    static constexpr uint32_t kPtCacheCap     = 512u;  /* Persistent 4 KiB PT free-pool (2 MiB wired RAM) */
+    static constexpr uint64_t kMaxRetireBytes = 128ull << 20; /* 128 MiB deferred-BO cap */
+    static constexpr uint32_t kFirstVmid      = 8u;
+    static constexpr uint32_t kNumVmids       = 8u;  /* GFXHUB VMIDs 8..15 */
+    static constexpr uint32_t kMmFirstVmid    = 1u;
+    static constexpr uint32_t kMmNumVmids     = 15u; /* Independent MMHUB VMIDs 1..15 */
+    static constexpr uint32_t kMaxBoMaps      = 32u;
+
+    struct PtRetireList {
+        static constexpr uint32_t kCap = 128u;
+        IOMemoryDescriptor *bufs[kCap]{};
+        uint64_t ptPhys[kCap]{};
+        bool     isPt[kCap]{};
+        uint64_t totalBytes{0};
+        uint64_t retireGcSeq{0};
+        uint64_t retireVcnSeq{0};
+        uint32_t count{0};
+    };
+
+    explicit GpuVmManager(NinpiaKMD *kmd);
+    ~GpuVmManager();
+
+    bool init();
+    void teardown();
+
+    uint32_t createClient();
+    void     destroyClient(uint32_t clientId);
+
+    IOReturn allocBo(uint32_t clientId, uint64_t size, uint64_t domains, uint64_t flags,
+                     uint32_t *handleOut, uint64_t *actualSizeOut, uint32_t *placedOut);
+    IOReturn importHostBo(uint32_t clientId, task_t task, uint64_t hostVa, uint64_t size,
+                          uint64_t flags, uint32_t *handleOut, uint64_t *actualSizeOut, uint32_t *placedOut);
+    IOReturn freeBo(uint32_t clientId, uint32_t handle);
+    IOReturn freeBoBatch(uint32_t clientId, const uint32_t *handles, uint32_t count,
+                         uint32_t *completedOut = nullptr);
+    IOMemoryDescriptor *retainBoMemory(uint32_t clientId, uint32_t handle);
+
+    IOReturn mapVa(uint32_t clientId, const NinpiaVmMapIn &req, bool skipPreWait = false);
+    IOReturn mapVaBatch(uint32_t clientId, const NinpiaVmBatchIn &batch,
+                        uint32_t *completedOut = nullptr, uint32_t *firstErrIdxOut = nullptr);
+    IOReturn tryBindClientVmid(uint32_t clientId, bool needMmhub,
+                               uint64_t gcRetiredNow, uint64_t vcnRetiredNow,
+                               uint32_t *vmidOut, uint64_t *waitSeqOut,
+                               uint64_t *rootPhysOut = nullptr, uint64_t *vmGenOut = nullptr,
+                               PtRetireList *deferredReleaseOut = nullptr);
+    void     flushTlbIfDirty(uint32_t clientId, uint32_t vmid, bool isMmhub,
+                             uint64_t gcRetiredNow, uint64_t vcnRetiredNow,
+                             PtRetireList *deferredReleaseOut = nullptr);
+    void     releaseRetireList(PtRetireList &retire);
+    void     recordClientSeq(uint32_t clientId, uint64_t seq, bool isVcn = false);
+    void     invalidateAllVmids();
+    uint32_t rebindActiveGfxVmidsAfterWake(bool hadVcnOff, bool forceRebind);
+    void     enableFaultDefaultPage(bool allowDuringWake = false);
+    void     configureMmhubVm(bool enable);
+    void     resetMmhubStateAfterWake();
+    void     waitHwIdle(uint32_t timeoutMs) const;
+
+    /* Diagnostics */
+    uint64_t gttUsedBytes() const { return fWiredBytes; }
+    uint64_t ptUsedCount() const { return fPtUsed; }
+    uint64_t ptCapCount() const { return kMaxPtPages; }
+    uint32_t tlbFlushes() const { return fTlbFlushes; }
+    uint32_t tlbDeferred() const { return fTlbDeferred; }
+    uint32_t tlbCoalesced() const { return fTlbCoalesced; }
+    uint64_t fragPagesStamped() const { return fFragPages; }
+    uint64_t contigOk() const { return fContigOk; }
+    uint64_t contigFallback() const { return fContigFb; }
+    uint64_t ptReclaimed() const { return fPtReclaimed; }
+    uint64_t ptCacheHits() const { return fPtCacheHits; }
+    uint64_t boNoMem() const { return __atomic_load_n(&fBoNoMem, __ATOMIC_RELAXED); }
+    uint64_t boNoRes() const { return __atomic_load_n(&fBoNoRes, __ATOMIC_RELAXED); }
+    uint64_t vmBatchCalls() const { return __atomic_load_n(&fVmBatchCalls, __ATOMIC_RELAXED); }
+    uint64_t vmBatchOps() const { return __atomic_load_n(&fVmBatchOps, __ATOMIC_RELAXED); }
+    bool     mmhubEnabled() const { return fMmhubOn; }
+
+    /* Runtime tunables */
+    int  tlbDeferEnabled{1};
+    int  vmFragEnabled{1};
+    int  boContigEnabled{1};
+    int  boContigMaxKb{static_cast<int>(kContigDefaultMaxKb)};
+
+private:
+    struct BoMapRange {
+        uint64_t gpuVa{0};
+        uint64_t mapSize{0};
+    };
+
+    struct BoEntry {
+        IOMemoryDescriptor *mem{nullptr};
+        uint64_t   size{0};
+        uint32_t   flags{0};
+        bool       hostImported{false};
+        bool       readOnly{false};
+        bool       contiguous{false};
+        bool       everMapped{false};
+        bool       hasUntrackedMaps{false};
+        bool       freeing{false};
+        bool       inUse{false};
+        BoMapRange maps[kMaxBoMaps]{};
+    };
+
+    struct PtNode {
+        IOBufferMemoryDescriptor *buf{nullptr};
+        uint64_t *entries{nullptr};
+        uint64_t  phys{0};
+        uint32_t  liveCount{0};
+        uint32_t  ownerClient{0};
+        bool      inUse{false};
+    };
+
+    struct CachedPt {
+        IOBufferMemoryDescriptor *buf{nullptr};
+        uint64_t *entries{nullptr};
+        uint64_t  phys{0};
+    };
+
+    struct ClientVm {
+        bool     active{false};
+        bool     closing{false};
+        uint32_t boundVmid{0};
+        uint32_t boundMmVmid{0};
+        uint32_t rootPtIdx{0};
+        uint32_t nextBoCursor{1};
+        uint64_t vmGen{1};
+        bool     tlbDirty{false};
+        bool     mmTlbDirty{false};
+        bool     mmhubBound{false};
+        uint64_t lastGcSeq{0};
+        uint64_t lastVcnSeq{0};
+        BoEntry *bos{nullptr};
+        PtRetireList pendingRetire{};
+    };
+
+    void ptHashInsertLocked(uint64_t pa, uint16_t idx);
+    void ptHashRemoveLocked(uint64_t pa, uint16_t idx);
+    int  ptHashFindLocked(uint64_t pa) const;
+    int  allocPtPage(uint32_t ownerClient);
+    void freePtPage(int idx);
+    void detachPtPageLocked(int idx, PtRetireList &retire);
+    void waitClientSeqs(uint64_t gcSeq, uint64_t vcnSeq, uint64_t timeoutNs) const;
+    void flushAndReleaseRetireList(PtRetireList &retire, uint32_t gfxVmid, uint32_t mmVmid,
+                                   IOMemoryDescriptor *extraBo,
+                                   uint64_t extraGcSeq = 0ull, uint64_t extraVcnSeq = 0ull);
+    void unmapRangeLocked(ClientVm &c, uint64_t &gpuVa, uint64_t &remBytes, PtRetireList &retire);
+    void flushGfxhubTlbEng17(uint32_t vmid, bool allowDuringWake = false);
+    void flushMmhubTlbEng17(uint32_t vmid, bool allowDuringWake = false);
+    void programGfxVmidRoot(uint32_t vmid, uint64_t rootPhys, bool allowDuringWake = false);
+    void programMmVmidRoot(uint32_t vmid, uint64_t rootPhys, bool allowDuringWake = false);
+
+    NinpiaKMD *fKmd{nullptr};
+    IOLock    *fLock{nullptr};
+    IOLock    *fTlbLock{nullptr};
+    IOLock    *fMmTlbLock{nullptr};
+    mutable volatile int32_t fVmHwActive{0};
+    ClientVm   fClients[kMaxClients]{};
+    PtNode     fPtPool[kMaxPtPages]{};
+    uint16_t   fPtHash[kPtHashSize]{};
+    CachedPt   fPtFreeCache[kPtCacheCap]{};
+    uint32_t   fPtFreeCount{0};
+    uint32_t   fNextPtCursor{1};
+    PtRetireList fWakeRetire{};
+    uint32_t   fVmidOwner[kNumVmids]{};
+    uint32_t   fNextVmidRr{0};
+    uint32_t   fMmVmidOwner[kMmNumVmids]{};
+    uint32_t   fNextMmVmidRr{0};
+    uint64_t   fNextVmGen{1};
+
+    IOBufferMemoryDescriptor *fFaultPage{nullptr};
+    uint64_t fFaultPagePhys{0};
+    bool     fMmhubOn{false};
+    bool     fMmSavedValid{false};
+    uint32_t fMmSaved[10]{};
+
+    uint64_t fWiredBytes{0};
+    uint64_t fPtUsed{0};
+    uint64_t fPtReclaimed{0};
+    uint64_t fPtCacheHits{0};
+    uint64_t fFragPages{0};
+    uint64_t fContigOk{0};
+    uint64_t fContigFb{0};
+    uint64_t fContigBackoffUntilNs{0};
+    uint32_t fContigStreak{0};
+    uint32_t fTlbFlushes{0};
+    uint32_t fTlbDeferred{0};
+    uint32_t fTlbCoalesced{0};
+    volatile uint64_t fBoNoMem{0};
+    volatile uint64_t fBoNoRes{0};
+    volatile uint64_t fVmBatchCalls{0};
+    volatile uint64_t fVmBatchOps{0};
+};
+
+} /* namespace ninpia::kmd */
+
+#endif /* NINPIA_GPU_VM_HPP */

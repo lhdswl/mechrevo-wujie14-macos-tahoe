@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key><string>en</string>
+	<key>CFBundleExecutable</key><string>NinpiaAV1VideoEncoder</string>
+	<key>CFBundleIdentifier</key><string>com.ninpia.NinpiaAV1VideoEncoder</string>
+	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+	<key>CFBundleName</key><string>NinpiaAV1VideoEncoder</string>
+	<key>CFBundlePackageType</key><string>BNDL</string>
+	<key>CFBundleShortVersionString</key><string>1.0.0</string>
+	<key>CFBundleSupportedPlatforms</key><array><string>MacOSX</string></array>
+	<key>CFBundleVersion</key><string>1</string>
+	<key>CMClassImplementations</key>
+	<array><dict>
+		<key>CMClassID</key><string>com.apple.videotoolbox.videoencoder</string>
+		<key>CMClassImplementationID</key><string>com.ninpia.videotoolbox.videoencoder.av1</string>
+		<key>CMClassImplementationName</key><string>ninpia Radeon 780M VCN AV1 HW Encoder</string>
+		<key>CMClassImplementationVersion</key><integer>1</integer>
+		<key>CMDependencies</key><dict><key>IORegistryRequiredKey</key><string>IOGVAHEVCEncode</string></dict>
+		<key>CMExecutableArchitectures</key><array><string>x86_64</string></array>
+		<key>CMFactoryFunction</key><string>NinpiaAV1_VTEncoder_CreateInstance</string>
+		<key>CMManufacturer</key><string>ninpia</string>
+		<key>CMMatchingInfo</key><dict>
+			<key>VTAllowSandboxedEncode</key><true/>
+			<key>VTCodecName</key><string>AV1</string>
+			<key>VTCodecType</key><string>av01</string>
+			<key>VTEncoderName</key><string>ninpia Radeon 780M VCN AV1 HW Encoder</string>
+			<key>VTIsHardwareAccelerated</key><true/>
+			<key>VTRating</key><integer>400</integer>
+		</dict>
+	</dict></array>
+</dict>
+</plist>

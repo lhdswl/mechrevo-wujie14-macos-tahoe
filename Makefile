@@ -1,0 +1,30 @@
+# ninpia — Clean-room macOS Tahoe AMD Phoenix (Radeon 780M) Full-Stack Driver Suite
+# SPDX-License-Identifier: MIT
+
+.PHONY: all build build-userspace test audit contracts diag preflight clean
+
+all: build test
+
+build:
+	@bash scripts/build_all.sh
+
+build-userspace:
+	@sh tools/build.sh && sh daemons/build.sh && sh apps/NinpiaBar/build.sh
+
+test:
+	@bash scripts/test_all.sh
+
+contracts:
+	@python3 scripts/audit_contracts.py --live
+
+diag:
+	@bash scripts/ninpia_diag.sh
+
+audit:
+	@python3 scripts/audit_cleanroom.py && python3 scripts/audit_contracts.py
+
+preflight:
+	@bash scripts/install_ninpia.sh --preflight
+
+clean:
+	@rm -rf build kexts/NinpiaDisplay/abi/*.hpp

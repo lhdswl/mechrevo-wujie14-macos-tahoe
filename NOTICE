@@ -1,0 +1,33 @@
+# Third-Party Notices & Attributions (ninpia)
+
+`ninpia` is an independent clean-room macOS graphics, video, display, and power-management
+driver stack for AMD Phoenix (Radeon 780M / GFX11.0.3 / DCN 3.1.4 / VCN 4.0.2 / SMU 13.0.4).
+
+This project is released under the MIT License and relies solely on commercial-friendly
+open-source components and public hardware specifications:
+
+1. **Mesa NIR / ACO / Addrlib** (MIT License)
+   - Copyright (c) Valve Corporation, Advanced Micro Devices, Inc., and Mesa contributors.
+   - Static NIR, ACO (GFX11.0.3 ISA compiler backend), and Addrlib libraries used directly by
+     `NinpiaMTLDriver` for direct-to-ISA compilation without any translation layer or external shader runtime.
+
+2. **UniXNU `air-to-nir`** (BSD-2-Clause-Patent)
+   - Copyright (c) 2026, UniXNU contributors.
+   - Apple AIR bitcode / `MTLB` parser and AIR-to-NIR translator.
+
+3. **AMD Public Register & Firmware Documentation (`amdgpu` / `linux-firmware`)**
+   - Hardware register offsets, PM4/VCN/SMU/DCN/IH/MMHUB programming sequences, and AV1/VP9
+     codec probability tables follow AMD public open-source hardware headers (MIT License,
+     Copyright (c) Advanced Micro Devices, Inc.).
+   - Unmodified binary microcode images (`gc_11_0_1_*.bin`, `psp_13_0_*.bin`, `sdma_6_0_1.bin`,
+     `dcn_3_1_4_dmcub.bin`, `vcn_4_0_2.bin`) are redistributed from upstream `linux-firmware`
+     under AMD's `LICENSE.amdgpu.txt`.
+
+4. **Acidanthera MacKernelSDK** (BSD-3-Clause)
+   - Copyright (c) Acidanthera. Used as the build-time macOS kernel header SDK.
+
+5. **Apple macOS Public Kernel KPIs**
+   - `IOGraphicsFamily`, `IOAcceleratorFamily2`, `AppleGraphicsDeviceControl`, `IOSurface`,
+     and `IOPCIFamily` binary interface declarations are generated locally from the target
+     macOS host's shipped kernel collection (`SystemKernelExtensions.kc`) strictly for OS
+     interoperability.

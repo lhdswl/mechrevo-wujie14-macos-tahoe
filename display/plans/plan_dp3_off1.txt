@@ -1,0 +1,5 @@
+# DP output off, part 1 (before the transmitter): plane blanked, video stream off
+w 3d47 f003b HUBP2_DCHUBP_CNTL
+w 58cc 10200 DP2_DP_VID_STREAM_CNTL
+s 20
+w 58cd 3f000001 DP2_DP_STEER_FIFO

@@ -1,0 +1,21 @@
+# Build outputs & generated host KPI ABI headers
+build/
+kexts/NinpiaDisplay/abi/*.hpp
+
+# Optional locally fetched third-party build SDKs
+third_party/MacKernelSDK/
+third_party/mesa-aco/
+
+# Editor, OS & compiler temporaries
+.DS_Store
+*.o
+*.d
+*.a
+*.dylib
+*.dSYM/
+*.bak
+*.bak-*
+*.orig
+*.tmp
+*.log
+*.ips

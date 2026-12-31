@@ -1,0 +1,428 @@
+/*
+ * test_ninpia_display_unit.cpp — ASan+UBSan unit test suite for NinpiaDisplay policies.
+ * SPDX-License-Identifier: MIT
+ */
+#include "NinpiaDisplayPolicies.hpp"
+#include "NinpiaScaleTables.hpp"
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+
+int main() {
+    using namespace ninpia::display;
+
+    /* 0. CoreDisplay GetGPUVendorForFramebufferService AMD vendor-tag invariant */
+    {
+        const char *fbClass = "NinpiaAMDFramebuffer";
+        assert(std::strstr(fbClass, "AMD") != nullptr);
+    }
+
+    /* 1. DRR v2.1 plan & DRR-idle VBL auto-bypass */
+    {
+        auto pActive = computeDrrPlan(true, true, 0, 48, 120000, 120000, 1889, 100000000ull, 400);
+        assert(!pActive.drrActive && pActive.targetMilliHz == 120000 && pActive.vTotalMin == 1889);
+        assert(shouldUseStagedVbl(1, true, pActive, 120000));
+
+        auto pDrop = computeDrrPlan(true, true, 0, 48, 120000, 120000, 1889, 450000000ull, 400);
+        assert(pDrop.drrActive && pDrop.targetMilliHz == 48000 && pDrop.vTotalMin == 4723 && pDrop.ctrlVal == kDrrCtrlEnable);
+        /* Automatically bypasses two-stage VBL during DRR idle! */
+        assert(!shouldUseStagedVbl(1, true, pDrop, 120000));
+        assert(!shouldUseStagedVbl(0, true, pActive, 120000));
+
+        /* 60Hz mode dropping to 48Hz */
+        auto p60 = computeDrrPlan(true, true, 0, 48, 120000, 60000, 1889, 500000000ull, 400);
+        assert(p60.drrActive && p60.targetMilliHz == 48000);
+        assert(!shouldUseStagedVbl(1, true, p60, 60000));
+
+        /* External heads never use two-stage VBL pre-wakeup (saves 60 wakeups/sec per external display) */
+        assert(!shouldUseStagedVbl(1, false, pActive, 60000));
+
+        /* Two-stage S0i3 wake curtain (0=off, 1=full, 2=BLON-only silent frame latch) */
+        assert(clampWakeCurtainMode(0) == kWakeCurtainOff);
+        assert(clampWakeCurtainMode(1) == kWakeCurtainFull);
+        assert(clampWakeCurtainMode(2) == kWakeCurtainBlonOnly);
+        assert(clampWakeCurtainMode(99) == kWakeCurtainFull);
+        assert(!wakeCurtainBlocksBlon(kWakeCurtainOff) && !wakeCurtainBlocksScanout(kWakeCurtainOff));
+        assert(wakeCurtainBlocksBlon(kWakeCurtainFull) && wakeCurtainBlocksScanout(kWakeCurtainFull));
+        assert(wakeCurtainBlocksBlon(kWakeCurtainBlonOnly) && !wakeCurtainBlocksScanout(kWakeCurtainBlonOnly));
+
+        /* Per-head lazy DCN VMID15 PT slice tracking */
+        assert(needsHeadZcInit(0, 0x0u, 1u, 1u, false));
+        assert(!needsHeadZcInit(0, 0x1u, 1u, 1u, false));
+        assert(needsHeadZcInit(0, 0x1u, 1u, 2u, false)); /* generation bumped -> must reinit */
+        assert(needsHeadZcInit(0, 0x1u, 1u, 1u, true));  /* per-head dirty -> must reinit */
+        assert(needsHeadZcInit(1, 0x1u, 1u, 1u, false)); /* Head 1 not cleaned yet */
+        assert(!needsHeadZcInit(1, 0x3u, 1u, 1u, false));
+        assert(surfTableBucket(12345u, 256u) < 256u);
+
+        /* DRR 48->120 Hz snap immediate VBL reschedule & clamshell panel online policy */
+        assert(shouldRescheduleVblOnDrrSnap(2000ull, 20833ull, 8333ull));
+        assert(!shouldRescheduleVblOnDrrSnap(15000ull, 20833ull, 8333ull));
+        assert(!shouldRescheduleVblOnDrrSnap(2000ull, 20833ull, 0ull));
+        assert(computePanelOnlineForLid(false, false));
+        assert(computePanelOnlineForLid(false, true));
+        assert(computePanelOnlineForLid(true,  false));
+        assert(!computePanelOnlineForLid(true, true));
+    }
+
+    /* 2. MPCC OGAM v2 zero-FPU 256-pt 8-region PWL Gamma LUT & BL_PWM linear period */
+    {
+        uint16_t ident[256];
+        for (int i = 0; i < 256; i++) ident[i] = static_cast<uint16_t>((i * 65535u + 127u) / 255u);
+        uint32_t baseQ16[3][kGammaHwPoints + 1u]{};
+        assert(extractBaseGammaQ16(1u, 256u, 16u, ident, baseQ16));
+        auto pId = buildComposedOgamPlan(kGammaScaleUnity, kGammaScaleUnity, kGammaScaleUnity, baseQ16, true);
+        assert(pId.valid && pId.bypass && pId.rgbEqual);
+        assert(pId.startXC12 == 0x17000u && pId.endXC10 == 0x7C00u);
+        assert(pId.regionRegs[4] == 255u);
+
+        uint32_t warmSc[3]{};
+        decodeRgb24Scales(0xFFDCBEu, warmSc);
+        auto pWarm = buildComposedOgamPlan(warmSc[0], warmSc[1], warmSc[2], baseQ16, true);
+        assert(pWarm.valid && !pWarm.bypass && !pWarm.rgbEqual);
+        assert(pWarm.endQ16[0] == 65535u && pWarm.endQ16[2] < pWarm.endQ16[1] && pWarm.endQ16[1] < pWarm.endQ16[0]);
+
+        assert(!nextOgamBankIsRamB(0x0u));           /* BYPASS -> RAMA */
+        assert(nextOgamBankIsRamB(2u << 7));         /* active RAMA -> RAMB */
+        assert(!nextOgamBankIsRamB((2u << 7) | (1u << 9))); /* active RAMB -> RAMA */
+
+        assert(encodeCustomFloat6e12m(0) == 0);
+        assert(encodeCustomFloat6e12m(65535) == (31u << 12));
+
+        /* BL_PWM WUJIE 14 period=0x0FA0, bits=12 => full scale = 0xFA00 */
+        const uint32_t periodReg = (12u << 16) | 0x0FA0u;
+        assert(computeBlPwmDuty(1024u, periodReg) == 0xFA00u);
+        assert(computeBlPwmDuty(0u, periodReg) == 0u);
+        assert(decodeBlPwmLevel(0xC000FA00u, periodReg) == 1024u);
+        assert(decodeBlPwmLevel(0xC0007D00u, periodReg) == 512u);
+    }
+
+    /* 3. ZC VMID15 sync & OTG stride (MIT dcn_3_1_4_offset.h: 0x34C0 + 0x1B8A, stride 0x80) */
+    {
+        assert(otgMasterUpdateLockReg(0) == 0x504Au);
+        assert(otgMasterUpdateLockReg(1) == 0x50CAu);
+        assert(needsZcVmReinit(true, 0x8000, 0x8000));
+        assert(needsZcVmReinit(false, 0x0, 0x8000));
+        assert(!needsZcVmReinit(false, 0x8000, 0x8000));
+    }
+
+    /* 4. Analytic 6-tap DSCL0 filter conservation (sum == 4096 for all 16 phases) */
+    {
+        for (uint32_t ph = 0; ph < ninpia::scale::kNumPhases; ph++) {
+            auto t = ninpia::scale::computePhaseTaps(ph);
+            int sum = t.c[0] + t.c[1] + t.c[2] + t.c[3] + t.c[4] + t.c[5];
+            assert(sum == 4096);
+        }
+    }
+
+    /* 5. DCN 3.1.4 VMID15 zero-copy eligibility, EARLIEST_INUSE VMID masking, lastFlippedVa & l10r policy */
+    {
+        assert(isZcPixelFormat(kPixelFormatBGRA));
+        assert(!isZcPixelFormat(kPixelFormatL10R));
+        assert(isZcPixelFormat(kPixelFormatL10R, true));
+        assert(dcnHwPixelFormatForIosurface(kPixelFormatBGRA, false) == kDcnSurfPixFmtArgb8888);
+        assert(dcnHwPixelFormatForIosurface(kPixelFormatBGRA, true)  == kDcnSurfPixFmtArgb8888);
+        assert(dcnHwPixelFormatForIosurface(kPixelFormatL10R, false) == 0u);
+        assert(dcnHwPixelFormatForIosurface(kPixelFormatL10R, true)  == kDcnSurfPixFmtArgb2101010);
+        assert(dcnHwPixelFormatForIosurface(0x12345678u, true)       == 0u);
+        assert(isPresentablePixelFormat(kPixelFormatBGRA));
+        assert(isPresentablePixelFormat(kPixelFormatL10R));
+        assert(!isPresentablePixelFormat(0x12345678u));
+        /* 10-bit ARGB2101010 -> 8-bit XRGB8888 narrowing (max R=0x3FF, G=0x3FF, B=0x3FF -> 0xFFFFFFFF) */
+        assert(narrowL10rPixel(0x3FFFFFFFu) == 0xFFFFFFFFu);
+        assert(narrowL10rPixel(0x00000000u) == 0xFF000000u);
+        assert(narrowL10rPixel(0x3FF00000u) == 0xFFFF0000u);
+        assert(narrowL10rPixel(0x000FFC00u) == 0xFF00FF00u);
+        assert(narrowL10rPixel(0x000003FFu) == 0xFF0000FFu);
+        assert(narrowL10rPair((0x3FF00000ull << 32) | 0x000003FFull) == 0xFFFF0000FF0000FFull);
+
+        /* DCN 3.1.4 EARLIEST_INUSE_HI VMID[31:28] masking */
+        assert(decodeEarliestInuseVa(0x00000000u, 0xF0007FFEu) == kZcVaBase);
+        assert(decodeEarliestInuseVa(0x02800000u, 0xF0007FFEu) == zcSlotVa(1));
+        assert(decodeEarliestInuseVa(0x00000000u, 0x00000080u) == 0ull); /* VMID 0 -> not VMID15 */
+        assert(decodeEarliestInuseVa(0x00000000u, 0xFFFFFFFFu) == 0ull); /* PCIe dead */
+
+        /* 2880x1800x4 = 20,736,000 B -> page-aligned backing is 20,738,048 B (5063 pages) */
+        const uint64_t alignedBytes = (20736000ull + 4095ull) & ~4095ull;
+        assert(isZcSurfaceEligible(2880, 1800, 11520, alignedBytes, 2880, 1800));
+        assert(!isZcSurfaceEligible(2880, 1800, 11520, 20736000ull, 2880, 1800)); /* short unaligned MD rejected */
+        assert(!isZcSurfaceEligible(1440, 900, 5760, 5184000ull, 2880, 1800));
+        assert(!isZcSurfaceEligible(2880, 1800, 11524, 20746240ull, 2880, 1800));
+        const uint64_t pages = alignedBytes >> 12;
+        ZcSlotMeta slots[kZcMaxSlots]{};
+        auto c0 = pickZcSlot(slots, kZcMaxSlots, 0x1000u, 101u, 2880, 1800, 11520, pages, 0ull, 0ull);
+        assert(c0.slot == 0 && !c0.hit);
+        slots[0] = {0x1000u, 101u, 2880, 1800, 11520, pages, pages, 1ull, true};
+        /* Exact mdToken match -> hit; different mdToken with reused surfaceId -> miss! */
+        auto cHit = pickZcSlot(slots, kZcMaxSlots, 0x1000u, 101u, 2880, 1800, 11520, pages, zcSlotVa(0), 0ull);
+        assert(cHit.slot == 0 && cHit.hit);
+        auto cReusedId = pickZcSlot(slots, kZcMaxSlots, 0x2000u, 101u, 2880, 1800, 11520, pages, zcSlotVa(0), 0ull);
+        assert(cReusedId.slot == 1 && !cReusedId.hit);
+        /* Fill all 5 slots; pin slot 0 via EARLIEST_INUSE and slot 1 via lastFlippedVa -> must evict slot 2! */
+        for (uint32_t i = 0; i < kZcMaxSlots; i++)
+            slots[i] = {0x1000u + i, 101u + i, 2880, 1800, 11520, pages, pages, i + 1ull, true};
+        auto cEvict = pickZcSlot(slots, kZcMaxSlots, 0x9999u, 999u, 2880, 1800, 11520, pages,
+                                 decodeEarliestInuseVa(0x00000000u, 0xF0007FFEu) + 4096ull,
+                                 zcSlotVa(1));
+        assert(cEvict.slot == 2 && !cEvict.hit);
+
+        /* 4-head disjoint VMID15 slices (20 total slots = 800 MiB) + Head 1 globalSlotBase=5 protection */
+        assert(kZcTotalSlots == 20u && kZcVaSpanBytes == 20ull * kZcSlotBytes);
+        assert(zcHeadSlotVa(0, 0) == kZcVaBase);
+        assert(zcHeadSlotVa(1, 0) == zcSlotVa(5));
+        assert(zcHeadSlotVa(3, 4) + kZcSlotBytes == kZcVaBase + kZcVaSpanBytes);
+        auto cH1 = pickZcSlot(slots, kZcMaxSlots, 0x9999u, 999u, 2880, 1800, 11520, pages,
+                              zcHeadSlotVa(1, 0) + 4096ull, zcHeadSlotVa(1, 1), 5u);
+        assert(cH1.slot == 2 && !cH1.hit);
+
+        /* Slow PCIe/IORegistry cache refresh throttle (250 ms) */
+        assert(shouldRefreshSlowHwCache(100ull, 0ull, 250ull, true, false));
+        assert(shouldRefreshSlowHwCache(150ull, 100ull, 250ull, false, false));
+        assert(shouldRefreshSlowHwCache(150ull, 100ull, 250ull, true, true));
+        assert(!shouldRefreshSlowHwCache(200ull, 100ull, 250ull, true, false));
+        assert(shouldRefreshSlowHwCache(350ull, 100ull, 250ull, true, false));
+    }
+
+    /* 6. VSYNC-paced off-thread async zero-copy DisplayPipe completion policy */
+    {
+        /* Dark display completes immediately (never hangs sleep/wake) */
+        assert(evalDisplayTxComplete(true, true, true, 100, 100, 0, 16666) == kTxDoneImmediate);
+        /* Async flip worker still running waits for worker */
+        assert(evalDisplayTxComplete(false, true, true, 100, 100, 1000, 16666) == kTxWaitAsync);
+        /* Same VBL tick waits for next VSYNC */
+        assert(evalDisplayTxComplete(false, false, true, 100, 100, 4000, 16666) == kTxWaitVsync);
+        /* Next VBL tick completes cleanly */
+        assert(evalDisplayTxComplete(false, false, true, 100, 101, 8000, 16666) == kTxDoneVsync);
+        /* Past 2 refreshes escapes unconditionally */
+        assert(evalDisplayTxComplete(false, false, true, 100, 100, 34000, 16666) == kTxDoneLate);
+        /* Early boot (vbl==0) or VSYNC disabled completes immediately */
+        assert(evalDisplayTxComplete(false, false, true, 0, 0, 0, 16666) == kTxDoneImmediate);
+        assert(evalDisplayTxComplete(false, false, false, 100, 100, 0, 16666) == kTxDoneImmediate);
+    }
+
+    /* 7. DCN 3.1.4 4-register PANEL_BLON safety gate (DPG_EN bit 0 == 0 means uncurtained!) */
+    {
+        assert(canEnablePanelBlon(0x11u, 0x1u, 0x1u, 0x0u, false));
+        assert(canEnablePanelBlon(0x10u, 0x1u, 0x1u, 0x0u, false));
+        assert(!canEnablePanelBlon(0x11u, 0x1u, 0x1u, 0x0u, true));  /* S0i3 wake curtain ON -> block */
+        assert(!canEnablePanelBlon(0x11u, 0x1u, 0x1u, 0x1u, false)); /* DPG black curtain ON -> block */
+        assert(!canEnablePanelBlon(0x01u, 0x1u, 0x1u, 0x0u, false)); /* DIGON bit 4 OFF -> block */
+        assert(!canEnablePanelBlon(0x11u, 0x0u, 0x1u, 0x0u, false)); /* OTG0 OFF -> block */
+        assert(!canEnablePanelBlon(0x11u, 0x1u, 0x0u, 0x0u, false)); /* DP0 VID OFF -> block */
+        assert(!canEnablePanelBlon(0xFFFFFFFFu, 0x1u, 0x1u, 0x0u, false)); /* PCIe dead -> block */
+
+        /* Primary eDP hardware scanout liveness gate (blocks DRR / OGAM / ZC during S0i3 retrain) */
+        assert(isPipeLiveForScanout(true, false, false, 0x11201u, 0x0u));
+        assert(!isPipeLiveForScanout(false, false, false, 0x11201u, 0x0u));
+        assert(!isPipeLiveForScanout(true, true, false, 0x11201u, 0x0u));
+        assert(!isPipeLiveForScanout(true, false, true, 0x11201u, 0x0u));
+        assert(!isPipeLiveForScanout(true, false, false, 0x00300u, 0x0u));
+        assert(!isPipeLiveForScanout(true, false, false, 0x11201u, 0x31u));
+
+        /* CTX15 hardware drift detection */
+        assert(!needsZcCtx15Reinit(true, false, 0x1u, 0x1u, 0x2u, 0x2u, 0x3u, 0x3u, 0u));
+        assert(needsZcCtx15Reinit(false, false, 0x1u, 0x1u, 0x2u, 0x2u, 0x3u, 0x3u, 0u));
+        assert(needsZcCtx15Reinit(true, true,   0x1u, 0x1u, 0x2u, 0x2u, 0x3u, 0x3u, 0u));
+        assert(needsZcCtx15Reinit(true, false,  0x0u, 0x1u, 0x2u, 0x2u, 0x3u, 0x3u, 0u));
+        assert(needsZcCtx15Reinit(true, false,  0x1u, 0x1u, 0x2u, 0x2u, 0x3u, 0x3u, 1u));
+    }
+
+    /* 8. AppleBacklightDisplay TFT sense & post-wake transient linear-brightness=0 guard */
+    {
+        assert(kPanelTftConnect == 2u);
+        /* Transient linear-brightness=0 suppressed while dark, pending wake reveal, or within 300ms grace */
+        assert(shouldSuppressZeroBrightness(false, 0u, true,  false, 1000ull, 0ull));
+        assert(shouldSuppressZeroBrightness(false, 0u, false, true,  1000ull, 0ull));
+        assert(shouldSuppressZeroBrightness(false, 0u, false, false, 1000ull, 2000ull));
+        /* Allowed once awake and past 300ms grace window */
+        assert(!shouldSuppressZeroBrightness(false, 0u, false, false, 2000ull, 2000ull));
+        /* Explicit user brightness=0 or any non-zero brightness never suppressed */
+        assert(!shouldSuppressZeroBrightness(true,  0u, false, false, 1000ull, 2000ull));
+        assert(!shouldSuppressZeroBrightness(false, 512u, true, true, 1000ull, 2000ull));
+    }
+
+    /* 9. WSAA bitmask decoding, external connection sync disable, and in-place OgamPlan fill */
+    {
+        assert(isWsaaSleepValue(4u));
+        assert(isWsaaSleepValue(4u | 0x10u | 0x400u));
+        assert(!isWsaaSleepValue(0u));
+        assert(!isWsaaSleepValue(1u));
+        assert(isWsaaActiveValue(0u));
+        assert(isWsaaActiveValue(1u | 0x10u));
+        assert(!isWsaaActiveValue(4u));
+        assert(!isWsaaActiveValue(2u));
+        assert(isConnectionSyncOff(0x01u));
+        assert(isConnectionSyncOff(0x07u));
+        assert(!isConnectionSyncOff(0x00u));
+        assert(!isConnectionSyncOff(0x80u));
+
+        OgamPlan inplace{};
+        fillComposedOgamPlan(inplace, kGammaScaleUnity, kGammaScaleUnity, kGammaScaleUnity, nullptr, false);
+        assert(inplace.valid && inplace.bypass && inplace.rgbEqual);
+    }
+
+    /* 10. Phase 3A: DCN 3.1.4 Zero-FPU MPC_OUT0_CSC (S2.13) hardware color matrix */
+    {
+        assert(encodeCscS213(8192) == 0x2000u);
+        assert(encodeCscS213(-8192) == 0xE000u);
+        assert(encodeCscS213(-328) == static_cast<uint16_t>(static_cast<int16_t>(-328)));
+        assert(packCscPair(0x2000u, 0x0003u) == 0x00032000u);
+        assert(!nextCscBankIsB(0x0u));
+        assert(nextCscBankIsB(1u << kCscModeCurShift));
+        assert(!nextCscBankIsB(2u << kCscModeCurShift));
+
+        auto pByp = buildCscPlan(kCscPresetBypass);
+        assert(pByp.valid && pByp.bypass && pByp.preset == 0);
+
+        /* sRGB calibration & Vivid presets MUST preserve exact D65 white (row sums == 8192) */
+        const int calPresets[2] = {kCscPresetSrgbCal, kCscPresetVivid12};
+        for (int idx = 0; idx < 2; idx++) {
+            const int preset = calPresets[idx];
+            auto p = buildCscPlan(preset);
+            assert(p.valid && !p.bypass && p.preset == preset);
+            for (int r = 0; r < 3; r++) {
+                int sum = static_cast<int16_t>(p.coeff[r * 4 + 0]) +
+                          static_cast<int16_t>(p.coeff[r * 4 + 1]) +
+                          static_cast<int16_t>(p.coeff[r * 4 + 2]);
+                assert(sum == kCscS213Unity);
+                assert(p.coeff[r * 4 + 3] == 0u);
+            }
+        }
+        auto pWarm = buildCscPlan(kCscPresetWarmD55);
+        assert(pWarm.valid && !pWarm.bypass);
+        assert(pWarm.coeff[0] == 8192u && pWarm.coeff[5] < 8192u && pWarm.coeff[10] < pWarm.coeff[5]);
+        assert(buildCscPlan(99).preset == kCscPresetMax);
+        assert(buildCscPlan(-5).bypass);
+    }
+
+    /* 11. Phase 3B: Safe On-Demand Idle VBL Relaxation (48 -> 20 Hz, NEVER stops VBL) */
+    {
+        const uint64_t f48 = 20833333ull;
+        /* Disabled by default -> stays at 48 Hz */
+        auto r0 = evalIdleVblPeriodNs(false, true, false, false, kWakeCurtainOff, true, true, false, 3000000000ull, f48);
+        assert(!r0.relaxed && r0.periodNs == f48);
+        /* All 6 preconditions met & idle >= 1.2s -> relaxes cleanly to 20 Hz (50 ms) */
+        auto r1 = evalIdleVblPeriodNs(true, true, false, false, kWakeCurtainOff, true, true, false, 1200000000ull, f48);
+        assert(r1.relaxed && r1.periodNs == kVblIdleRelaxPeriodNs);
+        /* Under 1.2s idle -> stays at 48 Hz */
+        assert(!evalIdleVblPeriodNs(true, true, false, false, kWakeCurtainOff, true, true, false, 1199999999ull, f48).relaxed);
+        /* Any single precondition failure immediately blocks relaxation */
+        assert(!evalIdleVblPeriodNs(true, false, false, false, kWakeCurtainOff, true, true, false, 5000000000ull, f48).relaxed);
+        assert(!evalIdleVblPeriodNs(true, true, true,  false, kWakeCurtainOff, true, true, false, 5000000000ull, f48).relaxed);
+        assert(!evalIdleVblPeriodNs(true, true, false, true,  kWakeCurtainOff, true, true, false, 5000000000ull, f48).relaxed);
+        assert(!evalIdleVblPeriodNs(true, true, false, false, kWakeCurtainFull, true, true, false, 5000000000ull, f48).relaxed);
+        assert(!evalIdleVblPeriodNs(true, true, false, false, kWakeCurtainOff, false, true, false, 5000000000ull, f48).relaxed);
+        assert(!evalIdleVblPeriodNs(true, true, false, false, kWakeCurtainOff, true, false, false, 5000000000ull, f48).relaxed);
+        assert(!evalIdleVblPeriodNs(true, true, false, false, kWakeCurtainOff, true, true, true,  5000000000ull, f48).relaxed);
+    }
+
+    /* 12. Phase 3D: Gated Experimental eDP PSR1 State Machine */
+    {
+        /* Default OFF -> never enters; if active and disabled -> forces Exit */
+        assert(evalPsr1Policy(false, false, false, true, false, false, kWakeCurtainOff, false, true, true, false, 2000000000ull) == kPsr1Noop);
+        assert(evalPsr1Policy(false, true,  false, true, false, false, kWakeCurtainOff, false, true, true, false, 2000000000ull) == kPsr1Exit);
+        /* Enabled + DRR dropped + >=1s idle + pipe live -> Enter */
+        assert(evalPsr1Policy(true, false, false, true, false, false, kWakeCurtainOff, false, true, true, false, 1000000000ull) == kPsr1Enter);
+        /* Active + steady idle -> stays active (Noop); new flip (idle < 1s) -> Exit */
+        assert(evalPsr1Policy(true, true,  false, true, false, false, kWakeCurtainOff, false, true, true, false, 1500000000ull) == kPsr1Noop);
+        assert(evalPsr1Policy(true, true,  false, true, false, false, kWakeCurtainOff, false, true, true, false, 10000000ull) == kPsr1Exit);
+        /* Tripped, darkPower (S0i3), wakeCurtain, pendingReveal, asyncBusy -> blocks enter & forces exit */
+        assert(evalPsr1Policy(true, false, true,  true, false, false, kWakeCurtainOff, false, true, true, false, 2000000000ull) == kPsr1Noop);
+        assert(evalPsr1Policy(true, true,  false, true, true,  false, kWakeCurtainOff, false, true, true, false, 2000000000ull) == kPsr1Exit);
+        assert(evalPsr1Policy(true, true,  false, true, false, false, kWakeCurtainFull, false, true, true, false, 2000000000ull) == kPsr1Exit);
+        assert(evalPsr1Policy(true, true,  false, true, false, false, kWakeCurtainOff, true,  true, true, false, 2000000000ull) == kPsr1Exit);
+        assert(evalPsr1Policy(true, true,  false, true, false, false, kWakeCurtainOff, false, true, true, true,  2000000000ull) == kPsr1Exit);
+    }
+
+    /* 13. Zero-Flash S0i3 Wake Curtain, DRR Auto-Drop Guard & Surface Timeout Skip Policy */
+    {
+        /* Deflash 250 ms reveal timer MUST NOT arm while S0i3 wake_curtain is active */
+        assert(shouldArmDeflashReveal(kWakeCurtainOff));
+        assert(!shouldArmDeflashReveal(kWakeCurtainFull));
+        assert(!shouldArmDeflashReveal(kWakeCurtainBlonOnly));
+
+        /* DRR auto-idle drop to 48 Hz MUST be suppressed under wake_curtain so OTG0 locks
+         * directly to active mode (60 Hz vmin=3778 or 120 Hz vmin=1889) while BLON=0 */
+        assert(!shouldSuppressDrrAutoDrop(kWakeCurtainOff));
+        assert(shouldSuppressDrrAutoDrop(kWakeCurtainFull));
+        assert(shouldSuppressDrrAutoDrop(kWakeCurtainBlonOnly));
+        const auto wake60 = computeDrrPlan(true, !shouldSuppressDrrAutoDrop(kWakeCurtainBlonOnly),
+                                           0u, 48u, 120000u, 60000u, 1889u, 10000000000ull, 400u);
+        assert(wake60.drrActive && wake60.targetMilliHz == 60000u && wake60.vTotalMin == 3778u);
+
+        /* Dropping wake_curtain 2->0 after edpbl MUST be zero-MMIO; only 1->0 resets HW */
+        assert(!shouldResetHwOnCurtainDrop(kWakeCurtainBlonOnly, kWakeCurtainOff));
+        assert(!shouldResetHwOnCurtainDrop(kWakeCurtainOff, kWakeCurtainOff));
+        assert(shouldResetHwOnCurtainDrop(kWakeCurtainFull, kWakeCurtainOff));
+        assert(!shouldResetHwOnCurtainDrop(kWakeCurtainFull, kWakeCurtainBlonOnly));
+
+        /* Surface GPU wait timeout >= 250 ms & skip unfinished flip on live scanout (bounded to 2) */
+        assert(kSurfGpuWaitTimeoutMs >= 200u);
+        assert(!shouldSkipPresentOnSurfTimeout(true, true, 0u));
+        assert(!shouldSkipPresentOnSurfTimeout(false, false, 0u)); /* never block Frame #1 */
+        assert(shouldSkipPresentOnSurfTimeout(false, true, 0u));
+        assert(shouldSkipPresentOnSurfTimeout(false, true, 1u));
+        assert(!shouldSkipPresentOnSurfTimeout(false, true, kMaxConsecutiveSurfSkips)); /* bounded liveness */
+    }
+
+    /* 14. Hardware VSYNC Latch (Anti Bottom-1/3 Flash), OTG Phase-Lock & 3s Post-Wake DRR Grace */
+    {
+        const uint64_t vaA = zcHeadSlotVa(0u, 0u);
+        const uint64_t vaB = zcHeadSlotVa(0u, 1u);
+
+        /* Offline / sleeping pipe must NEVER deadlock transaction completion */
+        assert(evalHwFlipLatched(false, vaB, vaA, 0x04100100u, 100u, 100u));
+
+        /* Mid-scanout software VBL tick while HUBP0 still scans Buffer A (vaA != vaB, same FC) -> MUST block! */
+        assert(!evalHwFlipLatched(true, vaB, vaA, 0x04100100u, 100u, 100u));
+        assert(!evalHwFlipLatched(true, vaB, vaA, 0x04100000u, 100u, 100u));
+
+        /* VBLANK wrapped while OTG_MASTER_UPDATE_LOCK was held -> FC advanced (101) but SURFACE_FLIP_PENDING=1 -> MUST still block! */
+        assert(!evalHwFlipLatched(true, vaB, vaA, 0x04100100u, 100u, 101u));
+
+        /* Hardware VBLANK latched Buffer B into EARLIEST_INUSE -> safe to recycle Buffer A! */
+        assert(evalHwFlipLatched(true, vaB, vaB, 0x04100000u, 100u, 101u));
+        assert(evalHwFlipLatched(true, vaB, vaB, 0x04100000u, 100u, 100u));
+
+        /* Fallback latch check: FC advanced AND SURFACE_FLIP_PENDING cleared -> latched */
+        assert(evalHwFlipLatched(true, vaB, vaA, 0x04100000u, 100u, 101u));
+
+        /* Linear BAR0 fallback (expectedVa == 0): waits for real hardware OTG frame count increment */
+        assert(!evalHwFlipLatched(true, 0ull, 0ull, 0x04100000u, 50u, 50u));
+        assert(evalHwFlipLatched(true, 0ull, 0ull, 0x04100000u, 50u, 51u));
+
+        /* evalDisplayTxComplete MUST hold Buffer A (kTxWaitHwLatch) when liveVblSeq != flipVblSeq
+         * but hardware has not yet latched, release on hwLatched=true, and bound by 2*frameAbs! */
+        const uint64_t frame60 = 16666667ull;
+        assert(evalDisplayTxComplete(false, false, true, 10u, 11u, 3000000ull, frame60, false) == kTxWaitHwLatch);
+        assert(evalDisplayTxComplete(false, false, true, 10u, 11u, 3000000ull, frame60, true)  == kTxDoneVsync);
+        assert(evalDisplayTxComplete(false, false, true, 10u, 11u, frame60 * 2ull + 1ull, frame60, false) == kTxDoneLate);
+
+        /* OTG0 VBLANK phase-lock (pure integer, zero FPU/XMM):
+         * locked window [96..240] (strictly past BOE V_BLANK_END=86) -> zero jitter (exact periodNs);
+         * line 64 (before V_BLANK_END=86) gently stretches past 1 frame to land at line 132! */
+        assert(computeOtgPhaseLockNextPeriodNs(0x01000084u, 3778u, frame60) == frame60); /* vpos=132 locked */
+        assert(computeOtgPhaseLockNextPeriodNs(0x01000060u, 3778u, frame60) == frame60); /* vpos=96 locked */
+        assert(computeOtgPhaseLockNextPeriodNs(0x010000F0u, 3778u, frame60) == frame60); /* vpos=240 locked */
+        /* Mid-frame at line 1889/3778 (50% scanout): pulls next tick earlier (~55% of frame, clamped) */
+        const uint64_t midPull = computeOtgPhaseLockNextPeriodNs(0x00500761u, 3778u, frame60);
+        assert(midPull < frame60 && midPull >= (frame60 * 55ull) / 100ull);
+        /* Early at line 64 (before V_BLANK_END=86): gently stretches next tick slightly past 1 frame */
+        const uint64_t earlyPull = computeOtgPhaseLockNextPeriodNs(0x00100040u, 3778u, frame60);
+        assert(earlyPull > frame60 && earlyPull <= (frame60 * 145ull) / 100ull);
+        /* Invalid/garbage MMIO or stale vpos >= effVTotal -> safe fallback to exact periodNs */
+        assert(computeOtgPhaseLockNextPeriodNs(0xFFFFFFFFu, 3778u, frame60) == frame60);
+        assert(computeOtgPhaseLockNextPeriodNs(0x00001000u, 1889u, 8333333ull) == 8333333ull);
+
+        /* 3.0 s post-wake DRR settle grace suppresses 60->48 Hz jump immediately after wake_curtain 2->0 */
+        const uint64_t tWake = 50000000000ull;
+        const uint64_t tEnd  = tWake + kDrrWakeGraceNs;
+        assert(shouldSuppressDrrAutoDrop(kWakeCurtainOff, tWake + 400000000ull, tEnd));   /* +0.4s -> suppressed */
+        assert(shouldSuppressDrrAutoDrop(kWakeCurtainOff, tEnd - 1ull, tEnd));            /* +2.999s -> suppressed */
+        assert(!shouldSuppressDrrAutoDrop(kWakeCurtainOff, tEnd, tEnd));                  /* +3.0s -> DRR resumes! */
+        assert(!shouldSuppressDrrAutoDrop(kWakeCurtainOff, tWake + 10000000000ull, tEnd));
+    }
+
+    std::printf("PASS: test_ninpia_display_unit (DRR v2.1 + VBL relax, MPCC OGAM v2 + MPC_OUT0_CSC, ZC VMID15, HW-Latched VSYNC + OTG Phase-Lock, BLON gate, PSR1 gate, Zero-Flash Wake/SurfSkip, AppleBacklightDisplay, WSAA/Sync, DSCL0 6-tap)\n");
+    return 0;
+}

@@ -1,0 +1,163 @@
+#!/bin/bash
+# ninpiaboot.sh — Clean-room single-stage fail-safe AMD Phoenix boot orchestrator for ninpia.
+# SPDX-License-Identifier: MIT
+set -eu
+
+BASE="/Users/Shared/ninpia"
+CTL="${BASE}/ctl"
+BIN="${BASE}/bin"
+FW="${BASE}/fw"
+LOG="/var/log/ninpiaboot.log"
+MARK="/var/db/ninpiaboot.pending"
+OFF="${BASE}/boot-off"
+DR="/Library/Logs/DiagnosticReports"
+
+mkdir -p "${CTL}" "${BASE}/.run"
+rm -rf "${BASE}/.run/hdmid.lock" "${BASE}/.run/edpon.active" 2>/dev/null || true
+exec >> "${LOG}" 2>&1
+echo "=== [$(date '+%Y-%m-%d %H:%M:%S')] ninpiaboot starting ==="
+
+release_hold() {
+    sysctl -w debug.ninpia_fb_hold=0 >/dev/null 2>&1 || true
+}
+
+nv_commit() {
+    nvram IONVRAM-FORCESYNCNOW-PROPERTY=ninpiafb >/dev/null 2>&1 || true
+}
+
+m2_fail() {
+    echo "FAILSAFE ($1): setting ninpiafb-boot=0 + boot-off and rebooting cleanly"
+    touch "${OFF}"
+    nvram ninpiafb-boot=0 >/dev/null 2>&1 || true
+    nv_commit
+    rm -f "${MARK}" "${BASE}/boot-m2"
+    sync
+    sleep 1
+    shutdown -r now
+    exit 0
+}
+
+if [[ -e "${OFF}" ]]; then
+    echo "kill switch ${OFF} present; releasing hold and exiting"
+    release_hold
+    exit 0
+fi
+
+if [[ -e "${MARK}" ]]; then
+    echo "previous boot attempt did not finish; disarming ninpiafb-boot=0 and exiting safely"
+    touch "${OFF}"
+    rm -f "${MARK}"
+    nvram ninpiafb-boot=0 >/dev/null 2>&1 || true
+    nv_commit
+    release_hold
+    exit 0
+fi
+
+# 1. Wait for NinpiaKMD service registration
+KMD_OK=0
+for _ in $(seq 1 150); do
+    if "${BIN}/ninpiactl" info >/dev/null 2>&1; then
+        KMD_OK=1
+        break
+    fi
+    sleep 0.2
+done
+if [[ "${KMD_OK}" -ne 1 ]]; then
+    echo "NinpiaKMD not loaded; releasing hold"
+    release_hold
+    exit 0
+fi
+
+# Wait up to 10s for NinpiaAMDFramebuffer (M2) specifically unless explicitly disabled
+M2=0
+FB_BOOT_VAL=$(nvram ninpiafb-boot 2>/dev/null | awk '{print $2}' || true)
+BOOT_ARGS=$(nvram boot-args 2>/dev/null || true)
+if [[ "${FB_BOOT_VAL}" != "0" && "${BOOT_ARGS}" != *"-ninpiadisplayoff"* ]]; then
+    for _ in $(seq 1 50); do
+        if ioreg -rc NinpiaAMDFramebuffer -d0 2>/dev/null | grep -q NinpiaAMDFramebuffer; then
+            M2=1
+            break
+        fi
+        sleep 0.2
+    done
+fi
+echo "NinpiaAMDFramebuffer on panel: ${M2}"
+
+touch "${MARK}"
+sync
+
+# 2. Enable embedded AMD CPPC inside NinpiaS0ix
+sysctl -w debug.ninpia_cppc_enable=1 >/dev/null 2>&1 || true
+
+# 3. Keep GPU PM/GFXOFF quiescent during PSP/MES/GFX/VCN cold bringup
+sysctl -w debug.ninpia_pm_gfxoff=0 debug.ninpia_pm_cg=0 debug.ninpia_pm_mode=0 >/dev/null 2>&1 || true
+
+# 4. Run full clean-room hardware bringup (PSP -> 17 IP FWs -> RLC -> SMU -> GART -> MES/KIQ -> GFX+Compute -> VCN -> claim)
+if ! "${BIN}/ninpiabringup" all "${FW}"; then
+    if [[ "${M2}" -eq 1 ]]; then
+        m2_fail "ninpiabringup failed"
+    fi
+    echo "ninpiabringup failed (non-M2); releasing hold"
+    release_hold
+    rm -f "${MARK}"
+    exit 1
+fi
+
+# 5. Enable MMHUB 3.0.1 VM if VCN adopted, and wait for NinpiaAccelerator to attach after claim
+if [[ "$(sysctl -n debug.ninpia_vcn 2>/dev/null || echo 0)" -eq 1 ]]; then
+    sysctl -w debug.ninpia_mmvm=1 >/dev/null 2>&1 || true
+fi
+for _ in $(seq 1 100); do
+    if ioreg -rc NinpiaAccelerator -d0 2>/dev/null | grep -q NinpiaAccelerator; then
+        break
+    fi
+    sleep 0.2
+done
+
+# 6. Enable display hardware features, release busy-hold for WindowServer, wait for NinpiaAccelerator sysctls, and arm PM/GFXOFF + DCN Zero-Copy
+sysctl -w debug.ninpia_fb_drr=1 debug.ninpia_fb_gamma=1 debug.ninpia_av1_cap=1 >/dev/null 2>&1 || true
+BEFORE_WS=$(ls "${DR}" 2>/dev/null | grep -c '^WindowServer[-_]' || true)
+release_hold
+echo "Display released to WindowServer at $(date '+%T')"
+
+for _ in $(seq 1 50); do
+    if sysctl -n debug.ninpia_disp_iop_ok >/dev/null 2>&1; then
+        break
+    fi
+    sleep 0.2
+done
+
+if [[ ! -e "${BASE}/zerocopy-off" ]]; then
+    sysctl -w debug.ninpia_fb_zerocopy=1 >/dev/null 2>&1 || true
+fi
+
+if [[ ! -e "${BASE}/gfxoff-off" ]]; then
+    sleep 2
+    sysctl -w debug.ninpia_pm_cg=1 >/dev/null 2>&1 || true
+    sleep 0.3
+    sysctl -w debug.ninpia_pm_gfxoff=1 debug.ninpia_pm_mode=3 debug.ninpia_irq_fence=1 >/dev/null 2>&1 || true
+fi
+
+# 7. Fast 15-second WindowServer stability gate (after live frame confirmation) before arming S0i3 DCN
+if [[ "${M2}" -eq 1 ]]; then
+    for _ in $(seq 1 30); do
+        if [[ "$(sysctl -n debug.ninpia_disp_iop_ok 2>/dev/null || echo 0)" -gt 0 ]]; then
+            break
+        fi
+        sleep 0.5
+    done
+    for ((t = 0; t < 15; t += 3)); do
+        sleep 3
+        NOW_WS=$(ls "${DR}" 2>/dev/null | grep -c '^WindowServer[-_]' || true)
+        if (( NOW_WS - BEFORE_WS >= 3 )); then
+            m2_fail "WindowServer crashed $((NOW_WS - BEFORE_WS)) times within 15s"
+        fi
+    done
+    pgrep -qx WindowServer || m2_fail "WindowServer not running after 15s"
+    [[ -e "${BASE}/boot-m2" ]] && nvram ninpiafb-boot=1 && nv_commit
+fi
+
+sysctl -w debug.ninpia_pm_dcn_s0i3=127 >/dev/null 2>&1 || true
+rm -f "${MARK}"
+sync
+echo "=== [$(date '+%Y-%m-%d %H:%M:%S')] ninpiaboot finished cleanly (iop_ok=$(sysctl -n debug.ninpia_disp_iop_ok 2>/dev/null || echo 0)) ==="
