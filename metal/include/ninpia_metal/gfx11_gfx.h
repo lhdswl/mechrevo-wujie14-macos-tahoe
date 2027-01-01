@@ -11,6 +11,7 @@
 
 #include "gfx11_gfx_regs.h"
 #include "gfx11_pm4.h"
+#include "ninpia_htile_policy.h"
 #include "ninpia_msaa_policy.h"
 
 #ifdef __cplusplus
@@ -150,6 +151,11 @@ typedef struct {
     uint32_t max_mip;        /* DB_Z_INFO.MAXMIP (0 = mip_level, else >= mip_level, <= 14) */
     uint32_t slice_start;    /* DB_DEPTH_VIEW.SLICE_START (0..8191) */
     uint32_t slice_max;      /* DB_DEPTH_VIEW.SLICE_MAX (0 = slice_start, else >= slice_start, <= 8191) */
+    bool     htile_enabled;  /* GFX11 HTILE Hi-Z + Fast Z Clear (TILE_STENCIL_DISABLE=1) */
+    bool     htile_decompress; /* DB_RENDER_CONTROL.DECOMPRESS_ENABLE=1 for Z expand pass */
+    uint64_t htile_va;       /* 256B-aligned canonical GPU VA when htile_enabled=true */
+    float    clear_depth;    /* DB_DEPTH_CLEAR (0x2802C) IEEE-754 float32 when htile_enabled=true */
+    uint8_t  clear_stencil;  /* DB_STENCIL_CLEAR (0x28028) when htile_enabled=true */
 } gfx11_depth_target_t;
 
 typedef struct {
@@ -328,11 +334,21 @@ int pm4_emit_pfp_sync_me(pm4_cmdbuf_t *cb);
  * RELEASE_MEM + ACQUIRE_MEM(PWS CP_PFP) + PFP_SYNC_ME (20 dwords total). */
 int pm4_emit_gfx_flush_cb_db(pm4_cmdbuf_t *cb);
 
+/* Intra-IB Hot-GL2 variant of CB/DB/DCC flush & L0/L1 invalidation (20 dwords total):
+ * flushes CB/DB/metadata into unified GL2 and invalidates shader L0/L1/GLK/GLM
+ * WITHOUT evicting GL2 (omits GL2_WB | GL2_INV) so subsequent passes/shaders hit hot GL2. */
+int pm4_emit_gfx_flush_cb_db_hot_gl2(pm4_cmdbuf_t *cb);
+
 /* Non-PWS memory-fence variant of CB/DB/DCC/L1/L2 flush & wait (19 dwords total):
  * EVENT_WRITE(FLUSH_AND_INV_CB_META) + RELEASE_MEM(VALUE_32BIT -> fence_va) +
  * WAIT_REG_MEM(PFP, EQUAL, fence_va, fence_val) + PFP_SYNC_ME. */
 int pm4_emit_gfx_flush_cb_db_mem(pm4_cmdbuf_t *cb, uint64_t fence_va,
                                  uint32_t fence_val);
+
+/* Intra-IB Hot-GL2 non-PWS memory-fence CB/DB/DCC flush & L0/L1 invalidation (19 dwords):
+ * omits GL2_WB | GL2_INV so subsequent passes/shaders hit unified GL2 directly. */
+int pm4_emit_gfx_flush_cb_db_mem_hot_gl2(pm4_cmdbuf_t *cb, uint64_t fence_va,
+                                         uint32_t fence_val);
 
 /* GFX11 GE Attribute Ring setup with mandatory BOTTOM_OF_PIPE_TS EOP idle wait
  * before reprogramming 0x31110..0x3111C (Mesa radv_queue.c:616-624; 23 dwords total):

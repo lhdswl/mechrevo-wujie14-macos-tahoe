@@ -159,10 +159,16 @@ static inline uint64_t gfx11_canonical_va(uint64_t va)
      GFX11_GCR_GLM_INV | GFX11_GCR_GLK_INV | GFX11_GCR_GLV_INV |                \
      GFX11_GCR_GL1_INV | GFX11_GCR_GL2_INV | GFX11_GCR_GL2_WB)
 
-/* Inter-dispatch L0/L1 invalidation keeping unified GL2 cache hot on GFX11
- * (Mesa radv_cs.c:52-66): GLK_INV | GLV_INV | GL1_INV = 0x0380 */
+/* Inter-dispatch L0/L1 invalidation keeping unified GL2 cache hot on GFX11:
+ * GLK_INV | GLV_INV | GL1_INV = 0x0380 */
 #define GFX11_GCR_CNTL_COMPUTE_L1_ONLY                                          \
     (GFX11_GCR_GLK_INV | GFX11_GCR_GLV_INV | GFX11_GCR_GL1_INV)
+
+/* Intra-IB metadata + L0/L1 flush/invalidate keeping unified GL2 cache hot:
+ * GLM_WB | GLM_INV | GLK_INV | GLV_INV | GL1_INV = 0x03B0 */
+#define GFX11_GCR_CNTL_HOT_GL2_META                                             \
+    (GFX11_GCR_GLM_WB | GFX11_GCR_GLM_INV | GFX11_GCR_GLK_INV |                 \
+     GFX11_GCR_GLV_INV | GFX11_GCR_GL1_INV)
 
 /* --------------------------------------------------------------------------
  * PKT3_RELEASE_MEM (0x49) bits (Mesa pkt3.json:295-309, cp_pm4_table_data_gfx11.json)

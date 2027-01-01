@@ -422,6 +422,29 @@ static void test_flush_cb_db(void)
     CHECK(pm4_emit_gfx_flush_cb_db(&cb) == -ENOBUFS);
     CHECK(cb.len_dw == 0u);
 
+    /* Intra-IB Hot-GL2 CB/DB PWS flush variant (20 dwords, keeps GL2 hot) */
+    pm4_init(&cb, buf, 32u);
+    CHECK(pm4_emit_gfx_flush_cb_db_hot_gl2(&cb) == 0);
+    CHECK(cb.len_dw == 20u);
+    sim_reset(&sim);
+    CHECK(sim_parse(&sim, buf, cb.len_dw));
+    CHECK(sim.n_event_write == 1u);
+    CHECK(sim.n_release_mem == 1u);
+    CHECK(sim.n_acquire_mem == 1u);
+    CHECK(sim.n_pfp_sync_me == 1u);
+    CHECK((buf[3] & GFX11_REL_PWS_ENABLE) != 0u);
+    CHECK((buf[3] & 0x3Fu) == GFX11_EVENT_CACHE_FLUSH_AND_INV_TS);
+    CHECK((buf[3] & (GFX11_REL_GCR_GLM_WB | GFX11_REL_GCR_GLM_INV |
+                     GFX11_REL_GCR_GLV_INV | GFX11_REL_GCR_GL1_INV |
+                     GFX11_REL_GCR_GLK_WB | GFX11_REL_GCR_GLK_INV)) ==
+          (GFX11_REL_GCR_GLM_WB | GFX11_REL_GCR_GLM_INV |
+           GFX11_REL_GCR_GLV_INV | GFX11_REL_GCR_GL1_INV |
+           GFX11_REL_GCR_GLK_WB | GFX11_REL_GCR_GLK_INV));
+    CHECK((buf[3] & (GFX11_REL_GCR_GL2_WB | GFX11_REL_GCR_GL2_INV)) == 0u);
+    pm4_init(&cb, buf, 19u);
+    CHECK(pm4_emit_gfx_flush_cb_db_hot_gl2(&cb) == -ENOBUFS);
+    CHECK(cb.len_dw == 0u);
+
     /* Non-PWS memory-fence flush variant (19 dwords) */
     pm4_init(&cb, buf, 32u);
     CHECK(pm4_emit_gfx_flush_cb_db_mem(&cb, 0x0000800100001000ULL, 0x12345678u) == 0);
@@ -441,6 +464,32 @@ static void test_flush_cb_db(void)
     CHECK(cb.len_dw == 0u);
     pm4_init(&cb, buf, 32u);
     CHECK(pm4_emit_gfx_flush_cb_db_mem(&cb, 0x0000800100001002ULL, 1u) == -EINVAL);
+
+    /* Intra-IB Hot-GL2 non-PWS memory-fence flush variant (19 dwords, keeps GL2 hot) */
+    pm4_init(&cb, buf, 32u);
+    CHECK(pm4_emit_gfx_flush_cb_db_mem_hot_gl2(&cb, 0x0000800100001000ULL, 0x2468ACE0u) == 0);
+    CHECK(cb.len_dw == 19u);
+    sim_reset(&sim);
+    CHECK(sim_parse(&sim, buf, cb.len_dw));
+    CHECK(sim.n_event_write == 1u);
+    CHECK(sim.n_release_mem == 1u);
+    CHECK((sim.last_rel_op & GFX11_REL_PWS_ENABLE) == 0u);
+    CHECK((sim.last_rel_op & (GFX11_REL_GCR_GL2_WB | GFX11_REL_GCR_GL2_INV)) == 0u);
+    CHECK((sim.last_rel_op & (GFX11_REL_GCR_GLM_WB | GFX11_REL_GCR_GLM_INV |
+                              GFX11_REL_GCR_GLV_INV | GFX11_REL_GCR_GL1_INV |
+                              GFX11_REL_GCR_GLK_WB | GFX11_REL_GCR_GLK_INV)) ==
+          (GFX11_REL_GCR_GLM_WB | GFX11_REL_GCR_GLM_INV |
+           GFX11_REL_GCR_GLV_INV | GFX11_REL_GCR_GL1_INV |
+           GFX11_REL_GCR_GLK_WB | GFX11_REL_GCR_GLK_INV));
+    CHECK(sim.last_rel_sel == 0x23000000u);
+    CHECK(sim.n_wait_reg_mem == 1u);
+    CHECK(sim.last_wait_ref == 0x2468ACE0u);
+    CHECK(sim.n_pfp_sync_me == 1u);
+    pm4_init(&cb, buf, 18u);
+    CHECK(pm4_emit_gfx_flush_cb_db_mem_hot_gl2(&cb, 0x0000800100001000ULL, 1u) == -ENOBUFS);
+    CHECK(cb.len_dw == 0u);
+    pm4_init(&cb, buf, 32u);
+    CHECK(pm4_emit_gfx_flush_cb_db_mem_hot_gl2(&cb, 0x0000800100001002ULL, 1u) == -EINVAL);
 
     /* GFX11 attribute ring setup with mandatory BOTTOM_OF_PIPE_TS EOP wait (23 dwords) */
     pm4_init(&cb, buf, 32u);
@@ -1515,6 +1564,96 @@ static void test_depth_target_and_state(void)
     pm4_init(&cb, buf, 29u);
     CHECK(pm4_emit_gfx11_depth_target(&cb, &dt) == -ENOBUFS);
     CHECK(cb.len_dw == 0u);
+
+    /* GFX11 HTILE depth target (1x, 4x, 8x MSAA + decompress + error/ENOBUFS) */
+    {
+        const uint32_t sample_counts[3] = { 1u, 4u, 8u };
+        const uint32_t exp_tiles[3] = { 0u, 15u, 7u };
+        const uint32_t exp_ovr2[3] = { (1u << 27), (1u << 27) | (1u << 8), (1u << 27) | (1u << 8) };
+        for (int si = 0; si < 3; ++si) {
+            gfx11_depth_target_t hdt = {
+                .z_va            = 0x0000810022334400ULL,
+                .s_va            = 0x0000820055667700ULL,
+                .htile_va        = 0x000083008899AA00ULL,
+                .width           = 1920u,
+                .height          = 1080u,
+                .z_format        = GFX11_DB_Z_32_FLOAT,
+                .z_swizzle_mode  = 27u,
+                .s_format        = GFX11_DB_STENCIL_8,
+                .s_swizzle_mode  = 27u,
+                .num_samples     = sample_counts[si],
+                .htile_enabled   = true,
+                .htile_decompress = false,
+                .clear_depth     = 1.0f,
+                .clear_stencil   = 0x3Cu,
+            };
+            pm4_init(&cb, buf, 64u);
+            CHECK(pm4_emit_gfx11_depth_target(&cb, &hdt) == 0);
+            CHECK(cb.len_dw == 37u);
+            sim_reset(&sim);
+            CHECK(sim_parse(&sim, buf, cb.len_dw));
+            CHECK_CTX(sim, GFX11_REG_DB_RENDER_CONTROL,
+                      GFX11_DB_RC_STENCIL_COMPRESS_DISABLE |
+                      GFX11_DB_RC_MAX_ALLOWED_TILES_IN_WAVE(exp_tiles[si]));
+            CHECK_CTX(sim, GFX11_REG_DB_RENDER_OVERRIDE2, exp_ovr2[si]);
+            CHECK_CTX(sim, GFX11_REG_DB_HTILE_DATA_BASE, 0x008899AAu);
+            CHECK_CTX(sim, GFX11_REG_DB_HTILE_DATA_BASE_HI, 0x83u);
+            CHECK_CTX(sim, GFX11_REG_DB_HTILE_SURFACE, GFX11_DB_HTILE_SURFACE_DEFAULT);
+            CHECK_CTX(sim, GFX11_REG_DB_STENCIL_CLEAR, 0x3Cu);
+            CHECK_CTX(sim, GFX11_REG_DB_DEPTH_CLEAR, fui(1.0f));
+            CHECK_CTX(sim, GFX11_REG_DB_Z_INFO,
+                      GFX11_DB_Z_INFO_FORMAT(GFX11_DB_Z_32_FLOAT) |
+                      GFX11_DB_Z_INFO_NUM_SAMPLES((sample_counts[si] == 1u) ? 0u : (sample_counts[si] == 4u ? 2u : 3u)) |
+                      GFX11_DB_Z_INFO_SW_MODE(27u) |
+                      GFX11_DB_Z_INFO_ITERATE_256(1u) |
+                      GFX11_DB_Z_INFO_TILE_SURFACE_ENABLE |
+                      GFX11_DB_Z_INFO_ZRANGE_PRECISION |
+                      GFX11_DB_Z_INFO_ALLOW_EXPCLEAR |
+                      GFX11_DB_Z_INFO_DECOMPRESS_ON_N_ZPLANES(15u));
+            CHECK_CTX(sim, GFX11_REG_DB_STENCIL_INFO,
+                      GFX11_DB_S_INFO_FORMAT(GFX11_DB_STENCIL_8) |
+                      GFX11_DB_S_INFO_SW_MODE(27u) |
+                      GFX11_DB_S_INFO_ITERATE_256(1u) |
+                      GFX11_DB_S_INFO_TILE_STENCIL_DISABLE);
+        }
+
+        /* HTILE decompress sets DEPTH_COMPRESS_DISABLE while keeping TILE_SURFACE_ENABLE */
+        gfx11_depth_target_t hdec = {
+            .z_va             = 0x0000810022334400ULL,
+            .htile_va         = 0x000083008899AA00ULL,
+            .width            = 1280u,
+            .height           = 720u,
+            .z_format         = GFX11_DB_Z_32_FLOAT,
+            .z_swizzle_mode   = 27u,
+            .num_samples      = 1u,
+            .htile_enabled    = true,
+            .htile_decompress = true,
+            .clear_depth      = 0.5f,
+        };
+        pm4_init(&cb, buf, 64u);
+        CHECK(pm4_emit_gfx11_depth_target(&cb, &hdec) == 0);
+        CHECK(cb.len_dw == 37u);
+        sim_reset(&sim);
+        CHECK(sim_parse(&sim, buf, cb.len_dw));
+        CHECK_CTX(sim, GFX11_REG_DB_RENDER_CONTROL,
+                  GFX11_DB_RC_STENCIL_COMPRESS_DISABLE | GFX11_DB_RC_DEPTH_COMPRESS_DISABLE);
+        CHECK_CTX(sim, GFX11_REG_DB_DEPTH_CLEAR, fui(0.5f));
+        CHECK_CTX(sim, GFX11_REG_DB_HTILE_SURFACE, GFX11_DB_HTILE_SURFACE_DEFAULT);
+
+        /* Negative & ENOBUFS tests for HTILE */
+        pm4_init(&cb, buf, 36u);
+        CHECK(pm4_emit_gfx11_depth_target(&cb, &hdec) == -ENOBUFS);
+        CHECK(cb.len_dw == 0u);
+        hdec.htile_va = 0x10080ULL;
+        pm4_init(&cb, buf, 64u);
+        CHECK(pm4_emit_gfx11_depth_target(&cb, &hdec) == -EINVAL);
+        hdec.htile_va = 0x000083008899AA00ULL;
+        hdec.z_format = GFX11_DB_Z_INVALID;
+        hdec.s_format = GFX11_DB_STENCIL_8;
+        hdec.s_va = 0x0000820055667700ULL;
+        pm4_init(&cb, buf, 64u);
+        CHECK(pm4_emit_gfx11_depth_target(&cb, &hdec) == -EINVAL);
+    }
 
     /* Depth/stencil test state */
     gfx11_depth_stencil_state_t ds = {
@@ -2700,8 +2839,8 @@ static void test_ninpia_color_layout_addrlib(void)
     CHECK(ninpia_compute_gfx11_color_layout_v2(4u, NINPIA_TEX_DIM_2D_MSAA, 64u, 64u, 1u, 1u, 2u, 4u,
                                             true, false, 0u, &v2) == -EINVAL);
 
-    /* Extended depth/stencil layout (1x, 2x, 4x) */
-    ninpia_ds_layout_t ds1, ds2, ds4;
+    /* Extended depth/stencil layout (1x, 2x, 4x) + v3 HTILE non-overlap checks */
+    ninpia_ds_layout_t ds1, ds2, ds4, dsh_d32, dsh_d32s8, dsh_d16;
     CHECK(ninpia_compute_gfx11_ds_layout_ex(NINPIA_DS_FMT_D32_FLOAT_S8_UINT, 256u, 256u, 1u, 0u, &ds1) == 0);
     CHECK(ninpia_compute_gfx11_ds_layout_ex(NINPIA_DS_FMT_D32_FLOAT_S8_UINT, 256u, 256u, 2u, 0u, &ds2) == 0);
     CHECK(ninpia_compute_gfx11_ds_layout_ex(NINPIA_DS_FMT_D32_FLOAT_S8_UINT, 256u, 256u, 4u, 0u, &ds4) == 0);
@@ -2710,6 +2849,18 @@ static void test_ninpia_color_layout_addrlib(void)
     CHECK(ds4.z_size >= 256ull * 256ull * 4ull * 4ull);
     CHECK(ds4.s_size >= 256ull * 256ull * 1ull * 4ull);
     CHECK(ninpia_compute_gfx11_ds_layout_ex(NINPIA_DS_FMT_D32_FLOAT, 256u, 256u, 8u, 0u, &ds4) == -EINVAL);
+    CHECK(ninpia_compute_gfx11_ds_layout_v3(NINPIA_DS_FMT_D32_FLOAT, 1920u, 1080u, 1u, 1u, 1u, false, true, 0x242u, &dsh_d32) == 0);
+    CHECK(dsh_d32.htile_enabled && dsh_d32.htile_size > 0u);
+    CHECK((dsh_d32.htile_offset & 255ull) == 0ull);
+    CHECK(dsh_d32.z_offset + dsh_d32.z_size <= dsh_d32.htile_offset);
+    CHECK(dsh_d32.htile_offset + dsh_d32.htile_size <= dsh_d32.total_size);
+    CHECK(ninpia_compute_gfx11_ds_layout_v3(NINPIA_DS_FMT_D32_FLOAT_S8_UINT, 1920u, 1080u, 1u, 1u, 4u, false, true, 0x242u, &dsh_d32s8) == 0);
+    CHECK(dsh_d32s8.htile_enabled && dsh_d32s8.htile_size > 0u);
+    CHECK(dsh_d32s8.z_offset + dsh_d32s8.z_size <= dsh_d32s8.s_offset);
+    CHECK(dsh_d32s8.s_offset + dsh_d32s8.s_size <= dsh_d32s8.htile_offset);
+    CHECK(dsh_d32s8.htile_offset + dsh_d32s8.htile_size <= dsh_d32s8.total_size);
+    CHECK(ninpia_compute_gfx11_ds_layout_v3(NINPIA_DS_FMT_D16_UNORM, 512u, 512u, 1u, 1u, 1u, false, true, 0x242u, &dsh_d16) == 0);
+    CHECK(dsh_d16.htile_enabled && dsh_d16.z_offset + dsh_d16.z_size <= dsh_d16.htile_offset);
 }
 #endif
 

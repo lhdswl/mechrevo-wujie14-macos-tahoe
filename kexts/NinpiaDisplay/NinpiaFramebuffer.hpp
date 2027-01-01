@@ -16,6 +16,7 @@
 #include "ninpia/NinpiaAmdRegs.h"
 #include "ninpia/NinpiaExtFbAbi.h"
 #include "NinpiaDisplayPolicies.hpp"
+#include "NinpiaScaleTables.hpp"
 
 class NinpiaBacklight;
 
@@ -128,6 +129,7 @@ public:
     uint64_t zcMisses() const { return fZcMisses; }
     uint32_t lastBlitUs() const { return fLastBlitUs; }
     uint32_t maxBlitUs() const { return fMaxBlitUs; }
+    bool     scaleActive() const { return fScaleActive; }
     uint32_t drrEffMilliHz() const { return (fDrrPlanValid && fDrrPlan.targetMilliHz) ? fDrrPlan.targetMilliHz : fRefreshMilliHz; }
     uint32_t drrVmin() const { return fDrrPlanValid ? fDrrPlan.vTotalMin : fVTotal; }
     uint32_t drrDrops() const { return fDrrDrops; }
@@ -176,6 +178,7 @@ private:
         uint32_t h;
         uint32_t refreshMilliHz;
         bool     hidpi;
+        bool     isNative;
     };
 
     struct IrqSlot {
@@ -200,6 +203,7 @@ private:
     void     deliverWakeNotifications();
     IOReturn deliverWakeNotificationsGated(void *, void *, void *, void *);
     void     probeHardwareTiming();
+    void     measureHardwareRefresh();
     void     applyHardwareDrr(bool fromVbl, bool force);
     void     applyHardwareDrrLocked(bool fromVbl, bool force);
     void     programOgamPlanLocked(const ninpia::display::OgamPlan &plan);
@@ -233,6 +237,14 @@ private:
     void     zcHomeSoftLocked();
     void     returnToHomeLocked();
     bool     checkZcFaultLocked();
+    uint64_t activeLinearHomeMcLocked() const;
+    uint32_t activeLinearPitchPxLocked() const;
+    void     saveNativeScaleRegsLocked();
+    void     programDsclPlanLocked(const ninpia::scale::DsclPlan &plan, bool programLinearAddr);
+    void     restoreNativeScaleRegsLocked();
+    void     clearScaleLinearLocked(uint32_t pitchPx, uint32_t height);
+    void     ensureScaledHwLocked(bool programLinearAddr);
+    IOReturn applyHardwareScaleMode(uint32_t targetW, uint32_t targetH, uint32_t targetRowBytes);
     static IOReturn onFbEvent(OSObject *target, void *ref, IOFramebuffer *fb, IOIndex event, void *info);
     void     lidChanged(bool closed);
     void     updatePanelOnlineForLid();
@@ -273,6 +285,23 @@ private:
     uint32_t fPanelWidth{2880};
     uint32_t fPanelHeight{1800};
     uint32_t fHwPitchBytes{2880 * 4};
+    uint32_t fPanelWidthMm{300};
+    uint32_t fPanelHeightMm{190};
+    uint32_t fReportedVramMb{2048};
+    bool     fHiRes{true};
+    bool     fDualRefresh{true};
+    bool     fPanelDimsValid{true};
+    bool     fScaleEnabled{false};
+    bool     fScaleActive{false};
+    bool     fScaleHwDirty{false};
+    bool     fScaleSavedValid{false};
+    struct SavedReg { uint32_t reg; uint32_t val; };
+    static constexpr uint32_t kMaxSavedScaleRegs = 32u;
+    SavedReg fScaleSaved[kMaxSavedScaleRegs]{};
+    uint32_t fScaleSavedCount{0u};
+    IOMemoryMap *fScaleFbMap{nullptr};
+    uint64_t fScaleMc{0ull};
+    ninpia::scale::DsclPlan fDsclPlan{};
     uint32_t fWidth{2880};
     uint32_t fHeight{1800};
     uint32_t fRowBytes{2880 * 4};

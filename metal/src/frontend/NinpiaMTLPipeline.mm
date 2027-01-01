@@ -2719,10 +2719,17 @@ static bool ninpia_parse_stitching_reflection(const nm::air::AirModule &mod,
 
 - (void)ninpiaEnsureReflectionParsed
 {
+    if (_reflParsedAtomic.load(std::memory_order_acquire)) {
+        return;
+    }
     @synchronized(self) {
         if (_reflParsed) {
             return;
         }
+        struct PublishGuard {
+            std::atomic<bool> &flag;
+            ~PublishGuard() { flag.store(true, std::memory_order_release); }
+        } publishGuard{ _reflParsedAtomic };
         _reflParsed = YES;
         _returnType = nil;
         _vertexAttributes = @[];
@@ -2785,6 +2792,7 @@ static bool ninpia_parse_stitching_reflection(const nm::air::AirModule &mod,
                 }
                 CC_SHA256_Final(_bitCodeHash.key, &sha);
                 _bitCodeHashValid = YES;
+                _bitCodeHashAtomic.store(true, std::memory_order_release);
             }
 
             nm::air::AirModule mod;
@@ -3028,6 +3036,7 @@ static bool ninpia_parse_stitching_reflection(const nm::air::AirModule &mod,
         } catch (...) {
             /* Keep empty fallback reflection on malformed bitcode or OOM. */
         }
+        _reflParsedAtomic.store(true, std::memory_order_release);
     }
 }
 
@@ -3051,7 +3060,13 @@ static bool ninpia_parse_stitching_reflection(const nm::air::AirModule &mod,
 
 - (const NinpiaMTLBitCodeHash *)bitCodeHash
 {
+    if (_bitCodeHashAtomic.load(std::memory_order_acquire)) {
+        return &_bitCodeHash;
+    }
     [self ninpiaEnsureReflectionParsed];
+    if (_bitCodeHashAtomic.load(std::memory_order_acquire)) {
+        return &_bitCodeHash;
+    }
     @synchronized(self) {
         if (!_bitCodeHashValid) {
             CC_SHA256_CTX sha;
@@ -3071,6 +3086,7 @@ static bool ninpia_parse_stitching_reflection(const nm::air::AirModule &mod,
             }
             CC_SHA256_Final(_bitCodeHash.key, &sha);
             _bitCodeHashValid = YES;
+            _bitCodeHashAtomic.store(true, std::memory_order_release);
         }
         return &_bitCodeHash;
     }
@@ -5576,6 +5592,15 @@ static BOOL ninpia_compile_object_variant(NinpiaMTLDevice *device,
         *outVa = _vsAlloc.gpu_va;
         return YES;
     }
+    const uint64_t wgKey =
+        (static_cast<uint64_t>(wgx) << 32) | (static_cast<uint64_t>(wgy) << 16) | static_cast<uint64_t>(wgz);
+    for (uint32_t ci = 0u; ci < 4u; ++ci) {
+        if (_meshWgCacheKey[ci].load(std::memory_order_acquire) == wgKey) {
+            *outMs = _meshWgCacheMs[ci];
+            *outVa = _meshWgCacheVa[ci];
+            return YES;
+        }
+    }
     NSString *key = [NSString stringWithFormat:@"%u,%u,%u", wgx, wgy, wgz];
     @synchronized(self) {
         NinpiaVsTopologyVariant *hit = _meshWgVariants[key];
@@ -5642,6 +5667,14 @@ static BOOL ninpia_compile_object_variant(NinpiaMTLDevice *device,
             return NO;
         }
         _meshWgVariants[key] = var;
+        for (uint32_t ci = 0u; ci < 4u; ++ci) {
+            if (_meshWgCacheKey[ci].load(std::memory_order_relaxed) == 0ull) {
+                _meshWgCacheMs[ci] = &var->_vs;
+                _meshWgCacheVa[ci] = var->_vsAlloc.gpu_va;
+                _meshWgCacheKey[ci].store(wgKey, std::memory_order_release);
+                break;
+            }
+        }
         *outMs = &var->_vs;
         *outVa = var->_vsAlloc.gpu_va;
         return YES;
@@ -5668,6 +5701,15 @@ static BOOL ninpia_compile_object_variant(NinpiaMTLDevice *device,
         *outVa = _objAlloc.gpu_va;
         return YES;
     }
+    const uint64_t wgKey =
+        (static_cast<uint64_t>(wgx) << 32) | (static_cast<uint64_t>(wgy) << 16) | static_cast<uint64_t>(wgz);
+    for (uint32_t ci = 0u; ci < 4u; ++ci) {
+        if (_objWgCacheKey[ci].load(std::memory_order_acquire) == wgKey) {
+            *outObj = _objWgCacheSh[ci];
+            *outVa = _objWgCacheVa[ci];
+            return YES;
+        }
+    }
     NSString *key = [NSString stringWithFormat:@"%u,%u,%u", wgx, wgy, wgz];
     @synchronized(self) {
         NinpiaComputeWGVariant *hit = _objWgVariants[key];
@@ -5685,6 +5727,14 @@ static BOOL ninpia_compile_object_variant(NinpiaMTLDevice *device,
             return NO;
         }
         _objWgVariants[key] = var;
+        for (uint32_t ci = 0u; ci < 4u; ++ci) {
+            if (_objWgCacheKey[ci].load(std::memory_order_relaxed) == 0ull) {
+                _objWgCacheSh[ci] = &var->_compiled;
+                _objWgCacheVa[ci] = var->_isaAlloc.gpu_va;
+                _objWgCacheKey[ci].store(wgKey, std::memory_order_release);
+                break;
+            }
+        }
         *outObj = &var->_compiled;
         *outVa = var->_isaAlloc.gpu_va;
         return YES;

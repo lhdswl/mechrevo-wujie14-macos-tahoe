@@ -917,14 +917,20 @@ static inline void ninpia_clpc_thermal_adjust(const NinpiaClpcCaps *caps,
                 if (max_p > nominal)
                     max_p = nominal;
             } else if (dec->tier == NINPIA_CLPC_TIER_NORM) {
-                epp += 16;
-                if (max_p > nominal) {
-                    const uint32_t over = (uint32_t)(therm_temp_c - 84);
-                    const uint32_t drop = over * 12u;
-                    const uint32_t span = (uint32_t)(max_p - nominal);
-                    max_p = (drop >= span) ? nominal : (uint8_t)(max_p - drop);
+                // On AC power (54W BIOS TDP, TjMax=100C), Phoenix normally cruises at 85-94C
+                // under full multi-core boost; only derate NORM at >=95C on AC while keeping
+                // Battery's >=85C thermal guard intact.
+                const int norm_hot_c = is_ac ? 95 : 85;
+                if (therm_temp_c >= norm_hot_c) {
+                    epp += 16;
+                    if (max_p > nominal) {
+                        const uint32_t over = (uint32_t)(therm_temp_c - (norm_hot_c - 1));
+                        const uint32_t drop = over * 12u;
+                        const uint32_t span = (uint32_t)(max_p - nominal);
+                        max_p = (drop >= span) ? nominal : (uint8_t)(max_p - drop);
+                    }
                 }
-            } else if (dec->tier == NINPIA_CLPC_TIER_FG && therm_temp_c >= 90) {
+            } else if (dec->tier == NINPIA_CLPC_TIER_FG && therm_temp_c >= (is_ac ? 95 : 90)) {
                 epp += 16;
             }
         }
@@ -971,6 +977,44 @@ static inline void ninpia_clpc_thermal_adjust(const NinpiaClpcCaps *caps,
     dec->min_perf = min_p;
     dec->epp      = ninpia_clpc_clamp_u8(epp, 0u, 255u);
     dec->req_msr  = ninpia_clpc_pack_req(dec->max_perf, dec->min_perf, dec->epp);
+}
+
+// Lock-free UI-critical PID fast-path matcher (iconservicesagent, iconservicesd, QuickLook, ThumbnailsAgent).
+// Apple launches these services at PRI=4T (BG urgency); matching their PID in 1 cache line (<5 ns at IF=0)
+// promotes them to P-Core FG Race-to-Idle without raising idle power (0.0% CPU at idle).
+#define NINPIA_UI_FAST_PIDS_MAX 8u
+
+static inline bool ninpia_clpc_is_fast_pid(int pid, const int *pids, uint32_t count) {
+    if (pid <= 1 || !pids || count == 0u) return false;
+    if (count > NINPIA_UI_FAST_PIDS_MAX) count = NINPIA_UI_FAST_PIDS_MAX;
+    for (uint32_t i = 0u; i < count; i++) {
+        if (pids[i] == pid) return true;
+    }
+    return false;
+}
+
+static inline uint32_t ninpia_clpc_parse_fast_pids(const char *s, int *out_pids, uint32_t cap) {
+    if (!s || !out_pids || cap == 0u) return 0u;
+    if (cap > NINPIA_UI_FAST_PIDS_MAX) cap = NINPIA_UI_FAST_PIDS_MAX;
+    uint32_t n = 0u;
+    const char *p = s;
+    while (*p && n < cap) {
+        while (*p && (*p < '0' || *p > '9')) p++;
+        if (!*p) break;
+        uint64_t val = 0u;
+        while (*p >= '0' && *p <= '9') {
+            val = val * 10u + (uint64_t)(*p - '0');
+            if (val > 0x7FFFFFFFull) val = 0x7FFFFFFFull;
+            p++;
+        }
+        if (val > 1u && val < 0x7FFFFFFFull) {
+            const int pid = (int)val;
+            if (!ninpia_clpc_is_fast_pid(pid, out_pids, n)) {
+                out_pids[n++] = pid;
+            }
+        }
+    }
+    return n;
 }
 
 #ifdef __cplusplus

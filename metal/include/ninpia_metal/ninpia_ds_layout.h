@@ -43,6 +43,12 @@ typedef struct {
     uint32_t samples;
     uint32_t base_mip_width;
     uint32_t base_mip_height;
+    /* GFX11 HTILE Hi-Z + Fast Depth Clear metadata */
+    bool     htile_enabled;
+    uint64_t htile_offset;
+    uint64_t htile_size;
+    uint64_t htile_alignment;
+    uint64_t htile_slice_size;
 } ninpia_ds_layout_t;
 
 /* Computes non-HTILE 2D single-sample depth/stencil layout for GFX11.0.3.
@@ -74,6 +80,21 @@ int ninpia_compute_gfx11_ds_layout_v2(ninpia_ds_format_t fmt,
                                    uint32_t num_levels,
                                    uint32_t samples,
                                    bool is_cube,
+                                   uint32_t gb_addr_config,
+                                   ninpia_ds_layout_t *out);
+
+/* Extended layout query with optional GFX11 HTILE metadata allocation.
+ * When allow_htile == true on eligible 1-mip 1-slice Z surfaces, populates
+ * htile_enabled / htile_offset / htile_size / htile_alignment / htile_slice_size
+ * while keeping z_size and s_size strictly bounded by surf.surf_size. */
+int ninpia_compute_gfx11_ds_layout_v3(ninpia_ds_format_t fmt,
+                                   uint32_t width,
+                                   uint32_t height,
+                                   uint32_t array_layers,
+                                   uint32_t num_levels,
+                                   uint32_t samples,
+                                   bool is_cube,
+                                   bool allow_htile,
                                    uint32_t gb_addr_config,
                                    ninpia_ds_layout_t *out);
 

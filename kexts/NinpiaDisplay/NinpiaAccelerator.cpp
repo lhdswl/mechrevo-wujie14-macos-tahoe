@@ -1034,6 +1034,32 @@ bool NinpiaAccelerator::start(IOService *provider) {
     if (PE_parse_boot_argn("-ninpia_no_gl", &noGl, sizeof(noGl)))
         removeProperty("IOGLBundleName");
 
+    /* Compute reported VRAM (>= 2048 MiB floor, honoring real 2G/4G/8G BIOS UMA and
+     * optional ninpia_vram_mb= boot-arg) BEFORE IOGraphicsAccelerator2::start() invokes
+     * populateAccelConfig() so IOAccelConfig.vramBytes and IORegistry stay 100% in sync. */
+    uint64_t hwFbBytes = 0ull;
+    if (IOService *kmd = retainKmdService()) {
+        if (OSNumber *sz = OSDynamicCast(OSNumber, kmd->getProperty(NINPIA_PROP_FB_SIZE)))
+            hwFbBytes = sz->unsigned64BitValue();
+        kmd->release();
+    }
+    if (hwFbBytes == 0ull) {
+        if (IOMemoryMap *mm = fPci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress5)) {
+            if (mm->getLength() > static_cast<uint64_t>(ninpia::regs::kMmMcVmFbLocTop + 1u) * 4ull) {
+                const volatile uint32_t *r = reinterpret_cast<const volatile uint32_t *>(mm->getVirtualAddress());
+                const uint32_t base = r[ninpia::regs::kMmMcVmFbLocBase] & 0xFFFFFFu;
+                const uint32_t top  = r[ninpia::regs::kMmMcVmFbLocTop]  & 0xFFFFFFu;
+                if (base != 0u && top >= base && top != 0xFFFFFFu)
+                    hwFbBytes = static_cast<uint64_t>(top - base + 1u) << 24;
+            }
+            mm->release();
+        }
+    }
+    int vramOverrideMb = 0;
+    (void)PE_parse_boot_argn("ninpia_vram_mb", &vramOverrideMb, sizeof(vramOverrideMb));
+    const uint32_t reportedVramMb = ninpia::display::computeReportedVramMb(hwFbBytes, vramOverrideMb);
+    fReportedVramBytes = static_cast<uint64_t>(reportedVramMb) << 20;
+
     if (!IOGraphicsAccelerator2::start(provider)) {
         stop(provider);
         return false;
@@ -1051,21 +1077,26 @@ bool NinpiaAccelerator::start(IOService *provider) {
     (void)applyRootHevcBoardId(gHevcBoardId != 0);
 
     /* Auto-detect AMD Phoenix / Hawk Point GPU model from PCI DeviceID + RevID via
-     * NinpiaBoardProfile.hpp and publish 512 MiB UMA VRAM size so About This Mac / System
-     * Information reports e.g. "AMD Radeon 780M 512 MB" cleanly across supported boards. */
+     * NinpiaBoardProfile.hpp and publish unified-APU VRAM (>= 2048 MB floor, honoring
+     * real 2/4/8 GB BIOS UMA) so OpenGL, QuartzCore, FCP/Resolve/games & About This Mac
+     * never throttle on a 512 MB BIOS carve-out. */
     const uint16_t pciDevId = fPci->configRead16(kIOPCIConfigDeviceID);
     const uint8_t  pciRevId = fPci->configRead8(kIOPCIConfigRevisionID);
     const ninpia::AmdGpuProfile gpuProf = ninpia::detectAmdGpuProfile(pciDevId, pciRevId, 0u);
     const char *gpuModel = gpuProf.modelName;
     const size_t gpuModelLen = strlen(gpuModel) + 1u;
-    const uint32_t vramMb = 512u;
-    const uint32_t vramBytesLe = 0x20000000u;
     setProperty("model", const_cast<char *>(gpuModel), static_cast<unsigned int>(gpuModelLen));
-    setProperty("VRAM,totalMB", vramMb, 32);
-    setProperty("VRAM,totalsize", const_cast<uint32_t *>(&vramBytesLe), sizeof(vramBytesLe));
+    setProperty("VRAM,totalMB", reportedVramMb, 32);
     fPci->setProperty("model", const_cast<char *>(gpuModel), static_cast<unsigned int>(gpuModelLen));
-    fPci->setProperty("VRAM,totalMB", vramMb, 32);
-    fPci->setProperty("VRAM,totalsize", const_cast<uint32_t *>(&vramBytesLe), sizeof(vramBytesLe));
+    fPci->setProperty("VRAM,totalMB", reportedVramMb, 32);
+    if (reportedVramMb < 4096u) {
+        const uint32_t vramBytes32 = static_cast<uint32_t>(fReportedVramBytes);
+        setProperty("VRAM,totalsize", const_cast<uint32_t *>(&vramBytes32), sizeof(vramBytes32));
+        fPci->setProperty("VRAM,totalsize", const_cast<uint32_t *>(&vramBytes32), sizeof(vramBytes32));
+    } else {
+        setProperty("VRAM,totalsize", const_cast<uint64_t *>(&fReportedVramBytes), sizeof(fReportedVramBytes));
+        fPci->setProperty("VRAM,totalsize", const_cast<uint64_t *>(&fReportedVramBytes), sizeof(fReportedVramBytes));
+    }
 
     /* Publish clean-room kernel callback pointers for NinpiaKMD without Mach-O symbol coupling */
     setProperty(NINPIA_PROP_SURF_MARK_CB,
@@ -1360,7 +1391,7 @@ void NinpiaAccelerator::populateAccelConfig(IOAccelConfig *cfg) {
     uint8_t *p = reinterpret_cast<uint8_t *>(cfg);
     *reinterpret_cast<const char **>(p + 0x00) = kName;
     *reinterpret_cast<uint32_t *>(p + 0x0c) = 0x00000007u;
-    *reinterpret_cast<uint64_t *>(p + 0x20) = 0x20000000ull; /* 512 MiB BIOS UMA */
+    *reinterpret_cast<uint64_t *>(p + 0x20) = fReportedVramBytes ? fReportedVramBytes : (2048ull << 20);
     *reinterpret_cast<uint32_t *>(p + 0x28) = NinpiaAMDFramebuffer::kMaxHeads;
     *reinterpret_cast<uint16_t *>(p + 0x30) = 16384u;
     *reinterpret_cast<uint16_t *>(p + 0x32) = 16384u;

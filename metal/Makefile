@@ -67,7 +67,8 @@ UNIT_BINS := $(OBJ_DIR)/test_va_alloc \
              $(OBJ_DIR)/test_ninpia_io_policy_unit \
              $(OBJ_DIR)/test_ninpia_waitq_policy_unit \
              $(OBJ_DIR)/test_ninpia_cache_dir_policy_unit \
-             $(OBJ_DIR)/test_ninpia_msaa_policy_unit
+             $(OBJ_DIR)/test_ninpia_msaa_policy_unit \
+             $(OBJ_DIR)/test_ninpia_htile_policy_unit
 
 .PHONY: all bundle test-unit clean
 
@@ -162,6 +163,8 @@ $(OBJ_DIR)/test_ninpia_waitq_policy_unit: tests/test_ninpia_waitq_policy_unit.cp
 $(OBJ_DIR)/test_ninpia_cache_dir_policy_unit: tests/test_ninpia_cache_dir_policy_unit.cpp | $(OBJ_DIR)
 	$(CXX) $(CXXFLAGS) $(SANFLAGS) $< -o $@
 $(OBJ_DIR)/test_ninpia_msaa_policy_unit: tests/test_ninpia_msaa_policy_unit.cpp | $(OBJ_DIR)
+	$(CXX) $(CXXFLAGS) $(SANFLAGS) $< -o $@
+$(OBJ_DIR)/test_ninpia_htile_policy_unit: tests/test_ninpia_htile_policy_unit.cpp include/ninpia_metal/ninpia_htile_policy.h | $(OBJ_DIR)
 	$(CXX) $(CXXFLAGS) $(SANFLAGS) $< -o $@
 
 test-unit: $(UNIT_BINS)

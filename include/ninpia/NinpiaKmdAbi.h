@@ -70,6 +70,7 @@ enum NinpiaKmdSelector {
 #define NINPIA_DEV_F_TLB_DEFER     (1u << 5)
 #define NINPIA_DEV_F_PTE_FRAG      (1u << 6)
 #define NINPIA_DEV_F_VM_BATCH      (1u << 7)
+#define NINPIA_DEV_F_COMP_READY    (1u << 8)
 
 /* Memory domains & BO flags */
 #define NINPIA_DOMAIN_GTT          0x2u

@@ -729,6 +729,58 @@ int pm4_emit_gfx_flush_cb_db(pm4_cmdbuf_t *cb)
     return 0;
 }
 
+/* Intra-IB Hot-GL2 CB+DB+DCC->GL2 + L0/L1/GLK/GLM flush & PWS wait (20 dwords):
+ * omits GL2_WB | GL2_INV so render-to-texture / multi-pass / MSAA resolve reads
+ * hit unified GL2 directly without DRAM round-trip. Caller MUST still perform a
+ * full GL2 writeback before returning to CPU/DCN or CP_DMA. */
+int pm4_emit_gfx_flush_cb_db_hot_gl2(pm4_cmdbuf_t *cb)
+{
+    int rc = gfx_reserve(cb, 20u);
+    if (rc != 0) {
+        return rc;
+    }
+
+    (void)pm4_emit_event_write(cb, GFX11_EVENT_FLUSH_AND_INV_CB_META, 0u);
+
+    const uint32_t rel_op =
+        (GFX11_EVENT_CACHE_FLUSH_AND_INV_TS & 0x3Fu) |
+        (5u << 8) | /* EVENT_INDEX = EOP TS */
+        GFX11_REL_GCR_GLM_WB |
+        GFX11_REL_GCR_GLM_INV |
+        GFX11_REL_GCR_GLV_INV |
+        GFX11_REL_GCR_GL1_INV |
+        GFX11_REL_GCR_SEQ(GFX11_GCR_SEQ_FORWARD) |
+        GFX11_REL_GCR_GLK_WB |
+        GFX11_REL_GCR_GLK_INV |
+        GFX11_REL_PWS_ENABLE;
+    gfx_put(cb, GFX11_PKT3(GFX11_PKT3_RELEASE_MEM, 6u, 0u));
+    gfx_put(cb, rel_op);
+    gfx_put(cb, 0u);
+    gfx_put(cb, 0u);
+    gfx_put(cb, 0u);
+    gfx_put(cb, 0u);
+    gfx_put(cb, 0u);
+    gfx_put(cb, 0u);
+
+    const uint32_t acq_pws =
+        GFX11_ACQ_PWS_STAGE_SEL(GFX11_ACQ_PWS_STAGE_CP_PFP) |
+        GFX11_ACQ_PWS_COUNTER_SEL(GFX11_ACQ_PWS_COUNTER_TS) |
+        GFX11_ACQ_PWS_ENA2 |
+        GFX11_ACQ_PWS_COUNT(0u);
+    gfx_put(cb, GFX11_PKT3(GFX11_PKT3_ACQUIRE_MEM, 6u, 0u));
+    gfx_put(cb, acq_pws);
+    gfx_put(cb, 0xFFFFFFFFu);
+    gfx_put(cb, 0x01FFFFFFu);
+    gfx_put(cb, 0u);
+    gfx_put(cb, 0u);
+    gfx_put(cb, GFX11_ACQ_POLL_PWS_ENA);
+    gfx_put(cb, 0u);
+
+    gfx_put(cb, GFX11_PKT3(GFX11_PKT3_PFP_SYNC_ME, 0u, 0u));
+    gfx_put(cb, 0u);
+    return 0;
+}
+
 /* Non-PWS memory-fence CB+DB+DCC+L1+L2 flush & wait sequence (19 dwords total):
  *   EVENT_WRITE(FLUSH_AND_INV_CB_META)(2) +
  *   RELEASE_MEM(CACHE_FLUSH_AND_INV_TS_EVENT | SEQ_FORWARD | GCR | VALUE_32BIT)(8) +
@@ -761,6 +813,64 @@ int pm4_emit_gfx_flush_cb_db_mem(pm4_cmdbuf_t *cb, uint64_t fence_va,
         GFX11_REL_GCR_GL1_INV |
         GFX11_REL_GCR_GL2_INV |
         GFX11_REL_GCR_GL2_WB |
+        GFX11_REL_GCR_SEQ(GFX11_GCR_SEQ_FORWARD) |
+        GFX11_REL_GCR_GLK_WB |
+        GFX11_REL_GCR_GLK_INV;
+    const uint32_t rel_sel =
+        GFX11_REL_DST_SEL(0u) |  /* EOP_DST_SEL_MEM */
+        GFX11_REL_INT_SEL(3u) |  /* EOP_INT_SEL_SEND_DATA_AFTER_WR_CONFIRM */
+        GFX11_REL_DATA_SEL(1u);  /* EOP_DATA_SEL_VALUE_32BIT */
+    gfx_put(cb, GFX11_PKT3(GFX11_PKT3_RELEASE_MEM, 6u, 0u));
+    gfx_put(cb, rel_op);
+    gfx_put(cb, rel_sel);
+    gfx_put(cb, (uint32_t)cva);
+    gfx_put(cb, (uint32_t)(cva >> 32));
+    gfx_put(cb, fence_val);
+    gfx_put(cb, 0u);
+    gfx_put(cb, 0u);
+
+    /* WAIT_REG_MEM: PFP(1<<8) | MEM_SPACE(1<<4) | EQUAL(3) = 0x113 */
+    gfx_put(cb, GFX11_PKT3(GFX11_PKT3_WAIT_REG_MEM, 5u, 0u));
+    gfx_put(cb, 0x00000113u);
+    gfx_put(cb, (uint32_t)cva);
+    gfx_put(cb, (uint32_t)(cva >> 32));
+    gfx_put(cb, fence_val);
+    gfx_put(cb, 0xFFFFFFFFu);
+    gfx_put(cb, 4u);
+
+    gfx_put(cb, GFX11_PKT3(GFX11_PKT3_PFP_SYNC_ME, 0u, 0u));
+    gfx_put(cb, 0u);
+    return 0;
+}
+
+/* Intra-IB Hot-GL2 non-PWS memory-fence CB+DB+DCC->GL2 + L0/L1/GLK/GLM flush (19 dwords):
+ * omits GL2_WB | GL2_INV so render-to-texture / multi-pass / MSAA resolve reads hit hot GL2
+ * while preserving per-process EOP memory-fence isolation (zero global PWS counter stall). */
+int pm4_emit_gfx_flush_cb_db_mem_hot_gl2(pm4_cmdbuf_t *cb, uint64_t fence_va,
+                                         uint32_t fence_val)
+{
+    int rc = gfx_check_cb(cb);
+    if (rc != 0) {
+        return rc;
+    }
+    if (!gfx_va_range_ok(fence_va, 4u) || (fence_va & 3u) != 0u) {
+        return gfx_fail(cb, EINVAL);
+    }
+    rc = gfx_reserve(cb, 19u);
+    if (rc != 0) {
+        return rc;
+    }
+    const uint64_t cva = gfx11_canonical_va(fence_va);
+
+    (void)pm4_emit_event_write(cb, GFX11_EVENT_FLUSH_AND_INV_CB_META, 0u);
+
+    const uint32_t rel_op =
+        (GFX11_EVENT_CACHE_FLUSH_AND_INV_TS & 0x3Fu) |
+        (5u << 8) | /* EVENT_INDEX = EOP TS */
+        GFX11_REL_GCR_GLM_WB |
+        GFX11_REL_GCR_GLM_INV |
+        GFX11_REL_GCR_GLV_INV |
+        GFX11_REL_GCR_GL1_INV |
         GFX11_REL_GCR_SEQ(GFX11_GCR_SEQ_FORWARD) |
         GFX11_REL_GCR_GLK_WB |
         GFX11_REL_GCR_GLK_INV;
@@ -2575,25 +2685,55 @@ int pm4_emit_gfx11_depth_target(pm4_cmdbuf_t *cb,
         s_hi = GFX11_DB_BASE_HI((uint32_t)(s_cva >> 40));
     }
 
-    /* DB_RENDER_CONTROL(3) + DB_DEPTH_VIEW(3) + DB_HTILE_DATA_BASE(3) +
-     * DB_DEPTH_SIZE_XY(3) + DB_HTILE_SURFACE(3) +
-     * DB_Z_INFO..DB_STENCIL_WRITE_BASE(8) +
-     * DB_Z_READ_BASE_HI..DB_HTILE_DATA_BASE_HI(7) = 30 dw */
-    rc = gfx_reserve(cb, 30u);
+    uint32_t htile_lo = 0u, htile_hi = 0u;
+    if (dt->htile_enabled) {
+        if (dt->z_format == GFX11_DB_Z_INVALID || !gfx_va_aligned_256(dt->htile_va)) {
+            return gfx_fail(cb, EINVAL);
+        }
+        const uint64_t h_cva = gfx11_canonical_va(dt->htile_va);
+        htile_lo = (uint32_t)(h_cva >> 8);
+        htile_hi = GFX11_DB_BASE_HI((uint32_t)(h_cva >> 40));
+    }
+
+    /* Base: DB_RENDER_CONTROL(3) + DB_DEPTH_VIEW(3) + DB_HTILE_DATA_BASE(3) +
+     *       DB_DEPTH_SIZE_XY(3) + DB_HTILE_SURFACE(3) +
+     *       DB_Z_INFO..DB_STENCIL_WRITE_BASE(8) +
+     *       DB_Z_READ_BASE_HI..DB_HTILE_DATA_BASE_HI(7) = 30 dw.
+     * With HTILE: + DB_RENDER_OVERRIDE2(3) + DB_STENCIL_CLEAR..DB_DEPTH_CLEAR(4) = 37 dw. */
+    const uint32_t need_dw = dt->htile_enabled ? 37u : 30u;
+    rc = gfx_reserve(cb, need_dw);
     if (rc != 0) {
         return rc;
     }
 
-    const uint32_t z_info =
+    uint32_t db_rc = rc_no_compress;
+    uint32_t z_info =
         GFX11_DB_Z_INFO_FORMAT(dt->z_format) |
         GFX11_DB_Z_INFO_NUM_SAMPLES(log_samples) |
         GFX11_DB_Z_INFO_SW_MODE(dt->z_swizzle_mode) |
         GFX11_DB_Z_INFO_MAXMIP(eff_max_mip) |
         GFX11_DB_Z_INFO_ITERATE_256(1u);
-    const uint32_t s_info =
+    uint32_t s_info =
         GFX11_DB_S_INFO_FORMAT(dt->s_format) |
         GFX11_DB_S_INFO_SW_MODE(dt->s_swizzle_mode) |
         GFX11_DB_S_INFO_ITERATE_256(1u);
+    uint32_t htile_surf = 0u;
+
+    if (dt->htile_enabled) {
+        const uint32_t eff_samples = (dt->num_samples == 0u) ? 1u : dt->num_samples;
+        db_rc = GFX11_DB_RC_STENCIL_COMPRESS_DISABLE |
+                GFX11_DB_RC_MAX_ALLOWED_TILES_IN_WAVE(ninpia_htile_max_tiles_in_wave(eff_samples));
+        if (dt->htile_decompress) {
+            db_rc |= GFX11_DB_RC_DEPTH_COMPRESS_DISABLE;
+        }
+        z_info |= GFX11_DB_Z_INFO_TILE_SURFACE_ENABLE |
+                  GFX11_DB_Z_INFO_ZRANGE_PRECISION |
+                  GFX11_DB_Z_INFO_ALLOW_EXPCLEAR |
+                  GFX11_DB_Z_INFO_DECOMPRESS_ON_N_ZPLANES(15u);
+        s_info |= GFX11_DB_S_INFO_TILE_STENCIL_DISABLE;
+        htile_surf = GFX11_DB_HTILE_SURFACE_DEFAULT;
+    }
+
     const uint32_t db_view =
         GFX11_DB_VIEW_SLICE_START(dt->slice_start) |
         GFX11_DB_VIEW_SLICE_START_HI(dt->slice_start >> 11) |
@@ -2609,14 +2749,26 @@ int pm4_emit_gfx11_depth_target(pm4_cmdbuf_t *cb,
         z_info, s_info, z_lo, s_lo, z_lo, s_lo,
     };
     const uint32_t hi_bases[5] = {
-        z_hi, s_hi, z_hi, s_hi, 0u,
+        z_hi, s_hi, z_hi, s_hi, htile_hi,
     };
 
-    (void)pm4_emit_set_context_reg_1(cb, GFX11_REG_DB_RENDER_CONTROL, rc_no_compress);
+    (void)pm4_emit_set_context_reg_1(cb, GFX11_REG_DB_RENDER_CONTROL, db_rc);
     (void)pm4_emit_set_context_reg_1(cb, GFX11_REG_DB_DEPTH_VIEW, db_view);
-    (void)pm4_emit_set_context_reg_1(cb, GFX11_REG_DB_HTILE_DATA_BASE, 0u);
+    if (dt->htile_enabled) {
+        const uint32_t eff_samples = (dt->num_samples == 0u) ? 1u : dt->num_samples;
+        (void)pm4_emit_set_context_reg_1(cb, GFX11_REG_DB_RENDER_OVERRIDE2,
+                                         ninpia_htile_db_render_override2(eff_samples));
+    }
+    (void)pm4_emit_set_context_reg_1(cb, GFX11_REG_DB_HTILE_DATA_BASE, htile_lo);
     (void)pm4_emit_set_context_reg_1(cb, GFX11_REG_DB_DEPTH_SIZE_XY, db_size_xy);
-    (void)pm4_emit_set_context_reg_1(cb, GFX11_REG_DB_HTILE_SURFACE, 0u);
+    if (dt->htile_enabled) {
+        const uint32_t clears[2] = {
+            (uint32_t)dt->clear_stencil,
+            gfx_fui(dt->clear_depth),
+        };
+        (void)pm4_emit_set_context_reg(cb, GFX11_REG_DB_STENCIL_CLEAR, clears, 2u);
+    }
+    (void)pm4_emit_set_context_reg_1(cb, GFX11_REG_DB_HTILE_SURFACE, htile_surf);
     (void)pm4_emit_set_context_reg(cb, GFX11_REG_DB_Z_INFO, info_and_bases, 6u);
     (void)pm4_emit_set_context_reg(cb, GFX11_REG_DB_Z_READ_BASE_HI, hi_bases, 5u);
     return 0;

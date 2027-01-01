@@ -283,6 +283,142 @@ ditto "${BUILD}/NinpiaBar.app" "/Applications/NinpiaBar.app.new"
 rm -rf "/Applications/NinpiaBar.app"
 mv "/Applications/NinpiaBar.app.new" "/Applications/NinpiaBar.app"
 
+# Install panel-matched HiDPI Display Override (DisplayVendorID-756e6b6e/DisplayProductID-717)
+# when a built-in panel is present (matches NinpiaAMDFramebuffer's kDisplayProductIDGeneric=0x717).
+if [[ "${NINPIA_SKIP_DISPLAY_OVERRIDE:-0}" != "1" ]]; then
+    DISP_OV_DIR="/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-756e6b6e"
+    DISP_OV_FILE="${DISP_OV_DIR}/DisplayProductID-717"
+    [[ -f "${DISP_OV_FILE}" ]] && cp -p "${DISP_OV_FILE}" "${BACKUP_DIR}/DisplayProductID-717" 2>/dev/null || true
+    python3 - "${DISP_OV_DIR}" "${DISP_OV_FILE}" <<'PY' || true
+import os, plistlib, re, struct, subprocess, sys
+
+ov_dir, ov_path = sys.argv[1], sys.argv[2]
+
+def detect_panel():
+    # 1. Prefer live NinpiaAMDFramebuffer head 0 native dimensions
+    try:
+        out = subprocess.check_output(["ioreg", "-rc", "NinpiaAMDFramebuffer", "-d", "1"], text=True, stderr=subprocess.DEVNULL)
+        blocks = out.split("+-o ")
+        for b in blocks:
+            if '"NinpiaFBHead" = 0' in b and '"NinpiaFBOnline" = Yes' in b:
+                mw = re.search(r'"NinpiaFBWidth" = (\d+)', b)
+                mh = re.search(r'"NinpiaFBHeight" = (\d+)', b)
+                if mw and mh:
+                    return int(mw.group(1)), int(mh.group(1)), True
+    except Exception:
+        pass
+    # 2. Fallback: CoreGraphics built-in display pixel dimensions via system_profiler / swift
+    try:
+        code = (
+            "import CoreGraphics\n"
+            "var n: UInt32 = 0; var ids = [CGDirectDisplayID](repeating: 0, count: 8)\n"
+            "if CGGetOnlineDisplayList(8, &ids, &n) == .success {\n"
+            "  for i in 0..<Int(n) {\n"
+            "    if CGDisplayIsBuiltin(ids[i]) != 0, let m = CGDisplayCopyDisplayMode(ids[i]) {\n"
+            "      print(\"\\(m.pixelWidth) \\(m.pixelHeight)\"); break\n"
+            "    }\n"
+            "  }\n"
+            "}\n"
+        )
+        out = subprocess.check_output(["swift", "-e", code], text=True, stderr=subprocess.DEVNULL).strip()
+        parts = out.split()
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            return int(parts[0]), int(parts[1]), True
+    except Exception:
+        pass
+    return 0, 0, False
+
+w, h, has_builtin = detect_panel()
+if not has_builtin or w < 1280 or h < 720:
+    print("  [SKIP] No built-in panel detected — skipping DisplayProductID-717 override")
+    sys.exit(0)
+
+# If an existing valid override already matches this exact panel pixel dimensions, preserve it!
+if os.path.isfile(ov_path):
+    try:
+        with open(ov_path, "rb") as f:
+            cur = plistlib.load(f)
+        dim = cur.get("DisplayPixelDimensions")
+        if isinstance(dim, bytes) and len(dim) == 8:
+            cw, ch = struct.unpack(">II", dim)
+            if cw == w and ch == h and cur.get("scale-resolutions"):
+                print(f"  [OK] DisplayProductID-717 already matches {w}x{h} — preserved")
+                sys.exit(0)
+    except Exception:
+        pass
+
+dims_table = {
+    (2880, 1800): (300, 190, 9.6),
+    (2560, 1600): (330, 206, 7.8),
+    (3200, 2000): (312, 195, 10.3),
+    (3840, 2400): (336, 210, 11.4),
+    (3840, 2160): (345, 194, 11.1),
+    (2560, 1440): (310, 174, 8.3),
+    (1920, 1200): (302, 189, 6.4),
+    (1920, 1080): (309, 174, 6.2),
+}
+w_mm, h_mm, ppmm = dims_table.get((w, h), (300, int(round(300.0 * h / w)), round(w / 300.0, 1)))
+
+# Generate crisp aspect-matched HiDPI + native scale-resolutions
+ratio = w / float(h)
+if abs(ratio - 1.6) < 0.04:  # 16:10 panels (2880x1800, 2560x1600, 3200x2000, 3840x2400, 1920x1200)
+    logical_1x = [(2048, 1280), (1920, 1200), (1680, 1050), (1440, 900), (1280, 800), (1024, 640)]
+    if w >= 3200:
+        logical_1x.insert(0, (2560, 1600))
+    if w < 2048:
+        logical_1x = [(1920, 1200), (1680, 1050), (1440, 900), (1280, 800), (1024, 640)]
+elif abs(ratio - (16.0 / 9.0)) < 0.04:  # 16:9 panels (1920x1080, 2560x1440, 3840x2160)
+    logical_1x = [(2560, 1440), (1920, 1080), (1600, 900), (1440, 810), (1280, 720), (1024, 576)]
+    if w < 2560:
+        logical_1x = [(1920, 1080), (1600, 900), (1440, 810), (1280, 720), (1024, 576)]
+else:
+    logical_1x = [(w, h), (w // 2, h // 2), (int(w * 2 / 3), int(h * 2 / 3)), (int(w * 3 / 5), int(h * 3 / 5))]
+
+def enc_scale(pw, ph, hidpi_flag=False):
+    if hidpi_flag:
+        return struct.pack(">II4s4s", pw, ph, b"\x00\x00\x00\x09", b"\x00\xa0\x00\x00")
+    return struct.pack(">II4s", pw, ph, b"\x00\x00\x00\x01")
+
+scales = []
+seen = set()
+def add_entry(pw, ph, hi):
+    key = (pw, ph, hi)
+    if key not in seen and pw <= 6144 and ph <= 3840 and pw >= 1024 and ph >= 576:
+        seen.add(key)
+        scales.append(enc_scale(pw, ph, hi))
+
+for lw, lh in logical_1x:
+    add_entry(lw * 2, lh * 2, False)
+add_entry(w, h, False)
+for lw, lh in logical_1x:
+    add_entry(lw, lh, False)
+for lw, lh in logical_1x:
+    add_entry(lw * 2, lh * 2, True)
+
+pl = {
+    "DisplayVendorID": 1970170734,
+    "DisplayProductID": 1815,
+    "DisplayProductName": "Built-in Retina Display",
+    "IODisplayIsDigital": True,
+    "DisplayPixelDimensions": struct.pack(">II", w, h),
+    "DisplayHorizontalImageSize": w_mm,
+    "DisplayVerticalImageSize": h_mm,
+    "IOGFlags": 4,
+    "target-default-ppmm": ppmm,
+    "scale-resolutions": scales,
+}
+os.makedirs(ov_dir, exist_ok=True)
+tmp = ov_path + ".ninpia-new"
+with open(tmp, "wb") as f:
+    plistlib.dump(pl, f, fmt=plistlib.FMT_XML)
+os.chmod(tmp, 0o644)
+os.chown(tmp, 0, 0)
+os.replace(tmp, ov_path)
+print(f"  [OK] Installed DisplayProductID-717 HiDPI override for {w}x{h} ({w_mm}x{h_mm} mm, {len(scales)} entries)")
+PY
+    defaults write /Library/Preferences/com.apple.windowserver DisplayResolutionEnabled -bool true >/dev/null 2>&1 || true
+fi
+
 # Switch console user's LaunchAgent from legacy WujieBar -> NinpiaBar
 TARGET_USER="${SUDO_USER:-$(stat -f '%Su' /dev/console 2>/dev/null || true)}"
 if [[ -n "${TARGET_USER}" && "${TARGET_USER}" != "root" ]]; then
@@ -325,12 +461,23 @@ fi
 
 echo "=== [4/5] Pre-checking Firmware, SIP & OpenCore ESP, then Staging Kexts ==="
 # Mandatory firmware check BEFORE modifying AuxKC or OpenCore config.plist on --cutover
+# Auto-selects Phoenix2 (1002:15C8, gc_11_0_4 / psp_13_0_11) vs Phoenix1/HawkPoint (gc_11_0_1 / psp_13_0_4)
+REQ_FWS=(
+    psp_13_0_4_toc.bin
+    gc_11_0_1_pfp.bin gc_11_0_1_me.bin gc_11_0_1_mec.bin
+    sdma_6_0_1.bin gc_11_0_1_mes_2.bin gc_11_0_1_mes1.bin
+    gc_11_0_1_imu.bin gc_11_0_1_rlc.bin vcn_4_0_2.bin
+)
+if ioreg -l -w 0 -r -c IOPCIDevice 2>/dev/null | grep -Fq '"device-id" = <c8150000>'; then
+    REQ_FWS=(
+        psp_13_0_11_toc.bin
+        gc_11_0_4_pfp.bin gc_11_0_4_me.bin gc_11_0_4_mec.bin
+        sdma_6_0_1.bin gc_11_0_4_mes_2.bin gc_11_0_4_mes1.bin
+        gc_11_0_4_imu.bin gc_11_0_4_rlc.bin vcn_4_0_2.bin
+    )
+fi
 MISSING_FW=()
-for req_fw in \
-    psp_13_0_4_toc.bin \
-    gc_11_0_1_pfp.bin gc_11_0_1_me.bin gc_11_0_1_mec.bin \
-    sdma_6_0_1.bin gc_11_0_1_mes_2.bin gc_11_0_1_mes1.bin \
-    gc_11_0_1_imu.bin gc_11_0_1_rlc.bin vcn_4_0_2.bin; do
+for req_fw in "${REQ_FWS[@]}"; do
     [[ -s "${NINPIA_SHARED}/fw/${req_fw}" ]] || MISSING_FW+=("${req_fw}")
 done
 if [[ "${#MISSING_FW[@]}" -gt 0 ]]; then

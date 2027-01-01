@@ -279,6 +279,14 @@ static constexpr uint32_t kDcnVmFaultAddrMsb       = kDcnSeg2 + 0x05CDu; /* 0x3A
 static constexpr uint32_t kDcnVmFaultAddrLsb       = kDcnSeg2 + 0x05CEu; /* 0x3A8E */
 
 static constexpr uint32_t kDcnHubp0SurfConfig      = kDcnSeg2 + 0x05E5u; /* 0x3AA5 */
+static constexpr uint32_t kDcnHubp0PriVpStart      = kDcnSeg2 + 0x05E9u; /* 0x3AA9 */
+static constexpr uint32_t kDcnHubp0PriViewportDim  = kDcnSeg2 + 0x05EAu; /* 0x3AAA */
+static constexpr uint32_t kDcnHubp0PriVpStartC     = kDcnSeg2 + 0x05EBu; /* 0x3AAB */
+static constexpr uint32_t kDcnHubp0PriVpDimC       = kDcnSeg2 + 0x05ECu; /* 0x3AAC */
+static constexpr uint32_t kDcnHubp0SecVpStart      = kDcnSeg2 + 0x05EDu; /* 0x3AAD */
+static constexpr uint32_t kDcnHubp0SecVpDim        = kDcnSeg2 + 0x05EEu; /* 0x3AAE */
+static constexpr uint32_t kDcnHubp0SecVpStartC     = kDcnSeg2 + 0x05EFu; /* 0x3AAF */
+static constexpr uint32_t kDcnHubp0SecVpDimC       = kDcnSeg2 + 0x05F0u; /* 0x3AB0 */
 static constexpr uint32_t kDcnHubp0Pitch           = kDcnSeg2 + 0x0607u; /* 0x3AC7 */
 static constexpr uint32_t kDcnHubp0VmidSettings0   = kDcnSeg2 + 0x0609u; /* 0x3AC9 */
 static constexpr uint32_t kDcnHubp0PriAddrLo       = kDcnSeg2 + 0x060Au; /* 0x3ACA */
@@ -293,12 +301,39 @@ static constexpr uint32_t kDcnHubpStride           = 0x00DCu;            /* HUBP
 static constexpr uint32_t kDcnCnvc0SurfPixFmt      = kDcnSeg2 + 0x0CCFu; /* 0x418F CNVC_CFG0_CNVC_SURFACE_PIXEL_FORMAT */
 static constexpr uint32_t kDcnCnvcStride           = 0x016Bu;            /* CNVC_CFG1 - CNVC_CFG0 (0x42FA - 0x418F) */
 
-/* Dedicated BAR0 VRAM offsets:
+/* DCN 3.1.4 DSCL0 hardware polyphase plane scaler (MIT dcn_3_1_4_offset.h + kDcnSeg2) */
+static constexpr uint32_t kDcnDscl0CoefRamTapSel   = kDcnSeg2 + 0x0CF9u; /* 0x41B9 */
+static constexpr uint32_t kDcnDscl0CoefRamTapData  = kDcnSeg2 + 0x0CFAu; /* 0x41BA */
+static constexpr uint32_t kDcnDscl0SclMode         = kDcnSeg2 + 0x0CFBu; /* 0x41BB */
+static constexpr uint32_t kDcnDscl0SclTapCtrl      = kDcnSeg2 + 0x0CFCu; /* 0x41BC */
+static constexpr uint32_t kDcnDscl0Control         = kDcnSeg2 + 0x0CFDu; /* 0x41BD */
+static constexpr uint32_t kDcnDscl0TwoTapCtrl      = kDcnSeg2 + 0x0CFEu; /* 0x41BE */
+static constexpr uint32_t kDcnDscl0HorzRatio       = kDcnSeg2 + 0x0D00u; /* 0x41C0 */
+static constexpr uint32_t kDcnDscl0HorzInit        = kDcnSeg2 + 0x0D01u; /* 0x41C1 */
+static constexpr uint32_t kDcnDscl0HorzRatioC      = kDcnSeg2 + 0x0D02u; /* 0x41C2 */
+static constexpr uint32_t kDcnDscl0HorzInitC       = kDcnSeg2 + 0x0D03u; /* 0x41C3 */
+static constexpr uint32_t kDcnDscl0VertRatio       = kDcnSeg2 + 0x0D04u; /* 0x41C4 */
+static constexpr uint32_t kDcnDscl0VertInit        = kDcnSeg2 + 0x0D05u; /* 0x41C5 */
+static constexpr uint32_t kDcnDscl0VertRatioC      = kDcnSeg2 + 0x0D07u; /* 0x41C7 */
+static constexpr uint32_t kDcnDscl0VertInitC       = kDcnSeg2 + 0x0D08u; /* 0x41C8 */
+static constexpr uint32_t kDcnDscl0Autocal         = kDcnSeg2 + 0x0D0Cu; /* 0x41CC */
+static constexpr uint32_t kDcnDscl0RecoutStart     = kDcnSeg2 + 0x0D11u; /* 0x41D1 */
+static constexpr uint32_t kDcnDscl0RecoutSize      = kDcnSeg2 + 0x0D12u; /* 0x41D2 */
+static constexpr uint32_t kDcnDscl0MpcSize         = kDcnSeg2 + 0x0D13u; /* 0x41D3 */
+static constexpr uint32_t kDcnDscl0LbDataFormat    = kDcnSeg2 + 0x0D14u; /* 0x41D4 */
+static constexpr uint32_t kDcnDscl0LbMemCtrl       = kDcnSeg2 + 0x0D15u; /* 0x41D5 */
+static constexpr uint32_t kDcnDscl0MemPwrCtrl      = kDcnSeg2 + 0x0D17u; /* 0x41D7 */
+
+/* Dedicated BAR0 / UMA VRAM offsets:
  *  - OSSSYS IH v6.0 4 KiB ring + 4 KiB WPTR writeback (MC_SPACE=0 FB aperture, zero MMHUB faults)
- *  - DCN 3.1.4 VMID15 flat 4 KiB page tables (5 x 40 MiB = 400 KiB) */
+ *  - DCN 3.1.4 VMID15 flat 4 KiB page tables (20 x 40 MiB = 1600 KiB)
+ *  - Head 0 DSCL0 scaled linear fallback buffer (38 MiB @ +352 MiB, clear of PSP TMR [256..330 MiB)
+ *    and inside 512 MiB BIOS UMA; covers up to 3840x2400x4 = 35.16 MiB) */
 static constexpr uint64_t kVramIhRingOff           = 0x02290000ull;
 static constexpr uint64_t kVramDcnZcPtOff          = 0x02600000ull;
 static constexpr uint64_t kVramDmubCw4Off          = 0x02810000ull; /* DMCUB INBOX1 (8 KiB) + OUTBOX1 (8 KiB) */
+static constexpr uint64_t kVramDsclLinearOff       = 0x16000000ull; /* 352 MiB in UMA DRAM */
+static constexpr uint64_t kVramDsclLinearBytes     = 0x02600000ull; /* 38 MiB (>= 3840x2400x4) */
 
 static constexpr uint32_t kDcnMpcc0MemPwrCtrl      = kDcnSeg3 + 0x000Cu; /* 0x900C */
 static constexpr uint32_t kDcnMpccOgam0Ctrl        = kDcnSeg3 + 0x0100u; /* 0x9100 */

@@ -9,6 +9,7 @@
 #import "NinpiaMTLInternal.h"
 #import <objc/message.h>
 #include "ninpia_builtin_blit_metallibs.h"
+#include "ninpia_htile_expand_metallib.h"
 #include <ninpia_metal/ninpia_cb_coalesce_policy.h>
 #include <ninpia_metal/ninpia_waitq_policy.h>
 
@@ -399,6 +400,7 @@ struct NinpiaDebugCfg {
     int rp_coalesce = 1; /* M13C (v52): coalesce consecutive NinpiaRenderBatches into a shared open GFX IB */
     int draw_dedup = 1; /* M13D (v53): deduplicate VGT_MULTI_PRIM_IB_RESET_INDX/PRIM_TYPE/INDEX_TYPE/NUM_INSTANCES */
     int blit_coalesce = 1; /* M13D (v53): coalesce consecutive NinpiaBlitBatches + dedup blit compute state + hot-GL2 chains */
+    int hot_gl2 = 1; /* Hot-GL2 precision intra-IB CB/DB/compute/BVH barriers (kill-switch: NINPIA_NO_HOT_GL2=1) */
 };
 
 static const NinpiaDebugCfg &ninpia_debug_cfg(void) {
@@ -433,6 +435,8 @@ static const NinpiaDebugCfg &ninpia_debug_cfg(void) {
                     c.draw_dedup = (val != 0) ? 1 : 0;
                 } else if (strcmp(p, "blit_coalesce") == 0) {
                     c.blit_coalesce = (val != 0) ? 1 : 0;
+                } else if (strcmp(p, "hot_gl2") == 0) {
+                    c.hot_gl2 = (val != 0) ? 1 : 0;
                 }
             }
             fclose(fp);
@@ -472,6 +476,14 @@ static const NinpiaDebugCfg &ninpia_debug_cfg(void) {
                 c.blit_coalesce = 0;
             }
         }
+        if (const char *e = getenv("NINPIA_HOT_GL2")) {
+            c.hot_gl2 = (strcmp(e, "0") == 0) ? 0 : 1;
+        }
+        if (const char *e = getenv("NINPIA_NO_HOT_GL2")) {
+            if (strcmp(e, "0") != 0 && e[0] != '\0') {
+                c.hot_gl2 = 0;
+            }
+        }
         s_cfg = c;
         s_init.store(2, std::memory_order_release);
     } else {
@@ -500,6 +512,18 @@ static inline bool ninpia_draw_dedup_enabled(void) {
 
 static inline bool ninpia_blit_coalesce_enabled(void) {
     return ninpia_debug_cfg().blit_coalesce != 0;
+}
+
+static inline bool ninpia_hot_gl2_enabled(void) {
+    return ninpia_debug_cfg().hot_gl2 != 0;
+}
+
+static inline bool ninpia_force_leading_acquire_enabled(void) {
+    static const bool sForce = []() {
+        const char *e = getenv("NINPIA_FORCE_LEADING_ACQUIRE");
+        return (e && e[0] == '1' && e[1] == '\0');
+    }();
+    return sForce;
 }
 
 /* v61: Zero-snprintf compact render IB tag metadata (formatted lazily ONLY on GPU hang dump). */
@@ -913,6 +937,31 @@ struct NinpiaExecCtx {
         return pm4_emit_gfx_flush_cb_db_mem(cb, ninpia_va_canonical(fva), fval ? fval : 1u);
     }
 
+    int emit_gfx_flush_cb_db_hot_gl2(pm4_cmdbuf_t *cb) {
+        if (!ninpia_hot_gl2_enabled()) {
+            return emit_gfx_flush_cb_db(cb);
+        }
+        if (!ninpia_no_pws_flush_enabled()) {
+            return pm4_emit_gfx_flush_cb_db_hot_gl2(cb);
+        }
+        void *fcpu = nullptr;
+        uint64_t fva = 0ull;
+        int arc = alloc_ring(4u, 4u, &fcpu, &fva);
+        if (arc != 0) {
+            return -arc;
+        }
+        *static_cast<uint32_t *>(fcpu) = 0u;
+        const uint32_t fval = ++mem_fence_seq;
+        return pm4_emit_gfx_flush_cb_db_mem_hot_gl2(cb, ninpia_va_canonical(fva), fval ? fval : 1u);
+    }
+
+    int emit_leading_acquire_if_needed(pm4_cmdbuf_t *cb, uint32_t gcr_cntl) {
+        if (ninpia_force_leading_acquire_enabled() || !ninpia_hot_gl2_enabled() || queued_ib_count > 0u) {
+            return pm4_emit_acquire_mem_gfx11(cb, gcr_cntl);
+        }
+        return 0;
+    }
+
     int emit_gfx_attr_ring(pm4_cmdbuf_t *cb, uint64_t attr_va, uint32_t attr_size) {
         void *fcpu = nullptr;
         uint64_t fva = 0ull;
@@ -1170,15 +1219,26 @@ struct NinpiaExecCtx {
 
         __asm__ __volatile__("sfence" ::: "memory");
 
+        uint32_t usedIp = ip;
         uint64_t seq = 0u;
-        int rc = ninpia_submit_ibs(dev, ip, queued_ibs, count, &seq);
+        int rc = ninpia_submit_ibs(dev, usedIp, queued_ibs, count, &seq);
+        if (rc == EAGAIN && usedIp == NINPIA_AMDGPU_HW_IP_COMPUTE) {
+            /* Comp0 may have been taken offline by KMD after True S0i3 wake:
+             * disable async compute for this device and transparently re-submit
+             * the exact same MEC-safe IBs onto universal Gfx0 with zero app error. */
+            if (mtlDev) {
+                mtlDev->_compQueueDisabled.store(true, std::memory_order_release);
+            }
+            usedIp = NINPIA_AMDGPU_HW_IP_GFX;
+            rc = ninpia_submit_ibs(dev, usedIp, queued_ibs, count, &seq);
+        }
         if (rc != 0) {
             queued_ib_mask = 0ull;
             return rc;
         }
         inflight_ib_mask |= queued_ib_mask;
         queued_ib_mask = 0ull;
-        ninpia_record_submit_history(mtlDev, seq, ip, slot_idx, ring_bo, ib_bo,
+        ninpia_record_submit_history(mtlDev, seq, usedIp, slot_idx, ring_bo, ib_bo,
                                   submitted_meta, count);
         if (slot) {
             slot->last_used_ns.store(ninpia_uptime_ns(), std::memory_order_relaxed);
@@ -1313,7 +1373,8 @@ struct NinpiaExecCtx {
      * Exact per-slot ownership masks (open_ib_mask | queued_ib_mask | inflight_ib_mask)
      * guarantee an open, queued, or in-flight IB can NEVER be overwritten even if
      * wait_pending_slot()/drain_all_slots() ran while another IB was mid-encode. */
-    int begin_ib_slot(pm4_cmdbuf_t *cb, uint64_t *out_va) {
+    int begin_ib_slot(pm4_cmdbuf_t *cb, uint64_t *out_va,
+                      uint32_t ip_type = NINPIA_AMDGPU_HW_IP_GFX) {
         uint32_t s_num = 0u;
         if (ib_borrowed) {
             if (!ib_bo || !slot || max_ib_slots == 0u || max_ib_slots > 64u) return ENOMEM;
@@ -1372,7 +1433,7 @@ struct NinpiaExecCtx {
         pm4_init(cb, ptr, kIbSlotDw);
         *out_va = ib_bo->gpu_va + static_cast<uint64_t>(off_dw) * 4ull;
         ++ib_begin_gen;
-        if (!draining_dcc && mtlDev &&
+        if (ip_type == NINPIA_AMDGPU_HW_IP_GFX && !draining_dcc && mtlDev &&
             mtlDev->_pendingDccClearCount.load(std::memory_order_acquire) > 0u) {
             dcc_clear_open_start = dcc_clear_keep ? dcc_clear_keep.count : 0u;
             draining_dcc = true;
@@ -1421,7 +1482,8 @@ struct NinpiaExecCtx {
             }
             return 0;
         }
-        if (ip_type == NINPIA_AMDGPU_HW_IP_GFX) {
+        if (ip_type == NINPIA_AMDGPU_HW_IP_GFX ||
+            ip_type == NINPIA_AMDGPU_HW_IP_COMPUTE) {
             int prc = pm4_pad_ib_8dw(cb);
             if (prc != 0) return -prc;
         }
@@ -1504,16 +1566,21 @@ struct NinpiaExecCtx {
                                           : 0u;
             uint32_t max_chunks = avail_dw / 7u;
             if (max_chunks == 0u) {
-                int rc = pm4_emit_acquire_mem_gfx11(cb, GFX11_GCR_CNTL_COMPUTE_ALL);
-                if (rc != 0) return -rc;
+                int rc = 0;
+                if (!ninpia_hot_gl2_enabled()) {
+                    rc = pm4_emit_acquire_mem_gfx11(cb, GFX11_GCR_CNTL_COMPUTE_ALL);
+                    if (rc != 0) return -rc;
+                }
                 /* v71: Roll asynchronously to the next ring IB slot instead of stalling
                  * CPU on submit_and_wait() (strict FIFO order on the same GFX ring). */
                 rc = submit_async(NINPIA_AMDGPU_HW_IP_GFX, *cur_ib_va, cb, nullptr);
                 if (rc != 0) return rc;
                 rc = begin_ib_slot(cb, cur_ib_va);
                 if (rc != 0) return rc;
-                rc = pm4_emit_acquire_mem_gfx11(cb, GFX11_GCR_CNTL_COMPUTE_ALL);
-                if (rc != 0) return -rc;
+                if (!ninpia_hot_gl2_enabled()) {
+                    rc = pm4_emit_acquire_mem_gfx11(cb, GFX11_GCR_CNTL_COMPUTE_ALL);
+                    if (rc != 0) return -rc;
+                }
                 max_chunks = (cb->cap_dw - cb->len_dw - 24u) / 7u;
                 if (max_chunks == 0u) return ENOBUFS;
             }
@@ -1542,16 +1609,21 @@ struct NinpiaExecCtx {
                                           : 0u;
             uint32_t max_chunks = avail_dw / 7u;
             if (max_chunks == 0u) {
-                int rc = pm4_emit_acquire_mem_gfx11(cb, GFX11_GCR_CNTL_COMPUTE_ALL);
-                if (rc != 0) return -rc;
+                int rc = 0;
+                if (!ninpia_hot_gl2_enabled()) {
+                    rc = pm4_emit_acquire_mem_gfx11(cb, GFX11_GCR_CNTL_COMPUTE_ALL);
+                    if (rc != 0) return -rc;
+                }
                 /* v71: Roll asynchronously across IB slots instead of stalling CPU on
                  * submit_and_wait() during large multi-IB DMA fills. */
                 rc = submit_async(ip_type, *cur_ib_va, cb, nullptr);
                 if (rc != 0) return rc;
                 rc = begin_ib_slot(cb, cur_ib_va);
                 if (rc != 0) return rc;
-                rc = pm4_emit_acquire_mem_gfx11(cb, GFX11_GCR_CNTL_COMPUTE_ALL);
-                if (rc != 0) return -rc;
+                if (!ninpia_hot_gl2_enabled()) {
+                    rc = pm4_emit_acquire_mem_gfx11(cb, GFX11_GCR_CNTL_COMPUTE_ALL);
+                    if (rc != 0) return -rc;
+                }
                 max_chunks = (cb->cap_dw - cb->len_dw - reserve_tail) / 7u;
                 if (max_chunks == 0u) return ENOBUFS;
             }
@@ -1604,7 +1676,7 @@ struct NinpiaExecCtx {
 /* --------------------------------------------------------------------------
  * M12E: Zero-Alloc Value-Type Bindings, CoW Stage Snapshots, & Vector Batches
  * -------------------------------------------------------------------------- */
-static constexpr uint16_t kNinpiaInlineSmallMax = 256u;
+static constexpr uint16_t kNinpiaInlineSmallMax = 512u;
 
 enum NinpiaBufKind : uint8_t {
     NinpiaBufKindNone       = 0u,
@@ -1671,7 +1743,7 @@ struct NinpiaStageSnapshot {
     static constexpr uint32_t kSmallSamps = 2u;
     static constexpr uint32_t kSmallLods  = 2u;
     static constexpr uint32_t kSmallTgs   = 2u;
-    static constexpr uint32_t kSmallInl   = 128u;
+    static constexpr uint32_t kSmallInl   = 256u;
 
     uint32_t bufMask = 0u;
     uint64_t texMask[2] = { 0ull, 0ull };
@@ -2618,6 +2690,22 @@ struct NinpiaComputeDispatchRec {
     }
     return self;
 }
+- (void)ninpiaResetForReuse {
+    _dispatches.clear();
+    if (_dispatches.capacity() > 32u) {
+        std::vector<NinpiaComputeDispatchRec>().swap(_dispatches);
+        _dispatches.reserve(4u);
+    }
+    _expandedDispatches.clear();
+    if (_expandedDispatches.capacity() > 32u) {
+        std::vector<NinpiaComputeDispatchRec>().swap(_expandedDispatches);
+    }
+    [_usedResources removeAllObjects];
+    [_usedWriteShadowTextures removeAllObjects];
+    _dispatchType = MTLDispatchTypeSerial;
+    _hasIcbExec = NO;
+    _hasIOSurfTex = NO;
+}
 @end
 
 struct NinpiaFastDrawTag {};
@@ -2849,60 +2937,63 @@ typedef NS_ENUM(NSInteger, NinpiaBlitOpKind) {
     NinpiaBlitOpResolveCounters = 10,
 };
 
-@interface NinpiaBlitOp : NSObject {
-  @public
-    NinpiaBlitOpKind _kind;
-    NinpiaMTLBuffer *_srcBuf;
-    NinpiaMTLBuffer *_dstBuf;
-    NinpiaMTLTexture *_srcTex;
-    NinpiaMTLTexture *_dstTex;
-    NinpiaMTLIndirectCommandBuffer *_srcIcb;
-    NinpiaMTLIndirectCommandBuffer *_dstIcb;
-    NinpiaMTLCounterSampleBuffer *_counterBuf;
-    NSUInteger _counterIndex;
-    NSRange _counterRange;
-    BOOL _counterBarrier;
-    NSRange _icbRange;
-    NSUInteger _icbDstIndex;
-    NSUInteger _srcOffset;
-    NSUInteger _dstOffset;
-    NSUInteger _size;
-    NSUInteger _srcBPR;
-    NSUInteger _dstBPR;
-    NSUInteger _srcBPI;
-    NSUInteger _dstBPI;
-    NSUInteger _srcSlice;
-    NSUInteger _srcLevel;
-    NSUInteger _dstSlice;
-    NSUInteger _dstLevel;
-    NSUInteger _sliceCount;
-    NSUInteger _levelCount;
-    BOOL _isWholeMipCopy;
-    MTLOrigin _srcOrigin;
-    MTLOrigin _dstOrigin;
-    MTLSize _texSize;
-    MTLBlitOption _options;
-    uint32_t _fillPattern;
-    BOOL _fillIsPattern4;
-}
-@end
-
-@implementation NinpiaBlitOp
-@end
+struct NinpiaBlitOpRec {
+    NinpiaBlitOpKind _kind = NinpiaBlitOpCopyBufToBuf;
+    NinpiaMTLBuffer *_srcBuf = nil;
+    NinpiaMTLBuffer *_dstBuf = nil;
+    NinpiaMTLTexture *_srcTex = nil;
+    NinpiaMTLTexture *_dstTex = nil;
+    NinpiaMTLIndirectCommandBuffer *_srcIcb = nil;
+    NinpiaMTLIndirectCommandBuffer *_dstIcb = nil;
+    NinpiaMTLCounterSampleBuffer *_counterBuf = nil;
+    NSUInteger _counterIndex = 0u;
+    NSRange _counterRange{};
+    BOOL _counterBarrier = NO;
+    NSRange _icbRange{};
+    NSUInteger _icbDstIndex = 0u;
+    NSUInteger _srcOffset = 0u;
+    NSUInteger _dstOffset = 0u;
+    NSUInteger _size = 0u;
+    NSUInteger _srcBPR = 0u;
+    NSUInteger _dstBPR = 0u;
+    NSUInteger _srcBPI = 0u;
+    NSUInteger _dstBPI = 0u;
+    NSUInteger _srcSlice = 0u;
+    NSUInteger _srcLevel = 0u;
+    NSUInteger _dstSlice = 0u;
+    NSUInteger _dstLevel = 0u;
+    NSUInteger _sliceCount = 0u;
+    NSUInteger _levelCount = 0u;
+    BOOL _isWholeMipCopy = NO;
+    MTLOrigin _srcOrigin{};
+    MTLOrigin _dstOrigin{};
+    MTLSize _texSize{};
+    MTLBlitOption _options = MTLBlitOptionNone;
+    uint32_t _fillPattern = 0u;
+    BOOL _fillIsPattern4 = NO;
+};
 
 @interface NinpiaBlitBatch : NSObject {
   @public
-    NSMutableArray<NinpiaBlitOp *> *_ops;
+    std::vector<NinpiaBlitOpRec> _ops;
 }
+- (void)ninpiaResetForReuse;
 @end
 
 @implementation NinpiaBlitBatch
 - (instancetype)init {
     self = [super init];
     if (self) {
-        _ops = [NSMutableArray array];
+        _ops.reserve(4u);
     }
     return self;
+}
+- (void)ninpiaResetForReuse {
+    _ops.clear();
+    if (_ops.capacity() > 32u) {
+        std::vector<NinpiaBlitOpRec>().swap(_ops);
+        _ops.reserve(4u);
+    }
 }
 @end
 
@@ -4043,6 +4134,186 @@ static bool ninpia_ensure_blit_kernels(NinpiaMTLDevice *dev) {
     pthread_mutex_unlock(&dev->_lock);
     pthread_mutex_unlock(&gPhxBlitInitLock);
     return ok;
+}
+
+static NinpiaMTLRenderPipelineState *ninpia_ensure_htile_decompress_pso(NinpiaMTLDevice *dev,
+                                                                        uint32_t samples) {
+    if (!dev) return nil;
+    uint32_t idx = 0u;
+    switch (samples) {
+    case 1u: idx = 0u; break;
+    case 2u: idx = 1u; break;
+    case 4u: idx = 2u; break;
+    case 8u: idx = 3u; break;
+    default: return nil;
+    }
+    pthread_mutex_lock(&dev->_lock);
+    id cached = dev->_htileDecompressPso[idx];
+    pthread_mutex_unlock(&dev->_lock);
+    if (cached) {
+        return static_cast<NinpiaMTLRenderPipelineState *>(cached);
+    }
+
+    pthread_mutex_lock(&gPhxBlitInitLock);
+    pthread_mutex_lock(&dev->_lock);
+    cached = dev->_htileDecompressPso[idx];
+    id<MTLLibrary> lib = dev->_htileExpandLib;
+    pthread_mutex_unlock(&dev->_lock);
+    if (cached) {
+        pthread_mutex_unlock(&gPhxBlitInitLock);
+        return static_cast<NinpiaMTLRenderPipelineState *>(cached);
+    }
+
+    NSError *err = nil;
+    if (!lib) {
+        NSData *mtlb = [NSData dataWithBytesNoCopy:const_cast<uint8_t *>(kNinpiaHtileExpandMetallib)
+                                            length:sizeof(kNinpiaHtileExpandMetallib)
+                                      freeWhenDone:NO];
+        lib = [[NinpiaMTLLibrary alloc] initWithDevice:dev mtlbData:mtlb error:&err];
+        if (!lib) {
+            if (ninpia_diag_level() >= 1) {
+                ninpia_diag_log("htile expand metallib load failed: %s",
+                             err ? err.localizedDescription.UTF8String : "nil");
+            }
+            pthread_mutex_unlock(&gPhxBlitInitLock);
+            return nil;
+        }
+        pthread_mutex_lock(&dev->_lock);
+        dev->_htileExpandLib = lib;
+        pthread_mutex_unlock(&dev->_lock);
+    }
+
+    id<MTLFunction> vsFn = [lib newFunctionWithName:@"ninpia_htile_expand_vs"];
+    id<MTLFunction> fsFn = [lib newFunctionWithName:@"ninpia_htile_expand_fs"];
+    if (!vsFn || !fsFn) {
+        pthread_mutex_unlock(&gPhxBlitInitLock);
+        return nil;
+    }
+    MTLRenderPipelineDescriptor *rpd = [[MTLRenderPipelineDescriptor alloc] init];
+    rpd.vertexFunction = vsFn;
+    rpd.fragmentFunction = fsFn;
+    rpd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    rpd.rasterSampleCount = samples;
+    id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:rpd error:&err];
+    if (!pso) {
+        if (ninpia_diag_level() >= 1) {
+            ninpia_diag_log("htile expand PSO compile failed (samples=%u): %s",
+                         samples, err ? err.localizedDescription.UTF8String : "nil");
+        }
+        pthread_mutex_unlock(&gPhxBlitInitLock);
+        return nil;
+    }
+    pthread_mutex_lock(&dev->_lock);
+    dev->_htileDecompressPso[idx] = pso;
+    pthread_mutex_unlock(&dev->_lock);
+    pthread_mutex_unlock(&gPhxBlitInitLock);
+    return static_cast<NinpiaMTLRenderPipelineState *>(pso);
+}
+
+static int ninpia_emit_htile_decompress(NinpiaMTLDevice *dev,
+                                        NinpiaExecCtx &ctx,
+                                        NinpiaMTLTexture *tex,
+                                        NSString **outErr) {
+    if (!dev || !dev->_attrRingBo || !tex || !tex->_htileEnabled || tex->_htileVA == 0ull) {
+        return 0;
+    }
+    NinpiaMTLTexture *root = [tex ninpiaSyncRoot];
+    if (!root->_htileInitialized) {
+        return 0;
+    }
+    const uint32_t samples = tex->_sampleCount ? static_cast<uint32_t>(tex->_sampleCount) : 1u;
+    NinpiaMTLRenderPipelineState *pso = ninpia_ensure_htile_decompress_pso(dev, samples);
+    if (!pso || pso->_vsAlloc.gpu_va == 0ull || pso->_psAlloc.gpu_va == 0ull) {
+        if (outErr) *outErr = @"HTILE depth decompress PSO unavailable";
+        return EIO;
+    }
+    const uint32_t w = static_cast<uint32_t>(tex->_rootWidth ? tex->_rootWidth : tex->_width);
+    const uint32_t h = static_cast<uint32_t>(tex->_rootHeight ? tex->_rootHeight : tex->_height);
+
+    pm4_cmdbuf_t dcb{};
+    uint64_t dib_va = 0ull;
+    int rc = ctx.begin_ib_slot(&dcb, &dib_va);
+    if (rc != 0) return rc;
+
+    int erc = ctx.emit_leading_acquire_if_needed(&dcb, GFX11_GCR_CNTL_COMPUTE_ALL);
+    if (erc == 0) erc = pm4_emit_gfx11_preamble(&dcb);
+    if (erc == 0) erc = ctx.emit_gfx_attr_ring(&dcb, dev->_attrRingBo->gpu_va, kNinpiaAttrRingSize);
+    if (erc == 0) erc = pm4_emit_gfx11_viewport_scissor(&dcb, w, h, /*flip_y=*/true);
+    if (erc == 0) erc = pm4_emit_gfx11_msaa_state_ex(&dcb, samples, nullptr);
+    if (erc == 0) erc = pm4_emit_set_context_reg_1(&dcb, GFX11_REG_CB_COLOR_INFO(0u), 0u);
+    if (erc == 0) erc = pm4_emit_set_context_reg_1(&dcb, GFX11_REG_CB_TARGET_MASK, 0u);
+    if (erc == 0) erc = pm4_emit_set_context_reg_1(&dcb, GFX11_REG_CB_SHADER_MASK, 0u);
+
+    gfx11_depth_target_t dt{};
+    dt.z_va = tex->_zGpuVA;
+    dt.z_format = tex->_dsLayout.z_format;
+    dt.z_swizzle_mode = tex->_dsLayout.z_swizzle_mode;
+    if (tex->_dsLayout.s_format != 0u && tex->_sGpuVA != 0ull) {
+        dt.s_va = tex->_sGpuVA;
+        dt.s_format = tex->_dsLayout.s_format;
+        dt.s_swizzle_mode = tex->_dsLayout.s_swizzle_mode;
+        dt.s_read_only = true;
+    }
+    dt.width = w;
+    dt.height = h;
+    dt.num_samples = samples;
+    dt.htile_enabled = true;
+    dt.htile_decompress = true;
+    dt.htile_va = tex->_htileVA;
+    dt.clear_depth = root->_lastClearDepth;
+    if (erc == 0) erc = pm4_emit_gfx11_depth_target(&dcb, &dt);
+
+    gfx11_depth_stencil_state_t dsOff{};
+    if (erc == 0) erc = pm4_emit_gfx11_depth_stencil_state(&dcb, &dsOff);
+    if (erc == 0) erc = pm4_emit_set_context_reg_1(&dcb, GFX11_REG_PA_SU_SC_MODE_CNTL, 0u);
+    if (erc == 0) erc = pm4_emit_set_context_reg_1(&dcb, GFX11_REG_PA_CL_CLIP_CNTL, 0u);
+
+    const ninpia_compiled_vs_t *vs = &pso->_vs;
+    gfx11_ngg_state_t gs{};
+    gs.pgm_va = pso->_vsAlloc.gpu_va;
+    gs.pgm_rsrc1 = vs->rsrc1;
+    gs.pgm_rsrc2 = vs->rsrc2;
+    gs.pgm_rsrc3 = vs->rsrc3;
+    gs.pgm_rsrc4 = vs->rsrc4;
+    gs.max_vert_out = vs->vgt_gs_max_vert_out;
+    gs.ge_max_output_per_subgroup = vs->ge_max_output_per_subgroup;
+    gs.ge_ngg_subgrp_cntl = vs->ge_ngg_subgrp_cntl;
+    gs.ge_cntl = vs->ge_cntl;
+    gs.ge_pc_alloc = vs->ge_pc_alloc;
+    gs.pa_cl_vs_out_cntl = vs->pa_cl_vs_out_cntl;
+    gs.spi_vs_out_config = vs->spi_vs_out_config;
+    gs.spi_shader_pos_format = vs->spi_shader_pos_format;
+    gs.vgt_gs_out_prim_type = vs->vgt_gs_out_prim_type;
+    gs.wave32 = true;
+    gs.passthrough = (!vs->is_mesh && vs->ngg_passthrough);
+    gs.passthrough_no_msg = gs.passthrough;
+
+    gfx11_ps_state_t ps_st{};
+    ps_st.pgm_va = pso->_psAlloc.gpu_va;
+    ps_st.pgm_rsrc1 = pso->_ps.rsrc1;
+    ps_st.pgm_rsrc2 = pso->_ps.rsrc2;
+    ps_st.pgm_rsrc3 = pso->_ps.rsrc3;
+    ps_st.pgm_rsrc4 = pso->_ps.rsrc4;
+    ps_st.spi_ps_input_ena = pso->_ps.spi_ps_input_ena;
+    ps_st.spi_ps_input_addr = pso->_ps.spi_ps_input_addr;
+    ps_st.spi_ps_in_control = pso->_ps.spi_ps_in_control;
+    ps_st.spi_shader_z_format = pso->_ps.spi_shader_z_format;
+    ps_st.spi_shader_col_format = pso->_ps.spi_shader_col_format;
+    ps_st.cb_shader_mask = pso->_ps.cb_shader_mask;
+    ps_st.db_shader_control = pso->_ps.db_shader_control;
+    ps_st.pa_sc_aa_config = gfx11_pa_sc_aa_config_for_samples_ex(samples, nullptr);
+
+    if (erc == 0) erc = pm4_emit_gfx11_ngg_state(&dcb, &gs);
+    if (erc == 0) erc = pm4_emit_gfx11_ps_state(&dcb, &ps_st);
+    if (erc == 0) erc = pm4_emit_gfx11_draw_index_auto(&dcb, GFX11_PRIM_TRILIST, 3u, 1u);
+    if (erc == 0) erc = ctx.emit_gfx_flush_cb_db(&dcb);
+    if (erc != 0) {
+        ctx.abandon_ib_slot(dib_va);
+        if (outErr) *outErr = [NSString stringWithFormat:@"HTILE decompress PM4 build failed (%d)", erc];
+        return -erc;
+    }
+    snprintf(ctx.cur_ib_tag, sizeof(ctx.cur_ib_tag), "htile_decomp %ux%ux%u", w, h, samples);
+    return ctx.submit_async(NINPIA_AMDGPU_HW_IP_GFX, dib_va, &dcb, nullptr);
 }
 
 static bool ninpia_format_is_uint(MTLPixelFormat fmt) {
@@ -5472,7 +5743,7 @@ int ninpia_tiled_texture_transfer_ex(NinpiaMTLDevice *dev,
             uint64_t ib_va = 0u;
             rc = ctx.begin_ib_slot(&cb, &ib_va);
             if (rc == 0) {
-                int erc = pm4_emit_acquire_mem_gfx11(&cb, GFX11_GCR_CNTL_COMPUTE_ALL);
+                int erc = ctx.emit_leading_acquire_if_needed(&cb, GFX11_GCR_CNTL_COMPUTE_ALL);
                 if (erc != 0) rc = -erc;
             }
             if (rc == 0) {
@@ -5670,6 +5941,9 @@ struct NinpiaPendingCbItem {
     if (self) {
         _device = device;
         _maxCommandBufferCount = 64u;
+        _metaLock = OS_UNFAIR_LOCK_INIT;
+        _residencySetCount.store(0u, std::memory_order_relaxed);
+        _hasCompletionQueue.store(false, std::memory_order_relaxed);
         _pendingWaitCount.store(0u, std::memory_order_relaxed);
         _pendingCount.store(0u, std::memory_order_relaxed);
         _lastGpuSubmitNs.store(0ull, std::memory_order_relaxed);
@@ -5695,7 +5969,10 @@ struct NinpiaPendingCbItem {
         if (pthread_mutex_init(&_poolLock, nullptr) == 0) {
             _poolLockInit = true;
             _renderBatchPool = [NSMutableArray arrayWithCapacity:64u];
+            _computeBatchPool = [NSMutableArray arrayWithCapacity:64u];
+            _blitBatchPool = [NSMutableArray arrayWithCapacity:64u];
             _encStatePoolCount = 0u;
+            _stageBuilderPoolCount = 0u;
         }
         if (pthread_mutex_init(&_pendingLock, nullptr) == 0) {
             _pendingLockInit = true;
@@ -5737,11 +6014,20 @@ struct NinpiaPendingCbItem {
         pthread_mutex_lock(&_poolLock);
         [_renderBatchPool removeAllObjects];
         _renderBatchPool = nil;
+        [_computeBatchPool removeAllObjects];
+        _computeBatchPool = nil;
+        [_blitBatchPool removeAllObjects];
+        _blitBatchPool = nil;
         for (uint32_t i = 0u; i < _encStatePoolCount; ++i) {
             delete _encStatePool[i];
             _encStatePool[i] = nullptr;
         }
         _encStatePoolCount = 0u;
+        for (uint32_t i = 0u; i < _stageBuilderPoolCount; ++i) {
+            delete static_cast<NinpiaStageBuilder *>(_stageBuilderPool[i]);
+            _stageBuilderPool[i] = nullptr;
+        }
+        _stageBuilderPoolCount = 0u;
         pthread_mutex_unlock(&_poolLock);
         pthread_mutex_destroy(&_poolLock);
         _poolLockInit = false;
@@ -5825,6 +6111,39 @@ struct NinpiaPendingCbItem {
     delete state;
 }
 
+- (void *)ninpiaBorrowStageBuilder {
+    if (_poolLockInit) {
+        void *sb = nullptr;
+        pthread_mutex_lock(&_poolLock);
+        if (_stageBuilderPoolCount > 0u) {
+            sb = _stageBuilderPool[--_stageBuilderPoolCount];
+            _stageBuilderPool[_stageBuilderPoolCount] = nullptr;
+        }
+        pthread_mutex_unlock(&_poolLock);
+        if (sb) {
+            return sb;
+        }
+    }
+    return new NinpiaStageBuilder();
+}
+
+- (void)ninpiaRecycleStageBuilder:(void *)sb {
+    if (!sb) return;
+    auto *b = static_cast<NinpiaStageBuilder *>(sb);
+    b->reset();
+    if (_poolLockInit) {
+        bool stored = false;
+        pthread_mutex_lock(&_poolLock);
+        if (_stageBuilderPoolCount < 16u) {
+            _stageBuilderPool[_stageBuilderPoolCount++] = b;
+            stored = true;
+        }
+        pthread_mutex_unlock(&_poolLock);
+        if (stored) return;
+    }
+    delete b;
+}
+
 - (id)ninpiaBorrowRenderBatch {
     static const bool sBatchPoolOn = []() {
         const char *e = getenv("NINPIA_NO_BATCH_POOL");
@@ -5845,24 +6164,79 @@ struct NinpiaPendingCbItem {
     return [[NinpiaRenderBatch alloc] init];
 }
 
+- (id)ninpiaBorrowComputeBatch {
+    static const bool sBatchPoolOn = []() {
+        const char *e = getenv("NINPIA_NO_BATCH_POOL");
+        return !(e && e[0] == '1' && e[1] == '\0');
+    }();
+    if (sBatchPoolOn && _poolLockInit) {
+        NinpiaComputeBatch *b = nil;
+        pthread_mutex_lock(&_poolLock);
+        if (_computeBatchPool.count > 0u) {
+            b = static_cast<NinpiaComputeBatch *>(_computeBatchPool.lastObject);
+            [_computeBatchPool removeLastObject];
+        }
+        pthread_mutex_unlock(&_poolLock);
+        if (b) {
+            return b;
+        }
+    }
+    return [[NinpiaComputeBatch alloc] init];
+}
+
+- (id)ninpiaBorrowBlitBatch {
+    static const bool sBatchPoolOn = []() {
+        const char *e = getenv("NINPIA_NO_BATCH_POOL");
+        return !(e && e[0] == '1' && e[1] == '\0');
+    }();
+    if (sBatchPoolOn && _poolLockInit) {
+        NinpiaBlitBatch *b = nil;
+        pthread_mutex_lock(&_poolLock);
+        if (_blitBatchPool.count > 0u) {
+            b = static_cast<NinpiaBlitBatch *>(_blitBatchPool.lastObject);
+            [_blitBatchPool removeLastObject];
+        }
+        pthread_mutex_unlock(&_poolLock);
+        if (b) {
+            return b;
+        }
+    }
+    return [[NinpiaBlitBatch alloc] init];
+}
+
 - (void)ninpiaRecycleRenderBatches:(NSArray *)batches {
     static const bool sBatchPoolOn = []() {
         const char *e = getenv("NINPIA_NO_BATCH_POOL");
         return !(e && e[0] == '1' && e[1] == '\0');
     }();
     if (!sBatchPoolOn || !_poolLockInit || batches.count == 0u) return;
-    static constexpr NSUInteger kMaxPooledRenderBatches = 64u;
+    static constexpr NSUInteger kMaxPooledBatches = 64u;
     for (id obj in batches) {
-        if (![obj isKindOfClass:[NinpiaRenderBatch class]]) continue;
-        NinpiaRenderBatch *rb = static_cast<NinpiaRenderBatch *>(obj);
-        /* Always release every strong Metal resource reference deterministically
-         * BEFORE returning shell to pool (so waitUntilCompleted observes 100% reclaim). */
-        [rb ninpiaResetForReuse];
-        pthread_mutex_lock(&_poolLock);
-        if (_renderBatchPool && _renderBatchPool.count < kMaxPooledRenderBatches) {
-            [_renderBatchPool addObject:rb];
+        if ([obj isKindOfClass:[NinpiaRenderBatch class]]) {
+            NinpiaRenderBatch *rb = static_cast<NinpiaRenderBatch *>(obj);
+            [rb ninpiaResetForReuse];
+            pthread_mutex_lock(&_poolLock);
+            if (_renderBatchPool && _renderBatchPool.count < kMaxPooledBatches) {
+                [_renderBatchPool addObject:rb];
+            }
+            pthread_mutex_unlock(&_poolLock);
+        } else if ([obj isKindOfClass:[NinpiaComputeBatch class]]) {
+            NinpiaComputeBatch *cb = static_cast<NinpiaComputeBatch *>(obj);
+            [cb ninpiaResetForReuse];
+            pthread_mutex_lock(&_poolLock);
+            if (_computeBatchPool && _computeBatchPool.count < kMaxPooledBatches) {
+                [_computeBatchPool addObject:cb];
+            }
+            pthread_mutex_unlock(&_poolLock);
+        } else if ([obj isKindOfClass:[NinpiaBlitBatch class]]) {
+            NinpiaBlitBatch *bb = static_cast<NinpiaBlitBatch *>(obj);
+            [bb ninpiaResetForReuse];
+            pthread_mutex_lock(&_poolLock);
+            if (_blitBatchPool && _blitBatchPool.count < kMaxPooledBatches) {
+                [_blitBatchPool addObject:bb];
+            }
+            pthread_mutex_unlock(&_poolLock);
         }
-        pthread_mutex_unlock(&_poolLock);
     }
 }
 
@@ -5882,15 +6256,17 @@ struct NinpiaPendingCbItem {
 }
 
 - (NSString *)label {
-    @synchronized(self) {
-        return _label;
-    }
+    os_unfair_lock_lock(&_metaLock);
+    NSString *lbl = _label;
+    os_unfair_lock_unlock(&_metaLock);
+    return lbl;
 }
 
 - (void)setLabel:(NSString *)label {
-    @synchronized(self) {
-        _label = [label copy];
-    }
+    NSString *cp = [label copy];
+    os_unfair_lock_lock(&_metaLock);
+    _label = cp;
+    os_unfair_lock_unlock(&_metaLock);
 }
 
 - (id<MTLCommandBuffer>)commandBuffer {
@@ -5921,52 +6297,68 @@ struct NinpiaPendingCbItem {
 }
 - (void)setSubmissionQueue:(dispatch_queue_t)q { (void)q; }
 - (dispatch_queue_t)completionQueue {
-    @synchronized(self) {
-        return _completionQueue;
+    if (!_hasCompletionQueue.load(std::memory_order_acquire)) {
+        return nil;
     }
+    os_unfair_lock_lock(&_metaLock);
+    dispatch_queue_t q = _completionQueue;
+    os_unfair_lock_unlock(&_metaLock);
+    return q;
 }
 - (void)setCompletionQueue:(dispatch_queue_t)q {
-    @synchronized(self) {
-        _completionQueue = q;
-    }
+    os_unfair_lock_lock(&_metaLock);
+    _completionQueue = q;
+    _hasCompletionQueue.store(q != nil, std::memory_order_release);
+    os_unfair_lock_unlock(&_metaLock);
 }
 - (NSUInteger)maxCommandBufferCount { return _maxCommandBufferCount ? _maxCommandBufferCount : 64u; }
 - (void)addResidencySet:(id<MTLResidencySet>)r {
     if (![r isKindOfClass:[NinpiaMTLResidencySet class]]) return;
-    @synchronized(self) {
-        if (!_residencySets) _residencySets = [NSMutableSet set];
-        [_residencySets addObject:static_cast<NinpiaMTLResidencySet *>(r)];
-    }
+    os_unfair_lock_lock(&_metaLock);
+    if (!_residencySets) _residencySets = [NSMutableSet set];
+    [_residencySets addObject:static_cast<NinpiaMTLResidencySet *>(r)];
+    _residencySetCount.store(static_cast<uint32_t>(_residencySets.count), std::memory_order_release);
+    os_unfair_lock_unlock(&_metaLock);
 }
 - (void)addResidencySets:(const id<MTLResidencySet> __unsafe_unretained [])r count:(NSUInteger)n {
     if (!r || n == 0u) return;
-    @synchronized(self) {
-        if (!_residencySets) _residencySets = [NSMutableSet set];
-        for (NSUInteger i = 0u; i < n; ++i) {
-            if ([r[i] isKindOfClass:[NinpiaMTLResidencySet class]]) {
-                [_residencySets addObject:static_cast<NinpiaMTLResidencySet *>(r[i])];
-            }
+    os_unfair_lock_lock(&_metaLock);
+    if (!_residencySets) _residencySets = [NSMutableSet set];
+    for (NSUInteger i = 0u; i < n; ++i) {
+        if ([r[i] isKindOfClass:[NinpiaMTLResidencySet class]]) {
+            [_residencySets addObject:static_cast<NinpiaMTLResidencySet *>(r[i])];
         }
     }
+    _residencySetCount.store(static_cast<uint32_t>(_residencySets.count), std::memory_order_release);
+    os_unfair_lock_unlock(&_metaLock);
 }
 - (void)removeResidencySet:(id<MTLResidencySet>)r {
     if (!r) return;
-    @synchronized(self) {
-        [_residencySets removeObject:static_cast<NinpiaMTLResidencySet *>(r)];
-    }
+    os_unfair_lock_lock(&_metaLock);
+    [_residencySets removeObject:static_cast<NinpiaMTLResidencySet *>(r)];
+    _residencySetCount.store(static_cast<uint32_t>(_residencySets ? _residencySets.count : 0u),
+                             std::memory_order_release);
+    os_unfair_lock_unlock(&_metaLock);
 }
 - (void)removeResidencySets:(const id<MTLResidencySet> __unsafe_unretained [])r count:(NSUInteger)n {
     if (!r || n == 0u) return;
-    @synchronized(self) {
-        for (NSUInteger i = 0u; i < n; ++i) {
-            if (r[i]) [_residencySets removeObject:static_cast<NinpiaMTLResidencySet *>(r[i])];
-        }
+    os_unfair_lock_lock(&_metaLock);
+    for (NSUInteger i = 0u; i < n; ++i) {
+        if (r[i]) [_residencySets removeObject:static_cast<NinpiaMTLResidencySet *>(r[i])];
     }
+    _residencySetCount.store(static_cast<uint32_t>(_residencySets ? _residencySets.count : 0u),
+                             std::memory_order_release);
+    os_unfair_lock_unlock(&_metaLock);
 }
 - (NSArray<NinpiaMTLResidencySet *> *)ninpiaResidencySetsSnapshot {
-    @synchronized(self) {
-        return (_residencySets && _residencySets.count > 0u) ? [_residencySets allObjects] : nil;
+    if (_residencySetCount.load(std::memory_order_acquire) == 0u) {
+        return nil;
     }
+    os_unfair_lock_lock(&_metaLock);
+    NSArray<NinpiaMTLResidencySet *> *snap =
+        (_residencySets && _residencySets.count > 0u) ? [_residencySets allObjects] : nil;
+    os_unfair_lock_unlock(&_metaLock);
+    return snap;
 }
 - (void)setSkipRender:(BOOL)v { (void)v; }
 - (BOOL)skipRender { return NO; }
@@ -5986,14 +6378,15 @@ struct NinpiaPendingCbItem {
     }
 }
 - (int)backgroundTrackingPID {
-    @synchronized(self) {
-        return _backgroundTrackingPID;
-    }
+    os_unfair_lock_lock(&_metaLock);
+    const int pid = _backgroundTrackingPID;
+    os_unfair_lock_unlock(&_metaLock);
+    return pid;
 }
 - (void)setBackgroundTrackingPID:(int)pid {
-    @synchronized(self) {
-        _backgroundTrackingPID = pid;
-    }
+    os_unfair_lock_lock(&_metaLock);
+    _backgroundTrackingPID = pid;
+    os_unfair_lock_unlock(&_metaLock);
 }
 - (NSUInteger)qosLevel { return 2u; }
 - (BOOL)commitsWithQoS { return NO; }
@@ -6951,7 +7344,7 @@ static int ninpia_prepare_patch_draws(NinpiaMTLDevice *dev,
             }
             rc = ctx.begin_ib_slot(&tcb, &tib_va);
             if (rc != 0) return rc;
-            int aerc = pm4_emit_acquire_mem_gfx11(&tcb, GFX11_GCR_CNTL_COMPUTE_ALL);
+            int aerc = ctx.emit_leading_acquire_if_needed(&tcb, GFX11_GCR_CNTL_COMPUTE_ALL);
             if (aerc != 0) return -aerc;
             tcb_open = true;
         }
@@ -7311,7 +7704,7 @@ static int ninpia_prepare_mesh_draws(NinpiaMTLDevice *dev,
         uint64_t oib_va = 0u;
         rc = ctx.begin_ib_slot(&ocb, &oib_va);
         if (rc != 0) return rc;
-        int erc = pm4_emit_acquire_mem_gfx11(&ocb, GFX11_GCR_CNTL_COMPUTE_ALL);
+        int erc = ctx.emit_leading_acquire_if_needed(&ocb, GFX11_GCR_CNTL_COMPUTE_ALL);
         gfx11_compute_state_t cst{};
         cst.pgm_va = objVa;
         cst.pgm_rsrc1 = objSh->rsrc1;
@@ -7389,12 +7782,84 @@ static int ninpia_prepare_mesh_draws(NinpiaMTLDevice *dev,
 }
 
 /* --------------------------------------------------------------------------
+ * Hardware Async Compute (Comp0 / MEC) eligibility helper
+ * Opt-in via NINPIA_ASYNC_COMPUTE=1 (default OFF: universal Gfx0 already runs
+ * compute across all 12 CUs with zero cross-queue/IOSurface/MEC ordering risk).
+ * -------------------------------------------------------------------------- */
+static bool ninpia_async_compute_enabled(NinpiaMTLDevice *dev) {
+    static const bool sOptIn = []() {
+        const char *dis = getenv("NINPIA_NO_ASYNC_COMPUTE");
+        if (dis && dis[0] == '1' && dis[1] == '\0') return false;
+        const char *en = getenv("NINPIA_ASYNC_COMPUTE");
+        return (en && en[0] == '1' && en[1] == '\0');
+    }();
+    if (!sOptIn || !dev || !dev->_dev || ninpia_is_windowserver()) {
+        return false;
+    }
+    if (dev->_compQueueDisabled.load(std::memory_order_acquire)) {
+        return false;
+    }
+    const struct phxn_info *inf = ninpia_dev_info(dev->_dev);
+    return (inf != nullptr && ((inf->flags & NINPIAN_INFO_COMP_READY) != 0u));
+}
+
+static bool ninpia_batches_can_use_comp0(NinpiaMTLDevice *dev,
+                                         NSArray *batches,
+                                         NSRange range,
+                                         NSMutableSet<NinpiaMTLTexture *> *dirtyShadowOuts) {
+    if (!ninpia_async_compute_enabled(dev) || !batches || range.length == 0u) {
+        return false;
+    }
+    if (dirtyShadowOuts && dirtyShadowOuts.count > 0u) {
+        return false;
+    }
+    /* MEC does not accept PKT3_SET_UCONFIG_REG (TA_CS_BC_BASE_ADDR). */
+    if (dev->_borderColorBaseVa.load(std::memory_order_acquire) != 0ull) {
+        return false;
+    }
+    const NSUInteger endBi = range.location + range.length;
+    bool hasAnyDispatch = false;
+    for (NSUInteger i = range.location; i < endBi; ++i) {
+        id b = batches[i];
+        if (![b isKindOfClass:[NinpiaComputeBatch class]]) {
+            return false;
+        }
+        NinpiaComputeBatch *cb = static_cast<NinpiaComputeBatch *>(b);
+        if (cb->_hasIcbExec || cb->_usedResources.count > 0u ||
+            cb->_usedWriteShadowTextures.count > 0u) {
+            return false;
+        }
+        for (const NinpiaComputeDispatchRec &d : cb->_dispatches) {
+            if (d.isCounterSample || d.isIcbExec || d.isIndirect) {
+                return false;
+            }
+            if (d.state) {
+                if (d.state->hasShadowTex) {
+                    return false;
+                }
+                const NinpiaTexEntry *texs = d.state->texData();
+                const uint32_t nt = d.state->numTexs();
+                for (uint32_t ti = 0u; ti < nt; ++ti) {
+                    NinpiaMTLTexture *t = texs[ti].tex;
+                    if (t && (t->_iosurface != nullptr || t->_iosurfaceShadow)) {
+                        return false;
+                    }
+                }
+            }
+            hasAnyDispatch = true;
+        }
+    }
+    return hasAnyDispatch;
+}
+
+/* --------------------------------------------------------------------------
  * Batch executors (called inside commit under _device->_gpuSubmitLock)
  * -------------------------------------------------------------------------- */
 - (int)ninpiaExecComputeBatches:(NSArray *)batches
                        range:(NSRange)range
                          ctx:(NinpiaExecCtx &)ctx
              dirtyShadowOuts:(NSMutableSet<NinpiaMTLTexture *> *__strong &)dirtyShadowOuts
+             useAsyncCompute:(BOOL)useAsyncCompute
                       errMsg:(NSString **)outErr {
     pm4_cmdbuf_t cb{};
     uint64_t ib_va = 0u;
@@ -7438,7 +7903,12 @@ static int ninpia_prepare_mesh_draws(NinpiaMTLDevice *dev,
     NSMutableSet<NSValue *> *batchSyncedKeys = nil;
     NSMutableArray<NinpiaMTLTexture *> *batchSyncedPending = nil;
 
-    const uint32_t computeIp = NINPIA_AMDGPU_HW_IP_GFX;
+    const bool isAsyncComp = useAsyncCompute ? true : false;
+    const uint32_t computeIp = isAsyncComp ? NINPIA_AMDGPU_HW_IP_COMPUTE : NINPIA_AMDGPU_HW_IP_GFX;
+    ninpia_bo_t *&devScratchBo = isAsyncComp ? self->_device->_asyncComputeScratchBo
+                                             : self->_device->_computeScratchBo;
+    uint32_t &devScratchWaveBytes = isAsyncComp ? self->_device->_asyncComputeScratchWaveBytes
+                                                : self->_device->_computeScratchWaveBytes;
 
     auto flush_compute_ib = [&](bool sync) -> int {
         if (!ib_open) {
@@ -7452,7 +7922,11 @@ static int ninpia_prepare_mesh_draws(NinpiaMTLDevice *dev,
             if (cb.err == 0) {
                 int erc = pm4_emit_cs_partial_flush(&cb);
                 if (erc == 0) {
-                    erc = pm4_emit_acquire_mem_gfx11(&cb, GFX11_GCR_CNTL_COMPUTE_ALL);
+                    const uint32_t tailGcr =
+                        (!sync && ninpia_hot_gl2_enabled())
+                            ? GFX11_GCR_CNTL_COMPUTE_L1_ONLY
+                            : GFX11_GCR_CNTL_COMPUTE_ALL;
+                    erc = pm4_emit_acquire_mem_gfx11(&cb, tailGcr);
                 }
                 if (erc != 0) {
                     frc = -erc;
@@ -7591,7 +8065,7 @@ static int ninpia_prepare_mesh_draws(NinpiaMTLDevice *dev,
                         if (frc != 0) return frc;
                         int brc = ctx.begin_ib_slot(&cb, &ib_va);
                         if (brc != 0) return brc;
-                        int lerc = pm4_emit_acquire_mem_gfx11(&cb, GFX11_GCR_CNTL_COMPUTE_ALL);
+                        int lerc = ctx.emit_leading_acquire_if_needed(&cb, GFX11_GCR_CNTL_COMPUTE_ALL);
                         if (lerc != 0) return -lerc;
                         const uint64_t bcVa = [self->_device ninpiaBorderColorBaseVA];
                         if (bcVa != 0ull) {
@@ -7840,19 +8314,13 @@ static int ninpia_prepare_mesh_draws(NinpiaMTLDevice *dev,
                     const uint32_t ti = texs[k].slot;
                     NinpiaMTLTexture *t = texs[k].tex;
                     if (!t) continue;
-                    bool found = false;
-                    uint32_t acc = 0u;
-                    for (uint32_t bi = 0u; bi < sh->num_bindings && bi < NINPIA_MAX_SHADER_BINDINGS; ++bi) {
-                        if (sh->bindings[bi].kind == NINPIA_BIND_TEXTURE &&
-                            sh->bindings[bi].metal_index == ti) {
-                            found = true;
-                            acc |= sh->bindings[bi].access_flags;
-                        }
-                    }
-                    const bool isRead = !found || (acc == 0u) || ((acc & 1u) != 0u);
+                    const bool found = (ti < 128u) &&
+                        (((sh->tex_found_mask[ti >> 6] >> (ti & 63u)) & 1ull) != 0ull);
+                    const bool isRead = !found ||
+                        (((sh->tex_read_mask[ti >> 6] >> (ti & 63u)) & 1ull) != 0ull);
                     const bool isWrite = !found
                         ? (((t->_usage & MTLTextureUsageShaderWrite) != 0u) || (t->_usage == MTLTextureUsageUnknown))
-                        : ((acc & 2u) != 0u);
+                        : (((sh->tex_write_mask[ti >> 6] >> (ti & 63u)) & 1ull) != 0ull);
                     if (isRead) ninpia_texmask128_set(texReadBits, ti, true);
                     if (isWrite) ninpia_tex_mask_set(texWriteMask, ti);
                     if (snap->hasShadowTex) {
@@ -7943,7 +8411,7 @@ static int ninpia_prepare_mesh_draws(NinpiaMTLDevice *dev,
                         if (frc != 0) return frc;
                         int brc = ctx.begin_ib_slot(&cb, &ib_va);
                         if (brc != 0) return brc;
-                        int lerc = pm4_emit_acquire_mem_gfx11(&cb, GFX11_GCR_CNTL_COMPUTE_ALL);
+                        int lerc = ctx.emit_leading_acquire_if_needed(&cb, GFX11_GCR_CNTL_COMPUTE_ALL);
                         if (lerc != 0) return -lerc;
                         const uint64_t bcVa = [self->_device ninpiaBorderColorBaseVA];
                         if (bcVa != 0ull) {
@@ -7960,7 +8428,8 @@ static int ninpia_prepare_mesh_draws(NinpiaMTLDevice *dev,
                     }
                     int xrc = ninpia_emit_shadow_iosurface_xfer(
                         ctx, &cb, t, /*isUpload=*/true,
-                        GFX11_GCR_CNTL_COMPUTE_ALL, /*bst=*/nullptr);
+                        ninpia_hot_gl2_enabled() ? GFX11_GCR_CNTL_COMPUTE_L1_ONLY : GFX11_GCR_CNTL_COMPUTE_ALL,
+                        /*bst=*/nullptr);
                     if (xrc == 0) {
                         NinpiaIOSurfaceBacking *bk = [t ninpiaSyncBacking];
                         NSValue *key = [NSValue valueWithPointer:bk ? (__bridge const void *)bk
@@ -8000,7 +8469,8 @@ static int ninpia_prepare_mesh_draws(NinpiaMTLDevice *dev,
                 }
             }
 
-            /* Allocate or grow per-device GFX11 compute scratch BO (protected by _gpuSubmitLock). */
+            /* Allocate or grow per-device GFX11 compute scratch BO (protected by _gpuSubmitLock;
+             * dedicated _asyncComputeScratchBo on Comp0 prevents overlap races with Gfx0). */
             if (sh->scratch_bytes_per_wave > 0u) {
                 const uint32_t needWaveBytes = (sh->scratch_bytes_per_wave + 255u) & ~255u;
                 if (needWaveBytes > NINPIA_MAX_SCRATCH_BYTES_PER_WAVE) {
@@ -8011,16 +8481,16 @@ static int ninpia_prepare_mesh_draws(NinpiaMTLDevice *dev,
                     }
                     return ENOTSUP;
                 }
-                if (!self->_device->_computeScratchBo ||
-                    needWaveBytes > self->_device->_computeScratchWaveBytes) {
+                if (!devScratchBo ||
+                    needWaveBytes > devScratchWaveBytes) {
                     int frc = flush_compute_ib(/*sync=*/true);
                     if (frc != 0) return frc;
-                    if (self->_device->_computeScratchBo) {
+                    if (devScratchBo) {
                         int drc = ctx.drain_all_slots();
                         if (drc != 0) {
-                            [self->_device ninpiaQuarantineBo:self->_device->_computeScratchBo];
-                            self->_device->_computeScratchBo = nullptr;
-                            self->_device->_computeScratchWaveBytes = 0u;
+                            [self->_device ninpiaQuarantineBo:devScratchBo];
+                            devScratchBo = nullptr;
+                            devScratchWaveBytes = 0u;
                             if (outErr) {
                                 *outErr = [NSString stringWithFormat:
                                     @"failed draining in-flight slots before scratch resize (%d)", drc];
@@ -8051,11 +8521,11 @@ static int ninpia_prepare_mesh_draws(NinpiaMTLDevice *dev,
                         }
                         return src ? src : ENOMEM;
                     }
-                    if (self->_device->_computeScratchBo) {
-                        ninpia_bo_free(self->_device->_dev, self->_device->_computeScratchBo);
+                    if (devScratchBo) {
+                        ninpia_bo_free(self->_device->_dev, devScratchBo);
                     }
-                    self->_device->_computeScratchBo = newScratch;
-                    self->_device->_computeScratchWaveBytes = needWaveBytes;
+                    devScratchBo = newScratch;
+                    devScratchWaveBytes = needWaveBytes;
                 }
             }
 
@@ -8071,22 +8541,24 @@ static int ninpia_prepare_mesh_draws(NinpiaMTLDevice *dev,
                 ib_dispatches >= 512u || (ib_dispatches > 0u && ib_wgs >= 4194304ull)) {
                 int frc = flush_compute_ib(/*sync=*/false);
                 if (frc != 0) return frc;
-                int brc = ctx.begin_ib_slot(&cb, &ib_va);
+                int brc = ctx.begin_ib_slot(&cb, &ib_va, computeIp);
                 if (brc != 0) {
                     if (outErr) *outErr = @"IB slot allocation failed for compute";
                     return brc;
                 }
-                int lerc = pm4_emit_acquire_mem_gfx11(&cb, GFX11_GCR_CNTL_COMPUTE_ALL);
+                int lerc = ctx.emit_leading_acquire_if_needed(&cb, GFX11_GCR_CNTL_COMPUTE_ALL);
                 if (lerc != 0) {
                     if (outErr) *outErr = [NSString stringWithFormat:@"compute leading ACQUIRE_MEM failed (%d)", lerc];
                     return -lerc;
                 }
-                const uint64_t bcVa = [self->_device ninpiaBorderColorBaseVA];
-                if (bcVa != 0ull) {
-                    int bcrc = pm4_emit_compute_border_color_base(&cb, bcVa);
-                    if (bcrc != 0) {
-                        if (outErr) *outErr = [NSString stringWithFormat:@"compute border color base failed (%d)", bcrc];
-                        return -bcrc;
+                if (!isAsyncComp) {
+                    const uint64_t bcVa = [self->_device ninpiaBorderColorBaseVA];
+                    if (bcVa != 0ull) {
+                        int bcrc = pm4_emit_compute_border_color_base(&cb, bcVa);
+                        if (bcrc != 0) {
+                            if (outErr) *outErr = [NSString stringWithFormat:@"compute border color base failed (%d)", bcrc];
+                            return -bcrc;
+                        }
                     }
                 }
                 ib_open = true;
@@ -8229,10 +8701,10 @@ static int ninpia_prepare_mesh_draws(NinpiaMTLDevice *dev,
                 cst.num_user_data = 5u;
             }
             if (sh->scratch_bytes_per_wave > 0u) {
-                cst.scratch_va = self->_device->_computeScratchBo->gpu_va;
+                cst.scratch_va = devScratchBo->gpu_va;
                 cst.tmpring_size =
                     GFX11_TMPRING_WAVES(kNinpiaPhoenixScratchWaves) |
-                    GFX11_TMPRING_WAVESIZE(self->_device->_computeScratchWaveBytes >> 8u);
+                    GFX11_TMPRING_WAVESIZE(devScratchWaveBytes >> 8u);
             }
 
             uint32_t initiator = GFX11_TEST_KERNEL_DISPATCH_INITIATOR;
@@ -8254,11 +8726,13 @@ static int ninpia_prepare_mesh_draws(NinpiaMTLDevice *dev,
                  * independent dispatches overlap across CUs until an explicit memoryBarrier. */
                 erc = pm4_emit_cs_partial_flush(&cb);
                 if (erc == 0) {
-                    erc = pm4_emit_acquire_mem_gfx11(
-                        &cb,
-                        (cmd.barrierBeforeDispatch || cmd.isIndirect)
+                    const uint32_t barGcr =
+                        cmd.isIndirect
                             ? GFX11_GCR_CNTL_COMPUTE_ALL
-                            : GFX11_GCR_CNTL_COMPUTE_L1_ONLY);
+                            : ((cmd.barrierBeforeDispatch && !ninpia_hot_gl2_enabled())
+                                   ? GFX11_GCR_CNTL_COMPUTE_ALL
+                                   : GFX11_GCR_CNTL_COMPUTE_L1_ONLY);
+                    erc = pm4_emit_acquire_mem_gfx11(&cb, barGcr);
                 }
             }
             const bool same_state =
@@ -8443,6 +8917,7 @@ struct NinpiaRenderIbState {
     bool preamble_emitted = false;
     bool ever_drew_in_ib = false;
     bool ever_cleared_in_ib = false;
+    bool gl2_dirty = false;
     bool uav_dirty = false;
     NinpiaBlitIbState blit_state{};
     uint32_t ib_pass_count = 0u;
@@ -8499,6 +8974,7 @@ struct NinpiaRenderIbState {
         preamble_emitted = false;
         ever_drew_in_ib = false;
         ever_cleared_in_ib = false;
+        gl2_dirty = false;
         blit_state.reset();
         has_fb_dims = false;
         cur_rt_w = 0u;
@@ -8814,14 +9290,8 @@ struct NinpiaRenderIbState {
         /* v77: Skip redundant leading ACQUIRE_MEM(0xC3B1) on IB 0 of a GFX submission
          * because NinpiaKMD Build 73+ (debug.ninpia_gfx_acquire=7) already emits
          * ACQUIRE_MEM(0xC3B1) + PFP_SYNC_ME immediately before IB 0 on the kernel ring. */
-        static const bool sForceLeadingAcquire = []() {
-            const char *e = getenv("NINPIA_FORCE_LEADING_ACQUIRE");
-            return (e && e[0] == '1' && e[1] == '\0');
-        }();
-        if (sForceLeadingAcquire || ctx.queued_ib_count > 0u) {
-            int lerc = pm4_emit_acquire_mem_gfx11(&cb, GFX11_GCR_CNTL_COMPUTE_ALL);
-            if (lerc != 0) return -lerc;
-        }
+        int lerc = ctx.emit_leading_acquire_if_needed(&cb, GFX11_GCR_CNTL_COMPUTE_ALL);
+        if (lerc != 0) return -lerc;
         return 0;
     };
 
@@ -8829,13 +9299,22 @@ struct NinpiaRenderIbState {
         if (!rs.ib_open) {
             return sync ? ctx.drain_all_slots() : 0;
         }
-        if (cb.err == 0 && cb.len_dw > 0u &&
-            (rs.ever_drew_in_ib || rs.ever_cleared_in_ib ||
-             rs.dirty_rt_count > 0u || rs.dirty_rt_overflow || rs.uav_dirty)) {
-            int ferc = ctx.emit_gfx_flush_cb_db(&cb);
-            if (ferc != 0) {
-                if (outErr) *outErr = @"GFX flush CB/DB emit failed";
-                return -ferc;
+        if (cb.err == 0 && cb.len_dw > 0u) {
+            if (rs.ever_drew_in_ib || rs.ever_cleared_in_ib ||
+                rs.dirty_rt_count > 0u || rs.dirty_rt_overflow || rs.uav_dirty) {
+                int ferc = ctx.emit_gfx_flush_cb_db(&cb);
+                if (ferc != 0) {
+                    if (outErr) *outErr = @"GFX flush CB/DB emit failed";
+                    return -ferc;
+                }
+            } else if (rs.gl2_dirty || rs.blit_state.compute_dirty_l2) {
+                /* Hot-GL2 intra-IB flush left clean CB/DB data resident in GL2; write back GL2
+                 * before IB close so CPU readbacks and DCN scanout always see coherent DRAM. */
+                int aerc = pm4_emit_acquire_mem_gfx11(&cb, GFX11_GCR_CNTL_COMPUTE_ALL);
+                if (aerc != 0) {
+                    if (outErr) *outErr = @"GFX close GL2 writeback emit failed";
+                    return -aerc;
+                }
             }
         }
         if (rs.first_pass_tag[0] != '\0') {
@@ -8884,18 +9363,20 @@ struct NinpiaRenderIbState {
             if (crc != 0) return crc;
             return open_render_ib();
         }
-        int ferc = ctx.emit_gfx_flush_cb_db(&cb);
+        const bool hotGl2 = ninpia_hot_gl2_enabled();
+        int ferc = hotGl2 ? ctx.emit_gfx_flush_cb_db_hot_gl2(&cb)
+                          : ctx.emit_gfx_flush_cb_db(&cb);
         if (ferc != 0) {
             if (outErr) *outErr = @"GFX flush CB/DB emit failed";
             return -ferc;
         }
         rs.clear_dirty_rts();
-        /* v77: CB/DB/GL1/GL2 are now completely drained and clean — clear IB-level
-         * dirty flags so a trailing compute MSAA resolve does not trigger a second
-         * redundant emit_gfx_flush_cb_db() in close_render_ib(). */
+        /* CB/DB/L1 are now drained into GL2 (or DRAM if !hotGl2); track gl2_dirty so
+         * close_render_ib() emits a lightweight 8-dw GL2 WB if no new CB/DB draws follow. */
         rs.ever_drew_in_ib = false;
         rs.ever_cleared_in_ib = false;
-        rs.blit_state.compute_dirty_l2 = false;
+        rs.gl2_dirty = hotGl2;
+        rs.blit_state.compute_dirty_l2 = hotGl2;
         rs.blit_state.dma_dirty = false;
         return 0;
     };
@@ -8933,11 +9414,18 @@ struct NinpiaRenderIbState {
             (byte_count & 3ull) == 0ull) {
             int hrc = ensure_ib_headroom(160u);
             if (hrc != 0) return hrc;
+            const bool hotGl2 = ninpia_hot_gl2_enabled();
+            const uint32_t fillGcr =
+                emit_acquire
+                    ? (hotGl2 ? GFX11_GCR_CNTL_HOT_GL2_META : GFX11_GCR_CNTL_COMPUTE_ALL)
+                    : GFX11_GCR_CNTL_COMPUTE_L1_ONLY;
             int crc = ninpia_try_compute_fill_u32(
                 ctx, _device, &cb, dst_va, fill_val, byte_count,
-                emit_acquire ? GFX11_GCR_CNTL_COMPUTE_ALL : GFX11_GCR_CNTL_COMPUTE_L1_ONLY,
-                &rs.blit_state);
+                fillGcr, &rs.blit_state);
             if (crc == 0) {
+                if (hotGl2 || !emit_acquire) {
+                    rs.gl2_dirty = true;
+                }
                 return 0;
             }
             if (crc != EAGAIN && crc != ENOBUFS) {
@@ -8946,6 +9434,12 @@ struct NinpiaRenderIbState {
         }
         int drc = ensure_dma_fill_headroom(byte_count);
         if (drc != 0) return drc;
+        if (rs.gl2_dirty || rs.blit_state.compute_dirty_l2) {
+            int gerc = pm4_emit_acquire_mem_gfx11(&cb, GFX11_GCR_CNTL_COMPUTE_ALL);
+            if (gerc != 0) return -gerc;
+            rs.gl2_dirty = false;
+            rs.blit_state.compute_dirty_l2 = false;
+        }
         drc = ctx.dma_fill_chunked(&cb, &ib_va, NINPIA_AMDGPU_HW_IP_GFX,
                                    dst_va, fill_val, byte_count);
         sync_ib_gen_after_dma();
@@ -8953,6 +9447,7 @@ struct NinpiaRenderIbState {
         if (emit_acquire) {
             int erc = pm4_emit_acquire_mem_gfx11(&cb, GFX11_GCR_CNTL_COMPUTE_ALL);
             if (erc != 0) return -erc;
+            rs.gl2_dirty = false;
             rs.blit_state.dma_dirty = false;
             rs.blit_state.compute_dirty_l2 = false;
         } else {
@@ -9337,6 +9832,16 @@ struct NinpiaRenderIbState {
             dSliceMax = (wantMax < dRootSlices) ? wantMax : (dRootSlices - 1u);
         }
         dt.slice_max = dSliceMax;
+        NinpiaMTLTexture *dRoot = [dTex ninpiaSyncRoot];
+        if (dTex->_htileEnabled && dTex->_htileVA != 0ull &&
+            dt.mip_level == 0u && dt.slice_start == 0u && dt.slice_max == 0u) {
+            dt.htile_enabled = true;
+            dt.htile_va = dTex->_htileVA;
+            dt.clear_depth = (batch->_depthLoadAction == MTLLoadActionClear)
+                                 ? static_cast<float>(batch->_clearDepth)
+                                 : dRoot->_lastClearDepth;
+            dt.clear_stencil = static_cast<uint8_t>(batch->_clearStencil & 0xFFu);
+        }
     }
     if (sTex) {
         if (!sTex->_isDepthStencil || sTex->_dsLayout.s_format == 0u || sTex->_sGpuVA == 0u) {
@@ -9615,8 +10120,10 @@ struct NinpiaRenderIbState {
                      * -> TCP (cid=8) page fault storm & GPU hang! */
                     int xrc = ninpia_emit_shadow_iosurface_xfer(
                         ctx, &cb, t, /*isUpload=*/true,
-                        GFX11_GCR_CNTL_COMPUTE_ALL, &rs.blit_state);
+                        ninpia_hot_gl2_enabled() ? GFX11_GCR_CNTL_HOT_GL2_META : GFX11_GCR_CNTL_COMPUTE_ALL,
+                        &rs.blit_state);
                     if (xrc == 0) {
+                        if (ninpia_hot_gl2_enabled()) rs.gl2_dirty = true;
                         [t ninpiaMarkShadowSyncedFromGpu];
                     } else {
                         int crc = close_render_ib(/*sync=*/true);
@@ -9647,7 +10154,7 @@ struct NinpiaRenderIbState {
                         }
                         int brc = ctx.begin_ib_slot(&scb, &sib_va);
                         if (brc != 0) return brc;
-                        int lerc = pm4_emit_acquire_mem_gfx11(&scb, GFX11_GCR_CNTL_COMPUTE_ALL);
+                        int lerc = ctx.emit_leading_acquire_if_needed(&scb, GFX11_GCR_CNTL_COMPUTE_ALL);
                         if (lerc != 0) {
                             ctx.abandon_ib_slot(sib_va);
                             return -lerc;
@@ -9657,7 +10164,8 @@ struct NinpiaRenderIbState {
                     }
                     int xrc = ninpia_emit_shadow_iosurface_xfer(
                         ctx, &scb, t, /*isUpload=*/true,
-                        GFX11_GCR_CNTL_COMPUTE_ALL, &shadowBst);
+                        ninpia_hot_gl2_enabled() ? GFX11_GCR_CNTL_COMPUTE_L1_ONLY : GFX11_GCR_CNTL_COMPUTE_ALL,
+                        &shadowBst);
                     if (xrc == 0) {
                         [preSyncedPending addObject:t];
                         sib_cnt++;
@@ -9742,11 +10250,25 @@ struct NinpiaRenderIbState {
                      rt->_pixelFormat == MTLPixelFormatRGBA8Unorm ||
                      rt->_pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB ||
                      rt->_pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB);
+                const bool is1010102 =
+                    (rt->_pixelFormat == MTLPixelFormatRGB10A2Unorm ||
+                     rt->_pixelFormat == MTLPixelFormatBGR10A2Unorm);
+                uint32_t dccCode = GFX11_DCC_UNCOMPRESSED;
                 if (packed == 0x00000000u) {
-                    rc = emit_fast_fill(rt->_dccMetaVA, GFX11_DCC_CLEAR_0000,
-                                        rt->_dccMetaSize, /*emit_acquire=*/true);
-                } else if (is8888 && packed == 0xFFFFFFFFu) {
-                    rc = emit_fast_fill(rt->_dccMetaVA, GFX11_DCC_CLEAR_1111_UNORM,
+                    dccCode = GFX11_DCC_CLEAR_0000;
+                } else if ((is8888 || is1010102) && packed == 0xFFFFFFFFu) {
+                    dccCode = GFX11_DCC_CLEAR_1111_UNORM;
+                } else if (is8888 && packed == 0xFF000000u) {
+                    dccCode = GFX11_DCC_CLEAR_0001_UNORM;
+                } else if (is8888 && packed == 0x00FFFFFFu) {
+                    dccCode = GFX11_DCC_CLEAR_1110_UNORM;
+                } else if (rt->_pixelFormat == MTLPixelFormatRG16Float && packed == 0x3C003C00u) {
+                    dccCode = GFX11_DCC_CLEAR_1111_FP16;
+                } else if (rt->_pixelFormat == MTLPixelFormatR32Float && packed == 0x3F800000u) {
+                    dccCode = GFX11_DCC_CLEAR_1111_FP32;
+                }
+                if (dccCode != GFX11_DCC_UNCOMPRESSED) {
+                    rc = emit_fast_fill(rt->_dccMetaVA, dccCode,
                                         rt->_dccMetaSize, /*emit_acquire=*/true);
                 } else if (canComputeClear4) {
                     /* v71: Clear tiny DCC metadata, then clear 2D surface in parallel
@@ -9765,7 +10287,9 @@ struct NinpiaRenderIbState {
                             ctx, &cb,
                             static_cast<NinpiaMTLComputePipelineState *>(_device->_blitClearPso[2]),
                             cp, 0u, 0u, rt, rt_va, true, nullptr, 0u, false, GFX11_FMT_R32_UINT,
-                            GFX11_GCR_CNTL_COMPUTE_ALL, &rs.blit_state);
+                            ninpia_hot_gl2_enabled() ? GFX11_GCR_CNTL_HOT_GL2_META : GFX11_GCR_CNTL_COMPUTE_ALL,
+                            &rs.blit_state);
+                        if (rc == 0 && ninpia_hot_gl2_enabled()) rs.gl2_dirty = true;
                     }
                 } else {
                     rc = emit_fast_fill(rt_va, packed, clear_bytes, /*emit_acquire=*/false);
@@ -9787,8 +10311,11 @@ struct NinpiaRenderIbState {
                         ctx, &cb,
                         static_cast<NinpiaMTLComputePipelineState *>(_device->_blitClearPso[2]),
                         cp, 0u, 0u, rt, rt_va, true, nullptr, 0u, false, GFX11_FMT_R32_UINT,
-                        GFX11_GCR_CNTL_COMPUTE_ALL, &rs.blit_state);
-                    if (crc != 0) {
+                        ninpia_hot_gl2_enabled() ? GFX11_GCR_CNTL_HOT_GL2_META : GFX11_GCR_CNTL_COMPUTE_ALL,
+                        &rs.blit_state);
+                    if (crc == 0 && ninpia_hot_gl2_enabled()) {
+                        rs.gl2_dirty = true;
+                    } else if (crc != 0) {
                         rc = emit_fast_fill(rt_va, packed, clear_bytes, /*emit_acquire=*/true);
                     }
                 }
@@ -9812,8 +10339,10 @@ struct NinpiaRenderIbState {
             const uint32_t hi32 =
                 static_cast<uint32_t>(px16[2]) | (static_cast<uint32_t>(px16[3]) << 16);
             if (lo32 == hi32) {
-                if (rt->_dccEnabled && lo32 == 0u) {
-                    rc = emit_fast_fill(rt->_dccMetaVA, GFX11_DCC_CLEAR_0000,
+                if (rt->_dccEnabled && (lo32 == 0u || lo32 == 0x3C003C00u)) {
+                    const uint32_t dccCode =
+                        (lo32 == 0u) ? GFX11_DCC_CLEAR_0000 : GFX11_DCC_CLEAR_1111_FP16;
+                    rc = emit_fast_fill(rt->_dccMetaVA, dccCode,
                                         rt->_dccMetaSize, /*emit_acquire=*/true);
                 } else {
                     rc = emit_fast_fill(rt_va, lo32, clear_bytes,
@@ -9854,11 +10383,13 @@ struct NinpiaRenderIbState {
                     ctx, &cb,
                     static_cast<NinpiaMTLComputePipelineState *>(_device->_blitClearPso[bidx]),
                     cp, 0u, 0u, rt, rt_va, true, nullptr, 0u, false, rawFmt,
-                    GFX11_GCR_CNTL_COMPUTE_ALL, &rs.blit_state);
+                    ninpia_hot_gl2_enabled() ? GFX11_GCR_CNTL_HOT_GL2_META : GFX11_GCR_CNTL_COMPUTE_ALL,
+                    &rs.blit_state);
                 if (rc != 0) {
                     if (outErr) *outErr = @"tiled RGBA16Float compute clear failed";
                     return rc;
                 }
+                if (ninpia_hot_gl2_enabled()) rs.gl2_dirty = true;
                 rs.ever_cleared_in_ib = true;
             } else {
                 rc = close_render_ib(/*sync=*/true);
@@ -9917,7 +10448,44 @@ struct NinpiaRenderIbState {
             const bool isFullSingleMipSlice = (pass_samples > 1u) ||
                                               (rt->_rootMipmapLevelCount <= 1u &&
                                                rt->_swizzleMode == 0u);
-            if (uni32 && isFullSingleMipSlice) {
+            bool handledDccFastClear = false;
+            if (rt->_dccEnabled && pass_samples == 1u &&
+                rt->_rootMipmapLevelCount <= 1u && clearSlices == 1u) {
+                uint32_t dccCode = GFX11_DCC_UNCOMPRESSED;
+                if (uni32 && fill32 == 0u) {
+                    dccCode = GFX11_DCC_CLEAR_0000;
+                } else if (rt->_pixelFormat == MTLPixelFormatRGBA16Unorm) {
+                    if (clr4[0] == 0xFFFFFFFFu && clr4[1] == 0xFFFFFFFFu) {
+                        dccCode = GFX11_DCC_CLEAR_1111_UNORM;
+                    } else if (clr4[0] == 0x00000000u && clr4[1] == 0xFFFF0000u) {
+                        dccCode = GFX11_DCC_CLEAR_0001_UNORM;
+                    } else if (clr4[0] == 0xFFFFFFFFu && clr4[1] == 0x0000FFFFu) {
+                        dccCode = GFX11_DCC_CLEAR_1110_UNORM;
+                    }
+                } else if (rt->_pixelFormat == MTLPixelFormatRG32Float) {
+                    if (clr4[0] == 0x3F800000u && clr4[1] == 0x3F800000u) {
+                        dccCode = GFX11_DCC_CLEAR_1111_FP32;
+                    }
+                } else if (rt->_pixelFormat == MTLPixelFormatRGBA32Float) {
+                    if (clr4[0] == 0x3F800000u && clr4[1] == 0x3F800000u &&
+                        clr4[2] == 0x3F800000u && clr4[3] == 0x3F800000u) {
+                        dccCode = GFX11_DCC_CLEAR_1111_FP32;
+                    }
+                }
+                if (dccCode != GFX11_DCC_UNCOMPRESSED) {
+                    rc = emit_fast_fill(rt->_dccMetaVA, dccCode,
+                                        rt->_dccMetaSize, /*emit_acquire=*/true);
+                    if (rc != 0) {
+                        if (outErr) *outErr = @"extended DCC fast clear failed";
+                        return rc;
+                    }
+                    rs.ever_cleared_in_ib = true;
+                    handledDccFastClear = true;
+                }
+            }
+            if (handledDccFastClear) {
+                /* Already fast-cleared via DCC metadata. */
+            } else if (uni32 && isFullSingleMipSlice) {
                 const uint64_t fillBytes = (clear_bytes + 3ull) & ~3ull;
                 for (uint32_t sl = 0u; sl < clearSlices; ++sl) {
                     uint64_t fillVa = rt_va;
@@ -9929,14 +10497,24 @@ struct NinpiaRenderIbState {
                                                   static_cast<uint64_t>(sl) * static_cast<uint64_t>(rt->_sliceBytes));
                     }
                     rc = emit_fast_fill(fillVa, fill32, fillBytes,
-                                        /*emit_acquire=*/(sl + 1u == clearSlices));
+                                        /*emit_acquire=*/(!rt->_dccEnabled && (sl + 1u == clearSlices)));
                     if (rc != 0) {
                         if (outErr) *outErr = @"extended render target clear failed";
                         return rc;
                     }
                 }
+                if (rt->_dccEnabled) {
+                    rc = emit_fast_fill(rt->_dccMetaVA, GFX11_DCC_UNCOMPRESSED,
+                                        rt->_dccMetaSize, /*emit_acquire=*/true);
+                    if (rc != 0) return rc;
+                }
                 rs.ever_cleared_in_ib = true;
             } else if (pass_samples == 1u && rt->_swizzleMode != 0u) {
+                if (rt->_dccEnabled) {
+                    rc = emit_fast_fill(rt->_dccMetaVA, GFX11_DCC_UNCOMPRESSED,
+                                        rt->_dccMetaSize, /*emit_acquire=*/true);
+                    if (rc != 0) return rc;
+                }
                 gfx11_color_format_t rawFmt = GFX11_FMT_R32_UINT;
                 if (ninpia_bpe_to_blit_idx(rt_bpe, &rawFmt) < 0 || !ninpia_ensure_ext_blit_kernels(_device)) {
                     if (outErr) *outErr = @"extended tiled clear kernel unavailable";
@@ -9987,11 +10565,14 @@ struct NinpiaRenderIbState {
                 }
                 rc = ninpia_emit_blit_compute_dispatch_ex(
                     ctx, &cb, clrPso, ep, tgX, tgY, tgZ, gridX, gridY, gridZ,
-                    0u, 0u, &tdesc, nullptr, GFX11_GCR_CNTL_COMPUTE_ALL, &rs.blit_state);
+                    0u, 0u, &tdesc, nullptr,
+                    ninpia_hot_gl2_enabled() ? GFX11_GCR_CNTL_HOT_GL2_META : GFX11_GCR_CNTL_COMPUTE_ALL,
+                    &rs.blit_state);
                 if (rc != 0) {
                     if (outErr) *outErr = @"extended tiled compute clear failed";
                     return rc;
                 }
+                if (ninpia_hot_gl2_enabled()) rs.gl2_dirty = true;
                 rs.ever_cleared_in_ib = true;
             } else if (pass_samples > 1u) {
                 /* Non-uniform 64/128-bit MSAA clear: DMA fill with word0 as best-effort if 0/uniform
@@ -10026,69 +10607,111 @@ struct NinpiaRenderIbState {
         }
     }
 
-    /* 1b. Clear depth/stencil planes (fast whole-BO DMA for single-mip/single-slice DS,
-     *     or compute clear_2da_u on the exact mip+slice(s) for multi-mip/2DArray/Cube DS). */
+    /* 1b. Clear depth/stencil planes (fast HTILE metadata clear when eligible,
+     *     whole-BO DMA for single-mip/single-slice DS, or compute clear_2da_u on
+     *     exact mip+slice(s) for multi-mip/2DArray/Cube DS). */
     if (do_clear_depth) {
         if (rs.uav_dirty || rs.tex_aliases_any_dirty(dTex) || rs.tex_aliases_any_read(dTex)) {
             rc = flush_cb_db_in_ib();
             if (rc != 0) return rc;
         }
-        uint32_t zFill = 0u;
-        uint32_t zElem = 0u;
-        gfx11_color_format_t zRawFmt = GFX11_FMT_R32_UINT;
-        if (dTex->_dsLayout.z_format == GFX11_DB_Z_32_FLOAT) {
-            zFill = fui(static_cast<float>(batch->_clearDepth));
-            zElem = zFill;
-            zRawFmt = GFX11_FMT_R32_UINT;
-        } else {
-            double clamped = !(batch->_clearDepth > 0.0) ? 0.0 :
-                             (batch->_clearDepth > 1.0 ? 1.0 : batch->_clearDepth);
-            const uint32_t d16 = static_cast<uint32_t>(clamped * 65535.0 + 0.5) & 0xFFFFu;
-            zFill = (d16 << 16) | d16;
-            zElem = d16;
-            zRawFmt = GFX11_FMT_R16_UINT;
-        }
-        if (dTex->_rootMipmapLevelCount > 1u || [dTex ninpiaRootTotalSlices] > 1u) {
-            if (pass_samples > 1u || !ninpia_ensure_ext_blit_kernels(_device) || !_device->_blitClear2DAPso) {
-                if (outErr) *outErr = @"partial clear on multi-mip/multi-slice depth texture unavailable";
-                return ENOTSUP;
-            }
-            rc = ensure_ib_headroom(160u);
-            if (rc != 0) return rc;
-            const uint32_t clearSlices = (dt.slice_max >= dt.slice_start)
-                                             ? (dt.slice_max - dt.slice_start + 1u)
-                                             : 1u;
-            gfx11_image2d_desc_t zdesc{};
-            if (!ninpia_fill_ds_plane_desc(&zdesc, dTex, /*isStencilPlane=*/false, zRawFmt,
-                                        dt.mip_level, dt.slice_start, clearSlices, /*isWrite=*/true)) {
-                return EINVAL;
-            }
-            NinpiaBlitExtParams ep{};
-            ep.w = rt_w;
-            ep.h = rt_h;
-            ep.d = clearSlices;
-            ep.c0 = zElem;
-            rc = ninpia_emit_blit_compute_dispatch_ex(
-                ctx, &cb,
-                static_cast<NinpiaMTLComputePipelineState *>(_device->_blitClear2DAPso),
-                ep, 8u, 8u, 1u, (rt_w + 7u) / 8u, (rt_h + 7u) / 8u, clearSlices,
-                0u, 0u, &zdesc, nullptr, GFX11_GCR_CNTL_COMPUTE_ALL, &rs.blit_state);
-            if (rc != 0) {
-                if (outErr) *outErr = @"multi-slice depth plane compute clear failed";
-                return rc;
-            }
-            rs.ever_cleared_in_ib = true;
-        } else {
+        NinpiaMTLTexture *dRoot = [dTex ninpiaSyncRoot];
+        if (dt.htile_enabled) {
             const bool stencilFollowsFast =
                 do_clear_stencil &&
                 sTex && sTex->_sGpuVA != 0ull && sTex->_sGpuVA != dTex->_zGpuVA &&
                 sTex->_rootMipmapLevelCount <= 1u && [sTex ninpiaRootTotalSlices] <= 1u;
-            rc = emit_fast_fill(dTex->_zGpuVA, zFill, dTex->_dsLayout.z_size,
+            const uint32_t htileClearDw = ninpia_htile_clear_dword(batch->_clearDepth);
+            rc = emit_fast_fill(dTex->_htileVA, htileClearDw, dTex->_htileSize,
                                 /*emit_acquire=*/!stencilFollowsFast);
             if (rc != 0) {
-                if (outErr) *outErr = @"depth plane clear failed";
+                if (outErr) *outErr = @"HTILE depth fast clear failed";
                 return rc;
             }
+            dRoot->_lastClearDepth = static_cast<float>(batch->_clearDepth);
+            dRoot->_htileInitialized = YES;
+            rs.ever_cleared_in_ib = true;
+        } else {
+            uint32_t zFill = 0u;
+            uint32_t zElem = 0u;
+            gfx11_color_format_t zRawFmt = GFX11_FMT_R32_UINT;
+            if (dTex->_dsLayout.z_format == GFX11_DB_Z_32_FLOAT) {
+                zFill = fui(static_cast<float>(batch->_clearDepth));
+                zElem = zFill;
+                zRawFmt = GFX11_FMT_R32_UINT;
+            } else {
+                double clamped = !(batch->_clearDepth > 0.0) ? 0.0 :
+                                 (batch->_clearDepth > 1.0 ? 1.0 : batch->_clearDepth);
+                const uint32_t d16 = static_cast<uint32_t>(clamped * 65535.0 + 0.5) & 0xFFFFu;
+                zFill = (d16 << 16) | d16;
+                zElem = d16;
+                zRawFmt = GFX11_FMT_R16_UINT;
+            }
+            if (dTex->_rootMipmapLevelCount > 1u || [dTex ninpiaRootTotalSlices] > 1u) {
+                if (pass_samples > 1u || !ninpia_ensure_ext_blit_kernels(_device) || !_device->_blitClear2DAPso) {
+                    if (outErr) *outErr = @"partial clear on multi-mip/multi-slice depth texture unavailable";
+                    return ENOTSUP;
+                }
+                rc = ensure_ib_headroom(160u);
+                if (rc != 0) return rc;
+                const uint32_t clearSlices = (dt.slice_max >= dt.slice_start)
+                                                 ? (dt.slice_max - dt.slice_start + 1u)
+                                                 : 1u;
+                gfx11_image2d_desc_t zdesc{};
+                if (!ninpia_fill_ds_plane_desc(&zdesc, dTex, /*isStencilPlane=*/false, zRawFmt,
+                                            dt.mip_level, dt.slice_start, clearSlices, /*isWrite=*/true)) {
+                    return EINVAL;
+                }
+                NinpiaBlitExtParams ep{};
+                ep.w = rt_w;
+                ep.h = rt_h;
+                ep.d = clearSlices;
+                ep.c0 = zElem;
+                rc = ninpia_emit_blit_compute_dispatch_ex(
+                    ctx, &cb,
+                    static_cast<NinpiaMTLComputePipelineState *>(_device->_blitClear2DAPso),
+                    ep, 8u, 8u, 1u, (rt_w + 7u) / 8u, (rt_h + 7u) / 8u, clearSlices,
+                    0u, 0u, &zdesc, nullptr,
+                    ninpia_hot_gl2_enabled() ? GFX11_GCR_CNTL_HOT_GL2_META : GFX11_GCR_CNTL_COMPUTE_ALL,
+                    &rs.blit_state);
+                if (rc != 0) {
+                    if (outErr) *outErr = @"multi-slice depth plane compute clear failed";
+                    return rc;
+                }
+                if (ninpia_hot_gl2_enabled()) rs.gl2_dirty = true;
+                rs.ever_cleared_in_ib = true;
+            } else {
+                const bool stencilFollowsFast =
+                    do_clear_stencil &&
+                    sTex && sTex->_sGpuVA != 0ull && sTex->_sGpuVA != dTex->_zGpuVA &&
+                    sTex->_rootMipmapLevelCount <= 1u && [sTex ninpiaRootTotalSlices] <= 1u;
+                rc = emit_fast_fill(dTex->_zGpuVA, zFill, dTex->_dsLayout.z_size,
+                                    /*emit_acquire=*/!stencilFollowsFast);
+                if (rc != 0) {
+                    if (outErr) *outErr = @"depth plane clear failed";
+                    return rc;
+                }
+                rs.ever_cleared_in_ib = true;
+            }
+        }
+    } else if (dt.htile_enabled && !drawsVec->empty()) {
+        NinpiaMTLTexture *dRoot = [dTex ninpiaSyncRoot];
+        if (!dRoot->_htileInitialized) {
+            if (rs.uav_dirty || rs.tex_aliases_any_dirty(dTex) || rs.tex_aliases_any_read(dTex)) {
+                rc = flush_cb_db_in_ib();
+                if (rc != 0) return rc;
+            }
+            const bool stencilFollowsFast =
+                do_clear_stencil &&
+                sTex && sTex->_sGpuVA != 0ull && sTex->_sGpuVA != dTex->_zGpuVA &&
+                sTex->_rootMipmapLevelCount <= 1u && [sTex ninpiaRootTotalSlices] <= 1u;
+            rc = emit_fast_fill(dTex->_htileVA, NINPIA_HTILE_Z_UNCOMPRESSED, dTex->_htileSize,
+                                /*emit_acquire=*/!stencilFollowsFast);
+            if (rc != 0) {
+                if (outErr) *outErr = @"HTILE depth initial uncompressed fill failed";
+                return rc;
+            }
+            dRoot->_htileInitialized = YES;
             rs.ever_cleared_in_ib = true;
         }
     }
@@ -10123,11 +10746,14 @@ struct NinpiaRenderIbState {
                 ctx, &cb,
                 static_cast<NinpiaMTLComputePipelineState *>(_device->_blitClear2DAPso),
                 ep, 8u, 8u, 1u, (rt_w + 7u) / 8u, (rt_h + 7u) / 8u, clearSlices,
-                0u, 0u, &sdesc, nullptr, GFX11_GCR_CNTL_COMPUTE_ALL, &rs.blit_state);
+                0u, 0u, &sdesc, nullptr,
+                ninpia_hot_gl2_enabled() ? GFX11_GCR_CNTL_HOT_GL2_META : GFX11_GCR_CNTL_COMPUTE_ALL,
+                &rs.blit_state);
             if (rc != 0) {
                 if (outErr) *outErr = @"multi-slice stencil plane compute clear failed";
                 return rc;
             }
+            if (ninpia_hot_gl2_enabled()) rs.gl2_dirty = true;
             rs.ever_cleared_in_ib = true;
         } else {
             rc = emit_fast_fill(sTex->_sGpuVA, sFill, sTex->_dsLayout.s_size,
@@ -10266,6 +10892,10 @@ struct NinpiaRenderIbState {
                 (rs.cur_dt.z_format != 0u) != (dt.z_format != 0u) ||
                 (rs.cur_dt.s_format != 0u) != (dt.s_format != 0u)) {
                 cur_dss_obj = nil;
+            }
+            if (rs.has_dt && rs.cur_dt.htile_enabled && !dt.htile_enabled) {
+                erc = pm4_emit_set_context_reg_1(cmdb, GFX11_REG_DB_RENDER_OVERRIDE2, 0u);
+                if (erc != 0) return erc;
             }
             erc = pm4_emit_gfx11_depth_target(cmdb, &dt);
             if (erc != 0) return erc;
@@ -11840,13 +12470,19 @@ struct NinpiaRenderIbState {
             ep.h = rt_h;
             ep.d = 1u;
             ep.dz = 0u;
+            const bool hotResolve = inPlace && ninpia_hot_gl2_enabled();
             rc = ninpia_emit_blit_compute_dispatch_ex(
                 ctx, &cb, resPso, ep, 8u, 8u, 1u,
                 (rt_w + 7u) / 8u, (rt_h + 7u) / 8u, 1u,
-                0u, 0u, &srcDesc, &dstDesc, GFX11_GCR_CNTL_COMPUTE_ALL, &rs.blit_state);
+                0u, 0u, &srcDesc, &dstDesc,
+                hotResolve ? GFX11_GCR_CNTL_HOT_GL2_META : GFX11_GCR_CNTL_COMPUTE_ALL,
+                &rs.blit_state);
             if (rc != 0) {
                 if (outErr) *outErr = @"MSAA resolve dispatch failed";
                 return rc;
+            }
+            if (hotResolve) {
+                rs.gl2_dirty = true;
             }
             /* v77: Do NOT re-set rs.ever_cleared_in_ib here! flush_cb_db_in_ib() already
              * drained CB/DB clean and the compute resolve already emitted CS_PARTIAL_FLUSH +
@@ -11951,7 +12587,7 @@ struct NinpiaBlitIbGuard {
         bg.ib_batch_count = 0u;
         bg.ib_op_count = 0u;
         bg.bst.reset();
-        int erc = pm4_emit_acquire_mem_gfx11(&cb, GFX11_GCR_CNTL_COMPUTE_ALL);
+        int erc = ctx.emit_leading_acquire_if_needed(&cb, GFX11_GCR_CNTL_COMPUTE_ALL);
         if (erc != 0) return -erc;
         return 0;
     };
@@ -11963,7 +12599,11 @@ struct NinpiaBlitIbGuard {
             return rc;
         }
         if (cb.err == 0) {
-            int erc = pm4_emit_acquire_mem_gfx11(&cb, GFX11_GCR_CNTL_COMPUTE_ALL);
+            const uint32_t tailGcr =
+                (!sync && !bg.bst.dma_dirty && ninpia_hot_gl2_enabled())
+                    ? GFX11_GCR_CNTL_COMPUTE_L1_ONLY
+                    : GFX11_GCR_CNTL_COMPUTE_ALL;
+            int erc = pm4_emit_acquire_mem_gfx11(&cb, tailGcr);
             if (erc != 0) {
                 return -erc;
             }
@@ -12014,7 +12654,7 @@ struct NinpiaBlitIbGuard {
 
     for (NSUInteger bi = range.location; bi < range.location + range.length; ++bi) {
         NinpiaBlitBatch *batch = static_cast<NinpiaBlitBatch *>(batches[bi]);
-        if (!batch || batch->_ops.count == 0u) continue;
+        if (!batch || batch->_ops.empty()) continue;
 
         /* Sync any stale odd-pitch IOSurface shadow sources and partial destinations from host
          * BEFORE emitting/submitting blits (deduped by backing/syncRoot across coalesced batches). */
@@ -12031,7 +12671,8 @@ struct NinpiaBlitIbGuard {
                 [cpuBlitShadowIns addObject:t];
             }
         };
-        for (NinpiaBlitOp *op in batch->_ops) {
+        for (const NinpiaBlitOpRec &opRef : batch->_ops) {
+            const NinpiaBlitOpRec *op = &opRef;
             if ((op->_kind == NinpiaBlitOpCopyTexToBuf || op->_kind == NinpiaBlitOpCopyTexToTex) &&
                 op->_srcTex && op->_srcTex->_iosurfaceShadow && op->_srcTex->_iosurface) {
                 NinpiaIOSurfaceBacking *bk = [op->_srcTex ninpiaSyncBacking];
@@ -12154,7 +12795,8 @@ struct NinpiaBlitIbGuard {
             }
         }
 
-        for (NinpiaBlitOp *op in batch->_ops) {
+        for (const NinpiaBlitOpRec &opRef : batch->_ops) {
+            const NinpiaBlitOpRec *op = &opRef;
             int rc = 0;
             switch (op->_kind) {
             case NinpiaBlitOpCopyBufToBuf: {
@@ -12315,6 +12957,15 @@ struct NinpiaBlitIbGuard {
                 if (elemBytes >= 4u && ((dstVa & 3u) != 0u || (dst_bpr & 3u) != 0u)) {
                     if (outErr) *outErr = @"depth/stencil copyFromTexture:toBuffer requires 4B alignment";
                     return ENOTSUP;
+                }
+                if (!dsUseStencil && tex->_htileEnabled && tex->_htileVA != 0ull &&
+                    [tex ninpiaSyncRoot]->_htileInitialized) {
+                    rc = flush_ib(false);
+                    if (rc != 0) return rc;
+                    rc = ninpia_emit_htile_decompress(_device, ctx, tex, outErr);
+                    if (rc != 0) return rc;
+                    rc = ensure_ib();
+                    if (rc != 0) return rc;
                 }
                 if (!ninpia_ensure_ext_blit_kernels(_device)) {
                     if (outErr) *outErr = @"ext blit kernels unavailable for depth/stencil T2B";
@@ -12659,6 +13310,18 @@ struct NinpiaBlitIbGuard {
                     if (outErr) *outErr = @"depth/stencil copyFromBuffer:toTexture requires 4B alignment";
                     return ENOTSUP;
                 }
+                const bool partialHtileWrite =
+                    (!dsUseStencil && tex->_htileEnabled && tex->_htileVA != 0ull &&
+                     [tex ninpiaSyncRoot]->_htileInitialized &&
+                     (effOrigX != 0u || effOrigY != 0u || effW != mipW || effH != mipH));
+                if (partialHtileWrite) {
+                    rc = flush_ib(false);
+                    if (rc != 0) return rc;
+                    rc = ninpia_emit_htile_decompress(_device, ctx, tex, outErr);
+                    if (rc != 0) return rc;
+                    rc = ensure_ib();
+                    if (rc != 0) return rc;
+                }
                 if (!ninpia_ensure_ext_blit_kernels(_device)) {
                     if (outErr) *outErr = @"ext blit kernels unavailable for depth/stencil B2T";
                     return EIO;
@@ -12702,6 +13365,20 @@ struct NinpiaBlitIbGuard {
                     (ep.w + 7u) / 8u, (ep.h + 7u) / 8u, 1u,
                     srcVa, src_need, &tdesc, nullptr, blitAcq, blitStatePtr);
                 if (rc != 0) return rc;
+                if (!dsUseStencil && tex->_htileEnabled && tex->_htileVA != 0ull) {
+                    rc = prepare_for_dma();
+                    if (rc != 0) return rc;
+                    rc = ctx.dma_fill_chunked(&cb, &ib_va, NINPIA_AMDGPU_HW_IP_GFX,
+                                              tex->_htileVA, NINPIA_HTILE_Z_UNCOMPRESSED,
+                                              tex->_htileSize);
+                    finish_dma();
+                    if (rc != 0) return rc;
+                    int ercH = pm4_emit_acquire_mem_gfx11(&cb, GFX11_GCR_CNTL_COMPUTE_ALL);
+                    if (ercH != 0) return -ercH;
+                    bg.bst.dma_dirty = false;
+                    bg.bst.compute_dirty_l2 = false;
+                    [tex ninpiaSyncRoot]->_htileInitialized = YES;
+                }
                 ++bg.ib_op_count;
             } else if (tex->_swizzleMode != 0u) {
                 if (src_bpr > UINT32_MAX || (op->_texSize.depth > 1u && src_bpi > UINT32_MAX)) {
@@ -12904,17 +13581,33 @@ struct NinpiaBlitIbGuard {
                     if (outErr) *outErr = @"blit MSAA copyFromTexture:toTexture requires matching full-surface layout";
                     return ENOTSUP;
                 }
-                rc = prepare_for_dma();
-                if (rc != 0) return rc;
                 if (isDS) {
                     if (src->_dsLayout.z_format != dst->_dsLayout.z_format ||
                         src->_dsLayout.s_format != dst->_dsLayout.s_format) {
                         if (outErr) *outErr = @"blit MSAA depth/stencil format mismatch";
                         return ENOTSUP;
                     }
+                    if (src->_htileEnabled && src->_htileVA != 0ull &&
+                        [src ninpiaSyncRoot]->_htileInitialized) {
+                        rc = flush_ib(false);
+                        if (rc != 0) return rc;
+                        rc = ninpia_emit_htile_decompress(_device, ctx, src, outErr);
+                        if (rc != 0) return rc;
+                    }
+                }
+                rc = prepare_for_dma();
+                if (rc != 0) return rc;
+                if (isDS) {
                     if (src->_dsLayout.z_format && src->_dsLayout.z_size > 0u) {
                         rc = ctx.dma_copy_chunked(&cb, &ib_va, dst->_zGpuVA, src->_zGpuVA, src->_dsLayout.z_size);
                         if (rc != 0) return rc;
+                        if (dst->_htileEnabled && dst->_htileVA != 0ull) {
+                            rc = ctx.dma_fill_chunked(&cb, &ib_va, NINPIA_AMDGPU_HW_IP_GFX,
+                                                      dst->_htileVA, NINPIA_HTILE_Z_UNCOMPRESSED,
+                                                      dst->_htileSize);
+                            if (rc != 0) return rc;
+                            [dst ninpiaSyncRoot]->_htileInitialized = YES;
+                        }
                     }
                     if (src->_dsLayout.s_format && src->_dsLayout.s_size > 0u) {
                         rc = ctx.dma_copy_chunked(&cb, &ib_va, dst->_sGpuVA, src->_sGpuVA, src->_dsLayout.s_size);
@@ -13150,10 +13843,43 @@ struct NinpiaBlitIbGuard {
                         const bool wantS = (src->_dsLayout.s_format != 0u && dst->_dsLayout.s_format != 0u &&
                                             ((op->_options & MTLBlitOptionDepthFromDepthStencil) == 0u));
                         if (wantZ) {
+                            if (src->_htileEnabled && src->_htileVA != 0ull &&
+                                [src ninpiaSyncRoot]->_htileInitialized) {
+                                rc = flush_ib(false);
+                                if (rc != 0) return rc;
+                                rc = ninpia_emit_htile_decompress(_device, ctx, src, outErr);
+                                if (rc != 0) return rc;
+                                rc = ensure_ib();
+                                if (rc != 0) return rc;
+                            }
+                            if (dst->_htileEnabled && dst->_htileVA != 0ull &&
+                                [dst ninpiaSyncRoot]->_htileInitialized &&
+                                (effDX != 0u || effDY != 0u || effW != dMipW || effH != dMipH)) {
+                                rc = flush_ib(false);
+                                if (rc != 0) return rc;
+                                rc = ninpia_emit_htile_decompress(_device, ctx, dst, outErr);
+                                if (rc != 0) return rc;
+                                rc = ensure_ib();
+                                if (rc != 0) return rc;
+                            }
                             const gfx11_color_format_t zFmt =
                                 (src->_dsLayout.z_format == GFX11_DB_Z_16) ? GFX11_FMT_R16_UINT : GFX11_FMT_R32_UINT;
                             rc = copy_ds_plane(false, zFmt);
                             if (rc != 0) return rc;
+                            if (dst->_htileEnabled && dst->_htileVA != 0ull) {
+                                rc = prepare_for_dma();
+                                if (rc != 0) return rc;
+                                rc = ctx.dma_fill_chunked(&cb, &ib_va, NINPIA_AMDGPU_HW_IP_GFX,
+                                                          dst->_htileVA, NINPIA_HTILE_Z_UNCOMPRESSED,
+                                                          dst->_htileSize);
+                                finish_dma();
+                                if (rc != 0) return rc;
+                                int ercH = pm4_emit_acquire_mem_gfx11(&cb, GFX11_GCR_CNTL_COMPUTE_ALL);
+                                if (ercH != 0) return -ercH;
+                                bg.bst.dma_dirty = false;
+                                bg.bst.compute_dirty_l2 = false;
+                                [dst ninpiaSyncRoot]->_htileInitialized = YES;
+                            }
                         }
                         if (wantS) {
                             rc = copy_ds_plane(true, GFX11_FMT_R8_UINT);
@@ -13714,7 +14440,8 @@ struct NinpiaBlitIbGuard {
 
         /* Defer odd-pitch IOSurface / buffer shadow writeback to coalesced group completion,
          * while recording immediately so subsequent batches in this range see dirtyShadowOuts. */
-        for (NinpiaBlitOp *op in batch->_ops) {
+        for (const NinpiaBlitOpRec &opRef : batch->_ops) {
+            const NinpiaBlitOpRec *op = &opRef;
             if ((op->_kind == NinpiaBlitOpCopyBufToTex ||
                  op->_kind == NinpiaBlitOpCopyTexToTex ||
                  op->_kind == NinpiaBlitOpGenerateMipmaps) &&
@@ -13834,7 +14561,7 @@ static int ninpia_bvh_emit_dispatch(NinpiaMTLDevice *dev,
         }
         rc = ctx.begin_ib_slot(&cb, &ibVa);
         if (rc != 0) return rc;
-        int erc = pm4_emit_acquire_mem_gfx11(&cb, GFX11_GCR_CNTL_COMPUTE_ALL);
+        int erc = ctx.emit_leading_acquire_if_needed(&cb, GFX11_GCR_CNTL_COMPUTE_ALL);
         if (erc != 0) return -erc;
         cbOpen = true;
     }
@@ -13864,7 +14591,10 @@ static int ninpia_bvh_emit_dispatch(NinpiaMTLDevice *dev,
     int erc = pm4_emit_compute_state(&cb, &cst);
     if (erc == 0) erc = pm4_emit_dispatch_direct(&cb, gridX, 1u, 1u, dispInit);
     if (erc == 0) erc = pm4_emit_cs_partial_flush(&cb);
-    if (erc == 0) erc = pm4_emit_acquire_mem_gfx11(&cb, GFX11_GCR_CNTL_COMPUTE_ALL);
+    if (erc == 0) {
+        erc = pm4_emit_acquire_mem_gfx11(
+            &cb, ninpia_hot_gl2_enabled() ? GFX11_GCR_CNTL_COMPUTE_L1_ONLY : GFX11_GCR_CNTL_COMPUTE_ALL);
+    }
     return (erc == 0) ? 0 : -erc;
 }
 
@@ -15057,7 +15787,8 @@ static void ninpia_collect_written_iosurfaces(NSArray *batchesToRun,
             }
         } else if ([batch isKindOfClass:[NinpiaBlitBatch class]]) {
             NinpiaBlitBatch *bb = static_cast<NinpiaBlitBatch *>(batch);
-            for (NinpiaBlitOp *op in bb->_ops) {
+            for (const NinpiaBlitOpRec &opRef : bb->_ops) {
+                const NinpiaBlitOpRec *op = &opRef;
                 if (op->_kind == NinpiaBlitOpCopyBufToTex ||
                     op->_kind == NinpiaBlitOpCopyTexToTex ||
                     op->_kind == NinpiaBlitOpGenerateMipmaps) {
@@ -15070,21 +15801,15 @@ static void ninpia_collect_written_iosurfaces(NSArray *batchesToRun,
                 for (const NinpiaComputeDispatchRec &dc : cbBatch->_dispatches) {
                     if (!dc.pso || !dc.state || !dc.state->hasIOSurfTex) continue;
                     const ninpia_compiled_shader_t *sh = &dc.pso->_compiled;
-                    uint32_t wmask[NINPIA_GFX_IMAGE_MASK_WORDS] = {};
-                    for (uint32_t b = 0u; b < sh->num_bindings && b < NINPIA_MAX_SHADER_BINDINGS; ++b) {
-                        if (sh->bindings[b].kind == NINPIA_BIND_TEXTURE &&
-                            (sh->bindings[b].access_flags & 2u) != 0u &&
-                            sh->bindings[b].metal_index < NINPIA_GFX_MAX_TEX_SLOTS) {
-                            ninpia_tex_mask_set(wmask, sh->bindings[b].metal_index);
-                        }
-                    }
                     const NinpiaTexEntry *td = dc.state->texData();
                     const uint32_t nt = dc.state->numTexs();
                     for (uint32_t ti = 0u; ti < nt; ++ti) {
                         NinpiaMTLTexture *tex = td[ti].tex;
                         const uint32_t t = td[ti].slot;
+                        const bool shWrites = (t < 128u) &&
+                            (((sh->tex_write_mask[t >> 6] >> (t & 63u)) & 1ull) != 0ull);
                         if (tex && tex->_iosurface &&
-                            (ninpia_tex_mask_get(wmask, t) ||
+                            (shWrites ||
                              (sh->uses_images && (tex->_usage & MTLTextureUsageShaderWrite)))) {
                             recordTex(tex);
                         }
@@ -15548,6 +16273,24 @@ static void ninpia_collect_written_iosurfaces(NSArray *batchesToRun,
                         }
                     }
 
+                    NSUInteger segEnd = bi;
+                    while (segEnd < nBatches &&
+                           ![batchesToRun[segEnd] isKindOfClass:[NinpiaEventBatch class]] &&
+                           ![batchesToRun[segEnd] isKindOfClass:[NinpiaFenceBatch class]]) {
+                        ++segEnd;
+                    }
+                    const bool segUseComp0 =
+                        !item.desc.has_presentations &&
+                        ninpia_batches_can_use_comp0(self->_device, batchesToRun,
+                                                     NSMakeRange(bi, segEnd - bi), dirtyShadowOuts);
+                    const uint32_t segTargetIp =
+                        segUseComp0 ? NINPIA_AMDGPU_HW_IP_COMPUTE : NINPIA_AMDGPU_HW_IP_GFX;
+                    if (self->_queue && self->_queue->_lastSubmittedIp != segTargetIp &&
+                        self->_queue->_pendingWaitCount.load(std::memory_order_acquire) > 0u) {
+                        /* Preserve strict Metal FIFO ordering when switching Gfx0 <-> Comp0 on the SAME queue. */
+                        [self->_queue ninpiaDrainWaitQueue];
+                    }
+
                     pthread_mutex_lock(&self->_device->_gpuSubmitLock);
                     {
                         NinpiaExecCtx ctx(self->_device);
@@ -15571,6 +16314,7 @@ static void ninpia_collect_written_iosurfaces(NSArray *batchesToRun,
                                                            range:NSMakeRange(bi, endBi - bi)
                                                              ctx:ctx
                                                  dirtyShadowOuts:dirtyShadowOuts
+                                                 useAsyncCompute:segUseComp0 ? YES : NO
                                                           errMsg:&errMsg];
                                 bi = endBi;
                                 continue;
@@ -15659,7 +16403,7 @@ static void ninpia_collect_written_iosurfaces(NSArray *batchesToRun,
                                                 [cpuShadowOuts addObject:st];
                                                 continue;
                                             }
-                                            int lerc = pm4_emit_acquire_mem_gfx11(&scb, GFX11_GCR_CNTL_COMPUTE_ALL);
+                                            int lerc = ctx.emit_leading_acquire_if_needed(&scb, GFX11_GCR_CNTL_COMPUTE_ALL);
                                             if (lerc != 0) {
                                                 if (!cpuShadowOuts) cpuShadowOuts = [NSMutableArray array];
                                                 [cpuShadowOuts addObject:st];
@@ -15671,7 +16415,8 @@ static void ninpia_collect_written_iosurfaces(NSArray *batchesToRun,
                                     }
                                     int xrc = ninpia_emit_shadow_iosurface_xfer(
                                         ctx, &scb, st, /*isUpload=*/false,
-                                        GFX11_GCR_CNTL_COMPUTE_ALL, &shadowBst);
+                                        ninpia_hot_gl2_enabled() ? GFX11_GCR_CNTL_COMPUTE_L1_ONLY : GFX11_GCR_CNTL_COMPUTE_ALL,
+                                        &shadowBst);
                                     if (xrc == 0) {
                                         if (!gpuShadowDone) gpuShadowDone = [NSMutableArray array];
                                         [gpuShadowDone addObject:st];
@@ -15718,6 +16463,12 @@ static void ninpia_collect_written_iosurfaces(NSArray *batchesToRun,
                         /* ~NinpiaExecCtx() runs strictly inside _gpuSubmitLock. */
                     }
                     pthread_mutex_unlock(&self->_device->_gpuSubmitLock);
+                    if (self->_queue && async_seq != 0u) {
+                        self->_queue->_lastSubmittedIp =
+                            (segUseComp0 && !self->_device->_compQueueDisabled.load(std::memory_order_acquire))
+                                ? NINPIA_AMDGPU_HW_IP_COMPUTE
+                                : NINPIA_AMDGPU_HW_IP_GFX;
+                    }
 
                     /* v65: Evaluate async _waitQueue handoff via pure policy header.
                      * Chrome (Skia Graphite / Dawn Metal) routinely ends GPU CBs with trailing
@@ -16249,6 +17000,15 @@ struct NinpiaCoalescedRunState {
             }
         }
 
+        const bool runUseComp0 = ninpia_batches_can_use_comp0(
+            _device, flatGpu, NSMakeRange(0u, flatGpu.count), dirtyShadowOuts);
+        const uint32_t runTargetIp =
+            runUseComp0 ? NINPIA_AMDGPU_HW_IP_COMPUTE : NINPIA_AMDGPU_HW_IP_GFX;
+        if (_lastSubmittedIp != runTargetIp &&
+            _pendingWaitCount.load(std::memory_order_acquire) > 0u) {
+            [self ninpiaDrainWaitQueue];
+        }
+
         pthread_mutex_lock(&_device->_gpuSubmitLock);
         {
             NinpiaExecCtx ctx(_device);
@@ -16270,6 +17030,7 @@ struct NinpiaCoalescedRunState {
                                                  range:NSMakeRange(bi, endBi - bi)
                                                    ctx:ctx
                                        dirtyShadowOuts:dirtyShadowOuts
+                                       useAsyncCompute:runUseComp0 ? YES : NO
                                                 errMsg:&errMsg];
                     bi = endBi;
                     continue;
@@ -16351,7 +17112,7 @@ struct NinpiaCoalescedRunState {
                                     [cpuShadowOuts addObject:st];
                                     continue;
                                 }
-                                int lerc = pm4_emit_acquire_mem_gfx11(&scb, GFX11_GCR_CNTL_COMPUTE_ALL);
+                                int lerc = ctx.emit_leading_acquire_if_needed(&scb, GFX11_GCR_CNTL_COMPUTE_ALL);
                                 if (lerc != 0) {
                                     if (!cpuShadowOuts) cpuShadowOuts = [NSMutableArray array];
                                     [cpuShadowOuts addObject:st];
@@ -16363,7 +17124,8 @@ struct NinpiaCoalescedRunState {
                         }
                         int xrc = ninpia_emit_shadow_iosurface_xfer(
                             ctx, &scb, st, /*isUpload=*/false,
-                            GFX11_GCR_CNTL_COMPUTE_ALL, &shadowBst);
+                            ninpia_hot_gl2_enabled() ? GFX11_GCR_CNTL_COMPUTE_L1_ONLY : GFX11_GCR_CNTL_COMPUTE_ALL,
+                            &shadowBst);
                         if (xrc == 0) {
                             if (!gpuShadowDone) gpuShadowDone = [NSMutableArray array];
                             [gpuShadowDone addObject:st];
@@ -16407,6 +17169,12 @@ struct NinpiaCoalescedRunState {
             ctx.dcc_clear_keep = nil;
         }
         pthread_mutex_unlock(&_device->_gpuSubmitLock);
+        if (async_seq != 0u) {
+            _lastSubmittedIp =
+                (runUseComp0 && !_device->_compQueueDisabled.load(std::memory_order_acquire))
+                    ? NINPIA_AMDGPU_HW_IP_COMPUTE
+                    : NINPIA_AMDGPU_HW_IP_GFX;
+        }
         /* Drop flatGpu immediately so per-CB batch reclamation stays 100% deterministic. */
         [flatGpu removeAllObjects];
         flatGpu = nil;
@@ -16739,7 +17507,7 @@ struct NinpiaPendingEndCounterSample {
     NinpiaMTLCommandBuffer *_cb;
     NinpiaComputeBatch *_batch;
     NinpiaMTLComputePipelineState *_pso;
-    NinpiaStageBuilder _builder;
+    NinpiaStageBuilder *_builder;
     NSUInteger _imageblockWidth;
     NSUInteger _imageblockHeight;
     MTLRegion _stageInRegion;
@@ -16752,6 +17520,21 @@ struct NinpiaPendingEndCounterSample {
     BOOL _ended;
 }
 
+- (void)ninpiaReleaseBuilder {
+    if (_builder) {
+        if (_cb && _cb->_queue) {
+            [_cb->_queue ninpiaRecycleStageBuilder:_builder];
+        } else {
+            delete _builder;
+        }
+        _builder = nullptr;
+    }
+}
+
+- (void)dealloc {
+    [self ninpiaReleaseBuilder];
+}
+
 - (instancetype)initWithCommandBuffer:(NinpiaMTLCommandBuffer *)cb {
     return [self initWithCommandBuffer:cb dispatchType:MTLDispatchTypeSerial];
 }
@@ -16761,8 +17544,13 @@ struct NinpiaPendingEndCounterSample {
     self = [super init];
     if (self) {
         _cb = cb;
-        _batch = [[NinpiaComputeBatch alloc] init];
+        _batch = (cb && cb->_queue)
+                     ? static_cast<NinpiaComputeBatch *>([cb->_queue ninpiaBorrowComputeBatch])
+                     : [[NinpiaComputeBatch alloc] init];
         _batch->_dispatchType = dispatchType;
+        _builder = (cb && cb->_queue)
+                       ? static_cast<NinpiaStageBuilder *>([cb->_queue ninpiaBorrowStageBuilder])
+                       : new NinpiaStageBuilder();
     }
     return self;
 }
@@ -16819,25 +17607,25 @@ struct NinpiaPendingEndCounterSample {
 }
 
 - (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
-    if (index >= NINPIA_MAX_BUF_SLOTS) return;
-    _builder.setBuffer(buffer, offset, 0u, static_cast<uint32_t>(index));
+    if (!_builder || index >= NINPIA_MAX_BUF_SLOTS) return;
+    _builder->setBuffer(buffer, offset, 0u, static_cast<uint32_t>(index));
 }
 
 - (void)setBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
-    if (index >= NINPIA_MAX_BUF_SLOTS) return;
-    _builder.setBufferOffset(offset, static_cast<uint32_t>(index));
+    if (!_builder || index >= NINPIA_MAX_BUF_SLOTS) return;
+    _builder->setBufferOffset(offset, static_cast<uint32_t>(index));
 }
 
 - (void)setAccelerationStructure:(nullable id<MTLAccelerationStructure>)accelerationStructure
                    atBufferIndex:(NSUInteger)bufferIndex {
-    if (bufferIndex >= NINPIA_MAX_BUF_SLOTS) return;
-    ninpia_bind_as_to_builder(_builder, accelerationStructure, bufferIndex);
+    if (!_builder || bufferIndex >= NINPIA_MAX_BUF_SLOTS) return;
+    ninpia_bind_as_to_builder(*_builder, accelerationStructure, bufferIndex);
 }
 
 - (void)setIntersectionFunctionTable:(nullable id<MTLIntersectionFunctionTable>)intersectionFunctionTable
                        atBufferIndex:(NSUInteger)bufferIndex {
-    if (bufferIndex >= NINPIA_MAX_BUF_SLOTS) return;
-    ninpia_bind_ift_to_builder(_builder, intersectionFunctionTable, bufferIndex);
+    if (!_builder || bufferIndex >= NINPIA_MAX_BUF_SLOTS) return;
+    ninpia_bind_ift_to_builder(*_builder, intersectionFunctionTable, bufferIndex);
 }
 
 - (void)setIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __nullable [__nonnull])intersectionFunctionTables
@@ -16853,8 +17641,8 @@ struct NinpiaPendingEndCounterSample {
 
 - (void)setVisibleFunctionTable:(nullable id<MTLVisibleFunctionTable>)visibleFunctionTable
                   atBufferIndex:(NSUInteger)bufferIndex {
-    if (bufferIndex >= NINPIA_MAX_BUF_SLOTS) return;
-    ninpia_bind_vft_to_builder(_builder, visibleFunctionTable, bufferIndex);
+    if (!_builder || bufferIndex >= NINPIA_MAX_BUF_SLOTS) return;
+    ninpia_bind_vft_to_builder(*_builder, visibleFunctionTable, bufferIndex);
 }
 
 - (void)setVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __nullable [__nonnull])visibleFunctionTables
@@ -16871,54 +17659,54 @@ struct NinpiaPendingEndCounterSample {
 - (void)setBuffers:(const id<MTLBuffer> __unsafe_unretained *)buffers
            offsets:(const NSUInteger *)offsets
          withRange:(NSRange)range {
-    if (range.location >= NINPIA_MAX_BUF_SLOTS) return;
+    if (!_builder || range.location >= NINPIA_MAX_BUF_SLOTS) return;
     const NSUInteger maxN = NINPIA_MAX_BUF_SLOTS - range.location;
     const NSUInteger n = (range.length < maxN) ? range.length : maxN;
     for (NSUInteger i = 0u; i < n; ++i) {
-        _builder.setBuffer(buffers ? buffers[i] : nil,
-                           offsets ? offsets[i] : 0u,
-                           0u,
-                           static_cast<uint32_t>(range.location + i));
+        _builder->setBuffer(buffers ? buffers[i] : nil,
+                            offsets ? offsets[i] : 0u,
+                            0u,
+                            static_cast<uint32_t>(range.location + i));
     }
 }
 
 - (void)setBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
-    if (index >= NINPIA_MAX_BUF_SLOTS) return;
-    _builder.setBytes(bytes, length, 0u, static_cast<uint32_t>(index));
+    if (!_builder || index >= NINPIA_MAX_BUF_SLOTS) return;
+    _builder->setBytes(bytes, length, 0u, static_cast<uint32_t>(index));
 }
 
 - (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
-    if (index >= NINPIA_MAX_BUF_SLOTS) return;
-    _builder.setBuffer(buffer, offset, stride, static_cast<uint32_t>(index));
+    if (!_builder || index >= NINPIA_MAX_BUF_SLOTS) return;
+    _builder->setBuffer(buffer, offset, stride, static_cast<uint32_t>(index));
 }
 
 - (void)setBufferOffset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
-    if (index >= NINPIA_MAX_BUF_SLOTS) return;
-    _builder.setBufferOffsetStride(offset, stride, static_cast<uint32_t>(index));
+    if (!_builder || index >= NINPIA_MAX_BUF_SLOTS) return;
+    _builder->setBufferOffsetStride(offset, stride, static_cast<uint32_t>(index));
 }
 
 - (void)setBuffers:(const id<MTLBuffer> __unsafe_unretained *)buffers
            offsets:(const NSUInteger *)offsets
   attributeStrides:(const NSUInteger *)strides
          withRange:(NSRange)range {
-    if (range.location >= NINPIA_MAX_BUF_SLOTS) return;
+    if (!_builder || range.location >= NINPIA_MAX_BUF_SLOTS) return;
     const NSUInteger maxN = NINPIA_MAX_BUF_SLOTS - range.location;
     const NSUInteger n = (range.length < maxN) ? range.length : maxN;
     for (NSUInteger i = 0u; i < n; ++i) {
-        _builder.setBuffer(buffers ? buffers[i] : nil,
-                           offsets ? offsets[i] : 0u,
-                           strides ? strides[i] : 0u,
-                           static_cast<uint32_t>(range.location + i));
+        _builder->setBuffer(buffers ? buffers[i] : nil,
+                            offsets ? offsets[i] : 0u,
+                            strides ? strides[i] : 0u,
+                            static_cast<uint32_t>(range.location + i));
     }
 }
 
 - (void)setBytes:(const void *)bytes length:(NSUInteger)length attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
-    if (index >= NINPIA_MAX_BUF_SLOTS) return;
-    _builder.setBytes(bytes, length, stride, static_cast<uint32_t>(index));
+    if (!_builder || index >= NINPIA_MAX_BUF_SLOTS) return;
+    _builder->setBytes(bytes, length, stride, static_cast<uint32_t>(index));
 }
 
 - (void)setTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
-    if (index >= NINPIA_GFX_MAX_TEX_SLOTS) return;
+    if (!_builder || index >= NINPIA_GFX_MAX_TEX_SLOTS) return;
     if (texture && ![texture isKindOfClass:[NinpiaMTLTexture class]] && ninpia_diag_level() >= 1) {
         ninpia_diag_log("compute.setTexture(%lu): unexpected class %s",
                      (unsigned long)index, object_getClassName(texture));
@@ -16926,7 +17714,7 @@ struct NinpiaPendingEndCounterSample {
     NinpiaMTLTexture *tex = [texture isKindOfClass:[NinpiaMTLTexture class]]
                              ? static_cast<NinpiaMTLTexture *>(texture)
                              : nil;
-    _builder.setTexture(tex, static_cast<uint32_t>(index));
+    _builder->setTexture(tex, static_cast<uint32_t>(index));
 }
 
 - (void)setTextures:(const id<MTLTexture> __unsafe_unretained *)textures withRange:(NSRange)range {
@@ -16939,11 +17727,11 @@ struct NinpiaPendingEndCounterSample {
 }
 
 - (void)setSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
-    if (index >= NINPIA_GFX_MAX_SAMP_SLOTS) return;
+    if (!_builder || index >= NINPIA_GFX_MAX_SAMP_SLOTS) return;
     NinpiaMTLSamplerState *s = [sampler isKindOfClass:[NinpiaMTLSamplerState class]]
                                 ? static_cast<NinpiaMTLSamplerState *>(sampler)
                                 : nil;
-    _builder.setSampler(s, static_cast<uint32_t>(index));
+    _builder->setSampler(s, static_cast<uint32_t>(index));
 }
 
 - (void)setSamplerStates:(const id<MTLSamplerState> __unsafe_unretained *)samplers
@@ -16960,11 +17748,11 @@ struct NinpiaPendingEndCounterSample {
             lodMinClamp:(float)lodMinClamp
             lodMaxClamp:(float)lodMaxClamp
                 atIndex:(NSUInteger)index {
-    if (index >= NINPIA_GFX_MAX_SAMP_SLOTS) return;
+    if (!_builder || index >= NINPIA_GFX_MAX_SAMP_SLOTS) return;
     NinpiaMTLSamplerState *s = [sampler isKindOfClass:[NinpiaMTLSamplerState class]]
                                 ? static_cast<NinpiaMTLSamplerState *>(sampler)
                                 : nil;
-    _builder.setSamplerLod(s, lodMinClamp, lodMaxClamp, static_cast<uint32_t>(index));
+    _builder->setSamplerLod(s, lodMinClamp, lodMaxClamp, static_cast<uint32_t>(index));
 }
 
 - (void)setSamplerStates:(const id<MTLSamplerState> __unsafe_unretained *)samplers
@@ -16985,8 +17773,12 @@ struct NinpiaPendingEndCounterSample {
 - (void)updateFence:(id<MTLFence>)fence {
     if (_ended || ![fence isKindOfClass:[NinpiaMTLFence class]]) return;
     if (!_batch->_dispatches.empty()) {
+        const MTLDispatchType dt = _batch->_dispatchType;
         [_cb ninpiaAppendBatch:_batch];
-        _batch = [[NinpiaComputeBatch alloc] init];
+        _batch = (_cb && _cb->_queue)
+                     ? static_cast<NinpiaComputeBatch *>([_cb->_queue ninpiaBorrowComputeBatch])
+                     : [[NinpiaComputeBatch alloc] init];
+        _batch->_dispatchType = dt;
     }
     NinpiaFenceBatch *fb = [[NinpiaFenceBatch alloc] init];
     fb->_fence = static_cast<NinpiaMTLFence *>(fence);
@@ -16998,8 +17790,12 @@ struct NinpiaPendingEndCounterSample {
 - (void)waitForFence:(id<MTLFence>)fence {
     if (_ended || ![fence isKindOfClass:[NinpiaMTLFence class]]) return;
     if (!_batch->_dispatches.empty()) {
+        const MTLDispatchType dt = _batch->_dispatchType;
         [_cb ninpiaAppendBatch:_batch];
-        _batch = [[NinpiaComputeBatch alloc] init];
+        _batch = (_cb && _cb->_queue)
+                     ? static_cast<NinpiaComputeBatch *>([_cb->_queue ninpiaBorrowComputeBatch])
+                     : [[NinpiaComputeBatch alloc] init];
+        _batch->_dispatchType = dt;
     }
     NinpiaMTLFence *f = static_cast<NinpiaMTLFence *>(fence);
     NinpiaFenceBatch *fb = [[NinpiaFenceBatch alloc] init];
@@ -17010,8 +17806,8 @@ struct NinpiaPendingEndCounterSample {
 }
 
 - (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
-    if (index >= NINPIA_MAX_BUF_SLOTS) return;
-    _builder.setTgMem(length, static_cast<uint32_t>(index));
+    if (!_builder || index >= NINPIA_MAX_BUF_SLOTS) return;
+    _builder->setTgMem(length, static_cast<uint32_t>(index));
 }
 
 - (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height {
@@ -17051,7 +17847,7 @@ struct NinpiaPendingEndCounterSample {
         }
         return;
     }
-    NinpiaStageSnapPtr snap = _builder.snapshot();
+    NinpiaStageSnapPtr snap = _builder ? _builder->snapshot() : ninpia_empty_stage_snapshot();
     if (ninpia_diag_level() >= 2 &&
         !__atomic_exchange_n(&_pso->_diagLogged, YES, __ATOMIC_RELAXED)) {
         const uint64_t bufMask = snap->bufMask;
@@ -17146,7 +17942,7 @@ struct NinpiaPendingEndCounterSample {
         }
         return;
     }
-    NinpiaStageSnapPtr snap = _builder.snapshot();
+    NinpiaStageSnapPtr snap = _builder ? _builder->snapshot() : ninpia_empty_stage_snapshot();
     if (snap->hasIOSurfTex) {
         _batch->_hasIOSurfTex = YES;
     }
@@ -17180,7 +17976,7 @@ struct NinpiaPendingEndCounterSample {
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer
                       withRange:(NSRange)executionRange {
     if (_ended || ![indirectCommandBuffer isKindOfClass:[NinpiaMTLIndirectCommandBuffer class]]) return;
-    NinpiaStageSnapPtr snap = _builder.snapshot();
+    NinpiaStageSnapPtr snap = _builder ? _builder->snapshot() : ninpia_empty_stage_snapshot();
     if (snap->hasIOSurfTex) {
         _batch->_hasIOSurfTex = YES;
     }
@@ -17211,7 +18007,7 @@ struct NinpiaPendingEndCounterSample {
                  indirectBuffer:(id<MTLBuffer>)indirectRangeBuffer
            indirectBufferOffset:(NSUInteger)indirectBufferOffset {
     if (_ended || ![indirectCommandBuffer isKindOfClass:[NinpiaMTLIndirectCommandBuffer class]]) return;
-    NinpiaStageSnapPtr snap = _builder.snapshot();
+    NinpiaStageSnapPtr snap = _builder ? _builder->snapshot() : ninpia_empty_stage_snapshot();
     if (snap->hasIOSurfTex) {
         _batch->_hasIOSurfTex = YES;
     }
@@ -17338,6 +18134,7 @@ struct NinpiaPendingEndCounterSample {
     _endCounterSamples.clear();
     [_cb ninpiaAppendBatch:_batch];
     _batch = nil;
+    [self ninpiaReleaseBuilder];
 }
 
 @end
@@ -18944,6 +19741,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     NinpiaRenderBatch *_masterBatch;
     NSMutableArray<NinpiaMTLRenderCommandEncoder *> *_subEncoders;
     NSString *_label;
+    os_unfair_lock _lock;
     BOOL _ended;
 }
 
@@ -18951,6 +19749,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                            descriptor:(MTLRenderPassDescriptor *)desc {
     self = [super init];
     if (self) {
+        _lock = OS_UNFAIR_LOCK_INIT;
         _cb = cb;
         _desc = desc ? [desc copy] : nil;
         _subEncoders = [NSMutableArray array];
@@ -18966,31 +19765,49 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
 
 - (id<MTLDevice>)device { return _cb ? _cb->_device : nil; }
 - (NSString *)label {
-    @synchronized(self) { return _label; }
+    os_unfair_lock_lock(&_lock);
+    NSString *lbl = _label;
+    os_unfair_lock_unlock(&_lock);
+    return lbl;
 }
 - (void)setLabel:(NSString *)label {
-    @synchronized(self) { _label = [label copy]; }
+    NSString *cp = [label copy];
+    os_unfair_lock_lock(&_lock);
+    _label = cp;
+    os_unfair_lock_unlock(&_lock);
 }
 
 - (id<MTLRenderCommandEncoder>)renderCommandEncoder {
-    @synchronized(self) {
-        if (_ended) return nil;
-        NinpiaMTLRenderCommandEncoder *sub =
-            [[NinpiaMTLRenderCommandEncoder alloc] initWithCommandBuffer:_cb
-                                                           descriptor:_desc
-                                                 isParallelSubEncoder:YES];
-        if (sub) {
-            [_subEncoders addObject:sub];
-        }
-        return sub;
+    os_unfair_lock_lock(&_lock);
+    if (_ended) {
+        os_unfair_lock_unlock(&_lock);
+        return nil;
     }
+    NinpiaMTLCommandBuffer *cb = _cb;
+    MTLRenderPassDescriptor *desc = _desc;
+    os_unfair_lock_unlock(&_lock);
+
+    NinpiaMTLRenderCommandEncoder *sub =
+        [[NinpiaMTLRenderCommandEncoder alloc] initWithCommandBuffer:cb
+                                                       descriptor:desc
+                                             isParallelSubEncoder:YES];
+    if (!sub) return nil;
+    os_unfair_lock_lock(&_lock);
+    if (_ended) {
+        os_unfair_lock_unlock(&_lock);
+        return nil;
+    }
+    [_subEncoders addObject:sub];
+    os_unfair_lock_unlock(&_lock);
+    return sub;
 }
 
 - (void)setColorStoreAction:(MTLStoreAction)storeAction atIndex:(NSUInteger)colorAttachmentIndex {
-    @synchronized(self) {
-        if (_ended || !_masterBatch || colorAttachmentIndex >= 8u) return;
+    os_unfair_lock_lock(&_lock);
+    if (!_ended && _masterBatch && colorAttachmentIndex < 8u) {
         _masterBatch->_storeActions[colorAttachmentIndex] = storeAction;
     }
+    os_unfair_lock_unlock(&_lock);
 }
 
 - (void)setColorStoreActionOptions:(MTLStoreActionOptions)storeActionOptions atIndex:(NSUInteger)colorAttachmentIndex {
@@ -18998,10 +19815,11 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
 }
 
 - (void)setDepthStoreAction:(MTLStoreAction)storeAction {
-    @synchronized(self) {
-        if (_ended || !_masterBatch) return;
+    os_unfair_lock_lock(&_lock);
+    if (!_ended && _masterBatch) {
         _masterBatch->_depthStoreAction = storeAction;
     }
+    os_unfair_lock_unlock(&_lock);
 }
 
 - (void)setDepthStoreActionOptions:(MTLStoreActionOptions)storeActionOptions {
@@ -19009,10 +19827,11 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
 }
 
 - (void)setStencilStoreAction:(MTLStoreAction)storeAction {
-    @synchronized(self) {
-        if (_ended || !_masterBatch) return;
+    os_unfair_lock_lock(&_lock);
+    if (!_ended && _masterBatch) {
         _masterBatch->_stencilStoreAction = storeAction;
     }
+    os_unfair_lock_unlock(&_lock);
 }
 
 - (void)setStencilStoreActionOptions:(MTLStoreActionOptions)storeActionOptions {
@@ -19025,23 +19844,27 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
 
 - (void)endEncoding {
     NinpiaRenderBatch *batchToAppend = nil;
-    @synchronized(self) {
-        if (_ended) return;
-        _ended = YES;
-        NSMutableArray *recycledSubs = [NSMutableArray arrayWithCapacity:_subEncoders.count];
-        for (NinpiaMTLRenderCommandEncoder *sub in _subEncoders) {
-            [sub ninpiaMergeIntoMasterBatch:_masterBatch];
-            NinpiaRenderBatch *sb = [sub ninpiaTakeRenderBatch];
-            if (sb) {
-                [recycledSubs addObject:sb];
-            }
+    NSMutableArray *recycledSubs = nil;
+    os_unfair_lock_lock(&_lock);
+    if (_ended) {
+        os_unfair_lock_unlock(&_lock);
+        return;
+    }
+    _ended = YES;
+    recycledSubs = [NSMutableArray arrayWithCapacity:_subEncoders.count];
+    for (NinpiaMTLRenderCommandEncoder *sub in _subEncoders) {
+        [sub ninpiaMergeIntoMasterBatch:_masterBatch];
+        NinpiaRenderBatch *sb = [sub ninpiaTakeRenderBatch];
+        if (sb) {
+            [recycledSubs addObject:sb];
         }
-        if (recycledSubs.count > 0u && _cb && _cb->_queue) {
-            [_cb->_queue ninpiaRecycleRenderBatches:recycledSubs];
-        }
-        [_subEncoders removeAllObjects];
-        batchToAppend = _masterBatch;
-        _masterBatch = nil;
+    }
+    [_subEncoders removeAllObjects];
+    batchToAppend = _masterBatch;
+    _masterBatch = nil;
+    os_unfair_lock_unlock(&_lock);
+    if (recycledSubs.count > 0u && _cb && _cb->_queue) {
+        [_cb->_queue ninpiaRecycleRenderBatches:recycledSubs];
     }
     if (batchToAppend) {
         [_cb ninpiaAppendBatch:batchToAppend];
@@ -19065,7 +19888,9 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     self = [super init];
     if (self) {
         _cb = cb;
-        _batch = [[NinpiaBlitBatch alloc] init];
+        _batch = (cb && cb->_queue)
+                     ? static_cast<NinpiaBlitBatch *>([cb->_queue ninpiaBorrowBlitBatch])
+                     : [[NinpiaBlitBatch alloc] init];
     }
     return self;
 }
@@ -19086,12 +19911,11 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             NinpiaMTLCounterSampleBuffer *csb = static_cast<NinpiaMTLCounterSampleBuffer *>(att.sampleBuffer);
             if (att.startOfEncoderSampleIndex != MTLCounterDontSample &&
                 att.startOfEncoderSampleIndex < csb->_sampleCount) {
-                NinpiaBlitOp *op = [[NinpiaBlitOp alloc] init];
+                NinpiaBlitOpRec *op = &_batch->_ops.emplace_back();
                 op->_kind = NinpiaBlitOpSampleCounters;
                 op->_counterBuf = csb;
                 op->_counterIndex = att.startOfEncoderSampleIndex;
                 op->_counterBarrier = NO;
-                [_batch->_ops addObject:op];
             }
             if (att.endOfEncoderSampleIndex != MTLCounterDontSample &&
                 att.endOfEncoderSampleIndex < csb->_sampleCount) {
@@ -19115,7 +19939,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
      destinationOffset:(NSUInteger)destinationOffset
                   size:(NSUInteger)size {
     if (_ended) return;
-    NinpiaBlitOp *op = [[NinpiaBlitOp alloc] init];
+    NinpiaBlitOpRec *op = &_batch->_ops.emplace_back();
     op->_kind = NinpiaBlitOpCopyBufToBuf;
     op->_srcBuf = [sourceBuffer isKindOfClass:[NinpiaMTLBuffer class]]
                       ? static_cast<NinpiaMTLBuffer *>(sourceBuffer)
@@ -19126,7 +19950,6 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     op->_srcOffset = sourceOffset;
     op->_dstOffset = destinationOffset;
     op->_size = size;
-    [_batch->_ops addObject:op];
 }
 
 - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
@@ -19162,7 +19985,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
                 options:(MTLBlitOption)options {
     (void)options;
     if (_ended) return;
-    NinpiaBlitOp *op = [[NinpiaBlitOp alloc] init];
+    NinpiaBlitOpRec *op = &_batch->_ops.emplace_back();
     op->_kind = NinpiaBlitOpCopyTexToBuf;
     op->_srcTex = [sourceTexture isKindOfClass:[NinpiaMTLTexture class]]
                       ? static_cast<NinpiaMTLTexture *>(sourceTexture)
@@ -19178,7 +20001,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     op->_dstBPR = destinationBytesPerRow;
     op->_dstBPI = destinationBytesPerImage;
     op->_options = options;
-    [_batch->_ops addObject:op];
 }
 
 - (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
@@ -19214,7 +20036,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
                options:(MTLBlitOption)options {
     (void)options;
     if (_ended) return;
-    NinpiaBlitOp *op = [[NinpiaBlitOp alloc] init];
+    NinpiaBlitOpRec *op = &_batch->_ops.emplace_back();
     op->_kind = NinpiaBlitOpCopyBufToTex;
     op->_srcBuf = [sourceBuffer isKindOfClass:[NinpiaMTLBuffer class]]
                       ? static_cast<NinpiaMTLBuffer *>(sourceBuffer)
@@ -19230,7 +20052,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     op->_dstOrigin = destinationOrigin;
     op->_texSize = sourceSize;
     op->_options = options;
-    [_batch->_ops addObject:op];
 }
 
 - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
@@ -19243,7 +20064,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
        destinationLevel:(NSUInteger)destinationLevel
       destinationOrigin:(MTLOrigin)destinationOrigin {
     if (_ended) return;
-    NinpiaBlitOp *op = [[NinpiaBlitOp alloc] init];
+    NinpiaBlitOpRec *op = &_batch->_ops.emplace_back();
     op->_kind = NinpiaBlitOpCopyTexToTex;
     op->_srcTex = [sourceTexture isKindOfClass:[NinpiaMTLTexture class]]
                       ? static_cast<NinpiaMTLTexture *>(sourceTexture)
@@ -19261,7 +20082,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     op->_dstOrigin = destinationOrigin;
     op->_texSize = sourceSize;
     op->_options = MTLBlitOptionNone;
-    [_batch->_ops addObject:op];
 }
 
 - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
@@ -19275,7 +20095,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
       destinationOrigin:(MTLOrigin)destinationOrigin
                 options:(NSUInteger)options {
     if (_ended) return;
-    NinpiaBlitOp *op = [[NinpiaBlitOp alloc] init];
+    NinpiaBlitOpRec *op = &_batch->_ops.emplace_back();
     op->_kind = NinpiaBlitOpCopyTexToTex;
     op->_srcTex = [sourceTexture isKindOfClass:[NinpiaMTLTexture class]]
                       ? static_cast<NinpiaMTLTexture *>(sourceTexture)
@@ -19293,7 +20113,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     op->_dstOrigin = destinationOrigin;
     op->_texSize = sourceSize;
     op->_options = static_cast<MTLBlitOption>(options);
-    [_batch->_ops addObject:op];
 }
 
 - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
@@ -19305,7 +20124,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
              sliceCount:(NSUInteger)sliceCount
              levelCount:(NSUInteger)levelCount {
     if (_ended || !sourceTexture || !destinationTexture) return;
-    NinpiaBlitOp *op = [[NinpiaBlitOp alloc] init];
+    NinpiaBlitOpRec *op = &_batch->_ops.emplace_back();
     op->_kind = NinpiaBlitOpCopyTexToTex;
     op->_srcTex = [sourceTexture isKindOfClass:[NinpiaMTLTexture class]]
                       ? static_cast<NinpiaMTLTexture *>(sourceTexture)
@@ -19323,7 +20142,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     op->_srcOrigin = MTLOriginMake(0u, 0u, 0u);
     op->_dstOrigin = MTLOriginMake(0u, 0u, 0u);
     op->_texSize = MTLSizeMake(sourceTexture.width, sourceTexture.height, sourceTexture.depth ?: 1u);
-    [_batch->_ops addObject:op];
 }
 
 - (void)copyFromTexture:(id<MTLTexture>)sourceTexture toTexture:(id<MTLTexture>)destinationTexture {
@@ -19342,17 +20160,16 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 
 - (void)generateMipmapsForTexture:(id<MTLTexture>)texture {
     if (_ended || !texture) return;
-    NinpiaBlitOp *op = [[NinpiaBlitOp alloc] init];
+    NinpiaBlitOpRec *op = &_batch->_ops.emplace_back();
     op->_kind = NinpiaBlitOpGenerateMipmaps;
     op->_dstTex = [texture isKindOfClass:[NinpiaMTLTexture class]]
                       ? static_cast<NinpiaMTLTexture *>(texture)
                       : nil;
-    [_batch->_ops addObject:op];
 }
 
 - (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value {
     if (_ended) return;
-    NinpiaBlitOp *op = [[NinpiaBlitOp alloc] init];
+    NinpiaBlitOpRec *op = &_batch->_ops.emplace_back();
     op->_kind = NinpiaBlitOpFillBuf;
     op->_dstBuf = [buffer isKindOfClass:[NinpiaMTLBuffer class]]
                       ? static_cast<NinpiaMTLBuffer *>(buffer)
@@ -19361,12 +20178,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     op->_size = range.length;
     op->_fillPattern = static_cast<uint32_t>(value) * 0x01010101u;
     op->_fillIsPattern4 = NO;
-    [_batch->_ops addObject:op];
 }
 
 - (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range pattern4:(uint32_t)pattern {
     if (_ended) return;
-    NinpiaBlitOp *op = [[NinpiaBlitOp alloc] init];
+    NinpiaBlitOpRec *op = &_batch->_ops.emplace_back();
     op->_kind = NinpiaBlitOpFillBuf;
     op->_dstBuf = [buffer isKindOfClass:[NinpiaMTLBuffer class]]
                       ? static_cast<NinpiaMTLBuffer *>(buffer)
@@ -19375,7 +20191,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     op->_size = range.length;
     op->_fillPattern = pattern;
     op->_fillIsPattern4 = YES;
-    [_batch->_ops addObject:op];
 }
 
 - (void)invalidateCompressedTexture:(id<MTLTexture>)texture { (void)texture; }
@@ -19391,11 +20206,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 
 - (void)resetCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
     if (_ended || ![buffer isKindOfClass:[NinpiaMTLIndirectCommandBuffer class]]) return;
-    NinpiaBlitOp *op = [[NinpiaBlitOp alloc] init];
+    NinpiaBlitOpRec *op = &_batch->_ops.emplace_back();
     op->_kind = NinpiaBlitOpResetIcb;
     op->_dstIcb = static_cast<NinpiaMTLIndirectCommandBuffer *>(buffer);
     op->_icbRange = range;
-    [_batch->_ops addObject:op];
 }
 
 - (void)copyIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)source
@@ -19405,13 +20219,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     if (_ended ||
         ![source isKindOfClass:[NinpiaMTLIndirectCommandBuffer class]] ||
         ![destination isKindOfClass:[NinpiaMTLIndirectCommandBuffer class]]) return;
-    NinpiaBlitOp *op = [[NinpiaBlitOp alloc] init];
+    NinpiaBlitOpRec *op = &_batch->_ops.emplace_back();
     op->_kind = NinpiaBlitOpCopyIcb;
     op->_srcIcb = static_cast<NinpiaMTLIndirectCommandBuffer *>(source);
     op->_dstIcb = static_cast<NinpiaMTLIndirectCommandBuffer *>(destination);
     op->_icbRange = sourceRange;
     op->_icbDstIndex = destinationIndex;
-    [_batch->_ops addObject:op];
 }
 
 - (void)optimizeIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer
@@ -19423,9 +20236,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 - (void)synchronizeResource:(id<MTLResource>)resource {
     (void)resource;
     if (_ended) return;
-    NinpiaBlitOp *op = [[NinpiaBlitOp alloc] init];
+    NinpiaBlitOpRec *op = &_batch->_ops.emplace_back();
     op->_kind = NinpiaBlitOpSyncResource;
-    [_batch->_ops addObject:op];
 }
 
 - (void)synchronizeTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level {
@@ -19444,9 +20256,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 }
 - (void)updateFence:(id<MTLFence>)fence {
     if (_ended || ![fence isKindOfClass:[NinpiaMTLFence class]]) return;
-    if (_batch->_ops.count > 0u) {
+    if (!_batch->_ops.empty()) {
         [_cb ninpiaAppendBatch:_batch];
-        _batch = [[NinpiaBlitBatch alloc] init];
+        _batch = (_cb && _cb->_queue)
+                     ? static_cast<NinpiaBlitBatch *>([_cb->_queue ninpiaBorrowBlitBatch])
+                     : [[NinpiaBlitBatch alloc] init];
     }
     NinpiaFenceBatch *fb = [[NinpiaFenceBatch alloc] init];
     fb->_fence = static_cast<NinpiaMTLFence *>(fence);
@@ -19457,9 +20271,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 
 - (void)waitForFence:(id<MTLFence>)fence {
     if (_ended || ![fence isKindOfClass:[NinpiaMTLFence class]]) return;
-    if (_batch->_ops.count > 0u) {
+    if (!_batch->_ops.empty()) {
         [_cb ninpiaAppendBatch:_batch];
-        _batch = [[NinpiaBlitBatch alloc] init];
+        _batch = (_cb && _cb->_queue)
+                     ? static_cast<NinpiaBlitBatch *>([_cb->_queue ninpiaBorrowBlitBatch])
+                     : [[NinpiaBlitBatch alloc] init];
     }
     NinpiaMTLFence *f = static_cast<NinpiaMTLFence *>(fence);
     NinpiaFenceBatch *fb = [[NinpiaFenceBatch alloc] init];
@@ -19475,12 +20291,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     if (_ended || ![sampleBuffer isKindOfClass:[NinpiaMTLCounterSampleBuffer class]]) return;
     NinpiaMTLCounterSampleBuffer *csb = static_cast<NinpiaMTLCounterSampleBuffer *>(sampleBuffer);
     if (sampleIndex >= csb->_sampleCount) return;
-    NinpiaBlitOp *op = [[NinpiaBlitOp alloc] init];
+    NinpiaBlitOpRec *op = &_batch->_ops.emplace_back();
     op->_kind = NinpiaBlitOpSampleCounters;
     op->_counterBuf = csb;
     op->_counterIndex = sampleIndex;
     op->_counterBarrier = barrier;
-    [_batch->_ops addObject:op];
 }
 
 - (void)resolveCounters:(id<MTLCounterSampleBuffer>)sampleBuffer
@@ -19490,13 +20305,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     if (_ended ||
         ![sampleBuffer isKindOfClass:[NinpiaMTLCounterSampleBuffer class]] ||
         ![destinationBuffer isKindOfClass:[NinpiaMTLBuffer class]]) return;
-    NinpiaBlitOp *op = [[NinpiaBlitOp alloc] init];
+    NinpiaBlitOpRec *op = &_batch->_ops.emplace_back();
     op->_kind = NinpiaBlitOpResolveCounters;
     op->_counterBuf = static_cast<NinpiaMTLCounterSampleBuffer *>(sampleBuffer);
     op->_counterRange = range;
     op->_dstBuf = static_cast<NinpiaMTLBuffer *>(destinationBuffer);
     op->_dstOffset = destinationOffset;
-    [_batch->_ops addObject:op];
 }
 
 - (void)pushDebugGroup:(NSString *)string { (void)string; }
@@ -19507,12 +20321,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     if (_ended) return;
     _ended = YES;
     for (const NinpiaPendingEndCounterSample &pe : _endCounterSamples) {
-        NinpiaBlitOp *op = [[NinpiaBlitOp alloc] init];
+        NinpiaBlitOpRec *op = &_batch->_ops.emplace_back();
         op->_kind = NinpiaBlitOpSampleCounters;
         op->_counterBuf = pe.buf;
         op->_counterIndex = pe.index;
         op->_counterBarrier = YES;
-        [_batch->_ops addObject:op];
     }
     _endCounterSamples.clear();
     [_cb ninpiaAppendBatch:_batch];

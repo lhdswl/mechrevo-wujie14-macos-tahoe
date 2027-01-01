@@ -37,9 +37,16 @@ public:
         uint64_t ptPhys[kCap]{};
         bool     isPt[kCap]{};
         uint64_t totalBytes{0};
-        uint64_t retireGcSeq{0};
+        uint64_t retireGfxSeq{0};
+        uint64_t retireCompSeq{0};
         uint64_t retireVcnSeq{0};
         uint32_t count{0};
+    };
+
+    enum SeqQueue : uint8_t {
+        kSeqGfx     = 0u,
+        kSeqCompute = 1u,
+        kSeqVcn     = 2u,
     };
 
     explicit GpuVmManager(NinpiaKMD *kmd);
@@ -64,15 +71,15 @@ public:
     IOReturn mapVaBatch(uint32_t clientId, const NinpiaVmBatchIn &batch,
                         uint32_t *completedOut = nullptr, uint32_t *firstErrIdxOut = nullptr);
     IOReturn tryBindClientVmid(uint32_t clientId, bool needMmhub,
-                               uint64_t gcRetiredNow, uint64_t vcnRetiredNow,
+                               uint64_t gfxRetiredNow, uint64_t compRetiredNow, uint64_t vcnRetiredNow,
                                uint32_t *vmidOut, uint64_t *waitSeqOut,
                                uint64_t *rootPhysOut = nullptr, uint64_t *vmGenOut = nullptr,
                                PtRetireList *deferredReleaseOut = nullptr);
     void     flushTlbIfDirty(uint32_t clientId, uint32_t vmid, bool isMmhub,
-                             uint64_t gcRetiredNow, uint64_t vcnRetiredNow,
+                             uint64_t gfxRetiredNow, uint64_t compRetiredNow, uint64_t vcnRetiredNow,
                              PtRetireList *deferredReleaseOut = nullptr);
     void     releaseRetireList(PtRetireList &retire);
-    void     recordClientSeq(uint32_t clientId, uint64_t seq, bool isVcn = false);
+    void     recordClientSeq(uint32_t clientId, uint64_t seq, SeqQueue q = kSeqGfx);
     void     invalidateAllVmids();
     uint32_t rebindActiveGfxVmidsAfterWake(bool hadVcnOff, bool forceRebind);
     void     enableFaultDefaultPage(bool allowDuringWake = false);
@@ -81,6 +88,7 @@ public:
     void     waitHwIdle(uint32_t timeoutMs) const;
 
     /* Diagnostics */
+    UmaPools umaPools() const;
     uint64_t gttUsedBytes() const { return fWiredBytes; }
     uint64_t ptUsedCount() const { return fPtUsed; }
     uint64_t ptCapCount() const { return kMaxPtPages; }
@@ -94,6 +102,7 @@ public:
     uint64_t ptCacheHits() const { return fPtCacheHits; }
     uint64_t boNoMem() const { return __atomic_load_n(&fBoNoMem, __ATOMIC_RELAXED); }
     uint64_t boNoRes() const { return __atomic_load_n(&fBoNoRes, __ATOMIC_RELAXED); }
+    uint64_t wiredCapHits() const { return __atomic_load_n(&fWiredCapHits, __ATOMIC_RELAXED); }
     uint64_t vmBatchCalls() const { return __atomic_load_n(&fVmBatchCalls, __ATOMIC_RELAXED); }
     uint64_t vmBatchOps() const { return __atomic_load_n(&fVmBatchOps, __ATOMIC_RELAXED); }
     bool     mmhubEnabled() const { return fMmhubOn; }
@@ -103,6 +112,7 @@ public:
     int  vmFragEnabled{1};
     int  boContigEnabled{1};
     int  boContigMaxKb{static_cast<int>(kContigDefaultMaxKb)};
+    int  umaBudgetMb{0}; /* 0 = auto 75% of physical RAM (Apple Silicon style) */
 
 private:
     struct BoMapRange {
@@ -150,7 +160,8 @@ private:
         bool     tlbDirty{false};
         bool     mmTlbDirty{false};
         bool     mmhubBound{false};
-        uint64_t lastGcSeq{0};
+        uint64_t lastGfxSeq{0};
+        uint64_t lastCompSeq{0};
         uint64_t lastVcnSeq{0};
         BoEntry *bos{nullptr};
         PtRetireList pendingRetire{};
@@ -162,10 +173,11 @@ private:
     int  allocPtPage(uint32_t ownerClient);
     void freePtPage(int idx);
     void detachPtPageLocked(int idx, PtRetireList &retire);
-    void waitClientSeqs(uint64_t gcSeq, uint64_t vcnSeq, uint64_t timeoutNs) const;
+    void waitClientSeqs(uint64_t gfxSeq, uint64_t compSeq, uint64_t vcnSeq, uint64_t timeoutNs) const;
     void flushAndReleaseRetireList(PtRetireList &retire, uint32_t gfxVmid, uint32_t mmVmid,
                                    IOMemoryDescriptor *extraBo,
-                                   uint64_t extraGcSeq = 0ull, uint64_t extraVcnSeq = 0ull);
+                                   uint64_t extraGfxSeq = 0ull, uint64_t extraCompSeq = 0ull,
+                                   uint64_t extraVcnSeq = 0ull);
     void unmapRangeLocked(ClientVm &c, uint64_t &gpuVa, uint64_t &remBytes, PtRetireList &retire);
     void flushGfxhubTlbEng17(uint32_t vmid, bool allowDuringWake = false);
     void flushMmhubTlbEng17(uint32_t vmid, bool allowDuringWake = false);
@@ -210,6 +222,7 @@ private:
     uint32_t fTlbCoalesced{0};
     volatile uint64_t fBoNoMem{0};
     volatile uint64_t fBoNoRes{0};
+    volatile uint64_t fWiredCapHits{0};
     volatile uint64_t fVmBatchCalls{0};
     volatile uint64_t fVmBatchOps{0};
 };

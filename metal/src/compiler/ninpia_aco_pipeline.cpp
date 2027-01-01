@@ -71,7 +71,7 @@ extern bool ninpia_m15b_opt_enabled();
 
 namespace {
 
-constexpr const char *kCompilerRev = "phx-aco-mesa-85fda3b3-gfx1103-v51";
+constexpr const char *kCompilerRev = "phx-aco-mesa-85fda3b3-gfx1103-v52";
 constexpr uint32_t kGfx11PrefetchDist    = 3u;    /* Mesa ac_gpu_info.c:1635 (GFX11) */
 constexpr uint32_t kBufSizeTableOff      = 256u;  /*  32 * 8 bytes */
 constexpr uint32_t kTexSrdTableOff       = 512u;  /* 128 * 32 bytes */
@@ -4637,7 +4637,14 @@ void ninpia_nir_run_gfx11_late_mem_opts(nir_shader *nir) {
         }
     }
 
-    NINPIA_PROF_PASS("late:opt_algebraic_late", NIR_PASS(_, nir, nir_opt_algebraic_late));
+    for (int late_iter = 0; late_iter < 4; ++late_iter) {
+        bool late_prog = false;
+        NINPIA_PROF_PASS("late:opt_algebraic_late", NIR_PASS(late_prog, nir, nir_opt_algebraic_late));
+        if (!late_prog) break;
+        NINPIA_PROF_PASS("late:const_fold_iter", NIR_PASS(_, nir, nir_opt_constant_folding));
+        NINPIA_PROF_PASS("late:copy_prop_iter", NIR_PASS(_, nir, nir_opt_copy_prop));
+        NINPIA_PROF_PASS("late:dce_iter", NIR_PASS(_, nir, nir_opt_dce));
+    }
     if (ac_nir_might_lower_bit_size(nir)) {
         nir_divergence_analysis(nir);
         enum amd_gfx_level gfx_level = GFX11;
@@ -5097,6 +5104,7 @@ static int compile_metallib_compute_impl(ninpia_compiler_t *c,
                                                                  NINPIA_COMPILER_CHIP_GFX1103, out);
             free(blob);
             if (drc == 0) {
+                ninpia_shader_populate_tex_masks(out);
                 record_into_archive(out);
                 return 0; /* BinaryArchive hit! */
             }
@@ -5116,6 +5124,7 @@ static int compile_metallib_compute_impl(ninpia_compiler_t *c,
         rc = ninpia_shader_cache_load(impl->cache_dir.c_str(), key_hex,
                                    NINPIA_COMPILER_CHIP_GFX1103, out);
         if (rc == 0) {
+            ninpia_shader_populate_tex_masks(out);
             record_into_archive(out);
             return 0; /* Cache hit! */
         }
@@ -5997,6 +6006,7 @@ static int compile_metallib_compute_impl(ninpia_compiler_t *c,
     out->nir_text        = nir_text_guard.release();
     memcpy(out->bindings, bindings_tmp, sizeof(bindings_tmp));
     out->num_bindings        = nb;
+    ninpia_shader_populate_tex_masks(out);
     memcpy(out->inline_sampler_srds, inline_sampler_srds_tmp, sizeof(inline_sampler_srds_tmp));
     out->num_inline_samplers = num_inline_samplers_tmp;
     out->is_object           = (want_stage == nm::air::AirStage::Object);

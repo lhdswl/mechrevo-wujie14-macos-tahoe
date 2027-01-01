@@ -18,11 +18,11 @@
 
 | Subsystem | Verified Live Metrics & Capabilities |
 |---|---|
-| **Native Metal 3.2** (`NinpiaMTLDriver`) | Direct `AIR → Mesa NIR → ACO GFX11.0.3` native ISA compilation with zero translation runtime; full `WindowServer` takeover, MetalFX, WMMA, MTLIO, `MTLResidencySet`, Adaptive Burst CB Coalescing, 16-slot pipeline, ARC-safe 16-BO batched inline reap (`-86.8%` kernel free traps), 512 MiB IOSurface cache, opt-in `NINPIA_GFX_NGG_WGP=1` RDNA 3 WGP mode |
+| **Native Metal 3.2** (`NinpiaMTLDriver`) | Direct `AIR → Mesa NIR → ACO GFX11.0.3` native ISA compilation with zero translation runtime; **Geekbench 7.1.0 Metal `34,908` peak** (`0` faults / `0` kills); **HTILE Hi-Z / Fast Depth Clear + Compute Expand**, **PWS zero-bubble hardware barriers**, full `WindowServer` takeover, MetalFX, WMMA, MTLIO, `MTLResidencySet`, Adaptive Burst CB Coalescing, 16-slot pipeline, ARC-safe 16-BO batched inline reap (`-86.8%` kernel free traps), 512 MiB IOSurface cache; dynamic unified memory pool (75% RAM, **12 GiB UMA / 8 GiB max BO** on 16 GiB) + **`>= 2 GB` reported VRAM floor**; live AC microbench `128×1080p IOSurf+Clear 1.18 ms/frame`, `PSO compile 93.4 ms` |
 | **VCN 4.0.2 HW Codecs** (`VideoToolbox`) | System-wide **H.264 / HEVC (8&10-bit 4K) / VP9 (8&10-bit) / AV1 (8&10-bit 4K)** hardware decode & encode with 16-slot IOSurface GPUVM zero-copy LRU; 7-profile live PSNR scorecard **7/7 PASS**: `AV1 8b 1080p 175.0 fps`, `AV1 10b 1080p 158.1 fps`, `AV1 10b 4K 41.9 fps`, `HEVC 8b 1080p 85.9 fps` (`stuck=0`, `MMHUB fault=0x0`) |
-| **DCN 3.1.4 4-Head Display** (`NinpiaDisplay`) | Built-in eDP `2880×1800@120Hz` + HDMI 2.0 + dual USB-C DP Alt Mode (4-head 4K60); VMID15 zero-copy scanout (including 4-head 10-bit `'l10r'`, `~11 µs` flip); hardware ProMotion DRR v2.1 (`48↔60/120 Hz` + 20 Hz idle `vbl_relax`); zero-FPU `MPCC_OGAM` Gamma LUT v2 + 4-preset `MPC_OUT0_CSC` hardware color matrix; tear-free single-unveil wake |
-| **True S0i3 & Power** (`NinpiaS0ix` + `NinpiaKMD`) | Clamshell true hardware S0i3 standby **`< 0.5 W`**; 0-WRMSR idle per-core CLPC + embedded native AMD CPPC MSR engine; Software-Defined Virtual E-Core cluster (`6P+2E` / `7P+1E`); Battery steady-state `vcn_boost=0` (zero idle SoC lift) + automatic 2400 MHz editing/AC boost; 2-tier SMU poll backoff + 10 ms fast GFXOFF + lazy empty-PT retention (`-99.7%` desktop `PT_RECLAIM`) |
-| **Automated Verification** | `make test` runs all **ASan+UBSan unit suites**, host Tahoe KC **100% KPI symbol resolution**, **VRAM non-overlap & sysctl/CLI contract prover** (`audit_contracts.py`), and **clean-room license audit** (`audit_cleanroom.py`); live `verify_ninpia.sh` **32/32 PASS** and `test_ninpia_hil.sh` **25/25 PASS** |
+| **DCN 3.1.4 4-Head Display** (`NinpiaDisplay`) | Dynamic UEFI GOP/HUBP0 native panel & refresh detection + `DisplayProductID=0x717` + **universal zero-FPU `DSCL0` 64-phase hardware HiDPI scaling** (16:10 / 16:9 / 3:2 panels, e.g. `1280×800 / 1440×900 / 1680×1050 / 1920×1200` HiDPI @ 120/60 Hz on 2880×1800) + 4-head 4K60 external displays; **100% VMID15 zero-copy scanout** across both native and scaled modes (incl. 10-bit `'l10r'`, `~12 µs` flip); hardware ProMotion DRR v2.1 (`48↔60/120 Hz` + `vbl_relax` + C3-tolerant OTG phase lock); zero-FPU `MPCC_OGAM` Gamma LUT v2 + 4-preset `MPC_OUT0_CSC` color matrix |
+| **True S0i3 & Power** (`NinpiaS0ix` + `NinpiaKMD`) | Clamshell true hardware S0i3 standby **`< 0.5 W`** with automatic cold-boot host eDP plan capture (`ninpiadmub edpcapture` + dynamic 1/2/4-lane training) for any panel; 0-WRMSR idle per-core CLPC + embedded native AMD CPPC MSR engine; full-speed AC CLPC (`EPP 0/16`, AC thermal derate raised to `95 °C` matching Phoenix `100 °C` TjMax — **`1.044 TFLOP/s` Zen 4 AVX2**); Battery Software-Defined Virtual E-Core cluster (`6P+2E` / `7P+1E`) + `15 W` quiet wall + `vcn_boost=0` (auto-lifts to 2400 MHz / 28 W for editing); 2-tier SMU poll backoff + 10 ms fast GFXOFF + lazy empty-PT retention (`PT_HITS 98.6%`) |
+| **Automated Verification** | `make test` runs all **ASan+UBSan unit suites**, host Tahoe KC **100% KPI symbol resolution**, **VRAM non-overlap & sysctl/CLI contract prover** (`audit_contracts.py`), and **clean-room license audit** (`audit_cleanroom.py`); live `verify_ninpia.sh` **35/35 PASS** and `test_ninpia_hil.sh` **25/25 PASS** |
 
 ---
 
@@ -34,7 +34,7 @@
 |---|---|---|---|---|
 | **Phoenix1** (Ryzen 7040) | `1002:15BF` | AMD Radeon 780M / 760M | 12 CU / 8 CU | Live full-stack verified (780M) |
 | **Hawk Point** (Ryzen 8040) | `1002:15BF` (rev `0xD0+`) / `1002:1900` | AMD Radeon 780M / 760M | 12 CU / 8 CU | Auto-detected architecture compatible |
-| **Phoenix2** (Ryzen 7540U / 8540U) | `1002:15C8` | AMD Radeon 740M | 4 CU | Auto-detected architecture compatible |
+| **Phoenix2** (Ryzen 7540U / 8540U) | `1002:15C8` | AMD Radeon 740M | 4 CU | Auto-detected with automatic `gc_11_0_4` / `psp_13_0_11` firmware selection |
 
 - **Target OS**: macOS Tahoe 26.x (`x86_64`), userspace deployment target `mmacosx-version-min=15.0`.
 - **Firmware**: Unmodified AMD Phoenix microcode `.bin` files from upstream `linux-firmware/amdgpu` plus the host's ACPI `VFCT` VBIOS (`vbios.bin`) are required at runtime and are not distributed in this source repository.
@@ -51,7 +51,7 @@
 | **Native Metal 3.2** | `NinpiaMTLDriver.bundle` | `com.ninpia.NinpiaMTLDriver` | `NinpiaMTLDevice` native Metal 3.2 (`AIR → NIR → ACO GFX11.0.3`), ARC-safe inline 16-BO batch reap, Adaptive Burst CB Coalescing, 16-slot pipeline, 512 MiB IOSurface cache, sandbox-aware `.phxaco` shader cache |
 | **VCN 4.0.2 Codecs** | `NinpiaVADriver.bundle`<br>`NinpiaAV1VideoDecoder.bundle`<br>`NinpiaAV1VideoEncoder.bundle` | `com.ninpia.*` | VideoToolbox H.264 / HEVC (8&10-bit 4K) / VP9 (8&10-bit) / AV1 (8&10-bit 4K) hardware decode & encode, recursive-mutex reentrancy safety, zero-copy bitstream output, 16-slot IOSurface GPUVM LRU cache |
 | **CLI & Zero-Wakeup Daemons** | `ninpiactl`, `ninpiabringup`, `ninpiadmub`, `ninpias0ixd`, `ninpiappcd`, `ninpiahdmid`, `ninpiaboot.sh` | `/Users/Shared/ninpia/bin/` | Hardware CLI, fail-safe cold-boot orchestrator, DCN/DMUB tools, 0-wakeup-while-awake S0i3 daemon, event-driven C++ power/CLPC/AWDL/VCN adaptive daemon (`IOPS` + `kqueue`) |
-| **Menu Bar Control Center** | `NinpiaBar.app` | `com.ninpia.NinpiaBar` | Live power/thermal/VCN/DRR/CSC HUD, customizable Virtual E-Core background cage (`off/cloud/standard/custom` + custom allow/deny dialog), 100%-occluded app auto-hide on Battery, one-click health & stale-mapping diagnostics |
+| **Menu Bar Control Center** | `NinpiaBar.app` | `com.ninpia.NinpiaBar` | Live power/thermal/GPU-UMA/VCN/DRR/DSCL0/CSC HUD, customizable Virtual E-Core background cage (`off/cloud/standard/custom` + allow/deny dialog), 100%-occluded app auto-hide on Battery, one-click health repair & Desktop diagnostics bundle export |
 
 ---
 
@@ -85,28 +85,32 @@ make test
 make preflight
 ```
 
-### 3. Install, Update, Rollback & Hardware-in-the-Loop Verification
+### 3. Install, Upgrade from Prior Versions, Rollback & HIL Verification
 
-```bash
-# First-time atomic install & cutover (auto-detects OpenCore ESP, verifies required microcode,
-# auto-extracts host ACPI VFCT VBIOS, and backs up config.plist/AuxKC; pass OC_EFI_DEV=/dev/diskXsY if multiple ESPs)
-sudo bash scripts/install_ninpia.sh --cutover
-
-# Userspace hot-update (Metal / VCN / tools / daemons / NinpiaBar)
-sudo bash scripts/install_ninpia.sh --userspace
-
-# Full update (stages kexts, AuxKC & OpenCore EFI with automatic backup)
-sudo bash scripts/install_ninpia.sh --update
-
-# One-command rollback to pre-ninpia backup
-sudo bash scripts/rollback_ninpia.sh
-
-# Post-reboot full verification (baseline + 25/25 HIL + live contracts + perf/power bench)
-bash scripts/verify_ninpia.sh
-sudo bash scripts/test_ninpia_hil.sh
-make contracts
-bash scripts/bench_ninpia_suite.sh --all
-```
+- **Fresh install OR one-command migration from legacy `mechrevo-wujie14-macos-tahoe` (`Phx*` stack)**:
+  ```bash
+  # Auto-detects OpenCore ESP, verifies required microcode, extracts host ACPI VFCT VBIOS,
+  # disables legacy conflicting kexts/daemons, and pins a permanent pre-ninpia backup
+  # (pass OC_EFI_DEV=/dev/diskXsY on multi-ESP systems)
+  sudo bash scripts/install_ninpia.sh --cutover
+  ```
+- **Upgrade from an earlier `ninpia` commit to `v1.0.0`** (no need to re-run `make deps`):
+  ```bash
+  git pull --ff-only
+  make build && make test
+  sudo bash scripts/install_ninpia.sh --update   # updates kexts + AuxKC + bundles; reboot afterward
+  ```
+- **Userspace-only hot-update (Metal / VCN / tools / daemons / NinpiaBar)**:
+  ```bash
+  sudo bash scripts/install_ninpia.sh --userspace
+  ```
+- **Rollback & post-reboot verification**:
+  ```bash
+  sudo bash scripts/rollback_ninpia.sh           # 1-command full rollback
+  bash scripts/verify_ninpia.sh                  # baseline checks (35/35)
+  sudo bash scripts/test_ninpia_hil.sh           # 25/25 hardware-in-the-loop stress suite
+  make contracts && bash scripts/bench_ninpia_suite.sh --all
+  ```
 
 ---
 

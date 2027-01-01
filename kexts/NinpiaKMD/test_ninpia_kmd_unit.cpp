@@ -390,6 +390,115 @@ int main() {
         assert(shouldReclaimEmptyPt(4096u));
     }
 
-    std::printf("PASS: test_ninpia_kmd_unit (SMU DPM+Race+IdleBackoff+VcnWatchdog, Adaptive GFXOFF, Batch VM sel14, LazyPT, PTE_FRAG+Split, Contig Backoff, IH v6.0, VMID Evict, VCN4 DPG/Isolation, GFX11 SQ_CMD/ENG1/S0i3-VMID/CanonVA/IB, CP_DEBUG/MSI/FaultDecode)\n");
+    /* 17. Hardware Async Compute (Comp0) Isolation & Safety Policies (Build 110) */
+    {
+        /* Strict ip_type whitelist */
+        assert(isValidSubmitIpType(0u));
+        assert(isValidSubmitIpType(1u));
+        assert(isValidSubmitIpType(7u));
+        assert(!isValidSubmitIpType(2u));
+        assert(!isValidSubmitIpType(6u));
+        assert(!isValidSubmitIpType(99u));
+
+        /* 3-engine retired memory safety (never unwire while Comp0 OR Gfx0 OR VCN in flight) */
+        assert(canReleaseRetiredMemory3(10u, 20u, 5u, 10u, 20u, 5u));
+        assert(!canReleaseRetiredMemory3(10u, 20u, 5u, 9u, 20u, 5u));
+        assert(!canReleaseRetiredMemory3(10u, 20u, 5u, 10u, 19u, 5u));
+        assert(!canReleaseRetiredMemory3(10u, 20u, 5u, 10u, 20u, 4u));
+        assert(canReleaseRetiredMemory3(10u, 0u, 0u, 10u, 0u, 0u));
+
+        /* Dual-queue (Gfx0 + Comp0) GFXHUB VMID eviction safety */
+        const uint32_t owners[4] = {1u, 2u, 3u, 4u};
+        const uint64_t gfxSeq[4]  = {100u, 105u, 110u, 120u};
+        const uint64_t compSeq[4] = {200u,  90u, 150u, 115u};
+        /* Slot 1 retired on BOTH Gfx0(<=105) and Comp0(<=100), while slot 0 still busy on Comp0(200)! */
+        auto pFree = selectGcVmidSlot(owners, gfxSeq, compSeq, 4u, 0u, 105u, 100u);
+        assert(pFree.ready && pFree.slot == 1u && pFree.waitSeq == 0ull);
+        /* All slots busy on at least one queue -> wait for earliest unretired seq (slot 0 gfx=100 vs slot 1 gfx=105) */
+        auto pBusy = selectGcVmidSlot(owners, gfxSeq, compSeq, 4u, 0u, 95u, 95u);
+        assert(!pBusy.ready && pBusy.slot == 0u && pBusy.waitSeq == 100u);
+        /* Gfx0 retired everywhere (>=120) but Comp0 still in flight on all slots -> picks min Comp0 seq (slot 1 = 102) */
+        const uint64_t compBusy[4] = {200u, 102u, 150u, 115u};
+        auto pCompBusy = selectGcVmidSlot(owners, gfxSeq, compBusy, 4u, 0u, 120u, 100u);
+        assert(!pCompBusy.ready && pCompBusy.slot == 1u && pCompBusy.waitSeq == 102u);
+
+        /* Comp0 EOP MSI proof & wait sleep selection */
+        assert(!shouldMarkCompIrqProven(false, true, 50u, 50u));
+        assert(!shouldMarkCompIrqProven(true, false, 50u, 50u));
+        assert(!shouldMarkCompIrqProven(true, true, 49u, 50u));
+        assert(shouldMarkCompIrqProven(true, true, 50u, 50u));
+        /* Gfx wait uses 16 ms fallback once MSI proven, while Comp0 stays on 250 us fast poll until Comp0 MSI proven */
+        assert(selectWaitSleepUs(true, 10u, 5u, false, false, 16000, 250) == 16000u);
+        assert(selectWaitSleepUs(true, 10u, 5u, true,  false, 16000, 250) == 250u);
+        assert(selectWaitSleepUs(true, 10u, 5u, true,  true,  16000, 250) == 16000u);
+        assert(selectWaitSleepUs(true, 5u,  5u, true,  true,  16000, 250) == 250u);
+
+        /* S0i3 wake timeout disables optional Comp0 (0) without disabling Gfx0 (1) */
+        assert(shouldDisableQueueOnWakeTimeout(0u));
+        assert(!shouldDisableQueueOnWakeTimeout(1u));
+    }
+
+    /* 18. Comp0 MEC Ring Alignment, Wraparound Guard & Strict Hang Isolation (Build 111) */
+    {
+        /* Wraparound pad prevents MEC packet from straddling end of ring */
+        assert(computeRingWrapPadDwords(0ull, 4096u, 256u) == 0u);
+        assert(computeRingWrapPadDwords(3840ull, 4096u, 256u) == 0u);
+        assert(computeRingWrapPadDwords(3900ull, 4096u, 256u) == 196u);
+        assert(computeRingWrapPadDwords(1000ull, 1024u, 256u) == 24u);
+        assert(computeRingWrapPadDwords(768ull, 1024u, 256u) == 0u);
+        /* 256-dw align_mask=0xff chunk alignment */
+        assert(computeRingAlignPadDwords(0ull) == 0u);
+        assert(computeRingAlignPadDwords(8ull) == 248u);
+        assert(computeRingAlignPadDwords(256ull) == 0u);
+        assert(computeRingAlignPadDwords(257ull) == 255u);
+        assert(computeRingAlignPadDwords(4096ull) == 0u);
+        /* Comp0 (q=0) NEVER escalates to global SQ_CMD killAll, whereas Gfx0 (q=1) still does on pass >= 2 */
+        assert(!shouldEscalateHangKillAll(0u, 1u, 9u, 8u));
+        assert(!shouldEscalateHangKillAll(0u, 2u, 9u, 8u));
+        assert(!shouldEscalateHangKillAll(0u, 5u, 0u, 8u));
+        assert(!shouldEscalateHangKillAll(1u, 1u, 9u, 8u));
+        assert(shouldEscalateHangKillAll(1u, 2u, 9u, 8u));
+        assert(shouldEscalateHangKillAll(1u, 1u, 0u, 8u));
+        /* Comp0 quarantines offline after 2 failed passes; Gfx0 never self-disables */
+        assert(!shouldQuarantineHungQueue(0u, 1u));
+        assert(shouldQuarantineHungQueue(0u, 2u));
+        assert(!shouldQuarantineHungQueue(1u, 2u));
+        assert(!shouldQuarantineHungQueue(1u, 16u));
+    }
+
+    /* 19. Dynamic Unified Memory (UMA/GTT) Pool & >= 2 GB Reported VRAM Policy */
+    {
+        const auto p16 = computeUmaPools(16ull << 30, 0);
+        assert(p16.gttCap == (12ull << 30));
+        assert(p16.gttMaxBo == (8ull << 30));
+        assert(p16.sysWiredCap == ((16ull << 30) * 4ull) / 5ull);
+
+        const auto p32 = computeUmaPools(32ull << 30, 0);
+        assert(p32.gttCap == (24ull << 30));
+        assert(p32.gttMaxBo == (16ull << 30));
+        assert(p32.sysWiredCap >= p32.gttCap);
+
+        const auto p64 = computeUmaPools(64ull << 30, 0);
+        assert(p64.gttCap == (48ull << 30));
+        assert(p64.gttMaxBo == (32ull << 30));
+        assert(isValidGpuVaRange(0xFFFF800000000000ull, 16ull << 30, p32.gttMaxBo));
+        assert(!isValidGpuVaRange(0xFFFF800000000000ull, (16ull << 30) + 4096ull, p32.gttMaxBo));
+
+        /* Explicit sysctl override clamping [2048..49152] MiB */
+        const auto pOv = computeUmaPools(16ull << 30, 6144);
+        assert(pOv.gttCap == (6144ull << 20) && pOv.gttMaxBo == (4096ull << 20));
+        assert(computeUmaPools(16ull << 30, 512).gttCap == (2048ull << 20));
+        assert(computeUmaPools(16ull << 30, 99999).gttCap == (49152ull << 20));
+
+        /* Reported VRAM: 2048 MB floor on 512M/1G BIOS UMA, preserves real 2G/4G/8G UMA, honors override */
+        assert(computeReportedVramMb(512ull << 20, 0)  == 2048u);
+        assert(computeReportedVramMb(1024ull << 20, 0) == 2048u);
+        assert(computeReportedVramMb(2048ull << 20, 0) == 2048u);
+        assert(computeReportedVramMb(4096ull << 20, 0) == 4096u);
+        assert(computeReportedVramMb(8192ull << 20, 0) == 8192u);
+        assert(computeReportedVramMb(512ull << 20, 4096) == 4096u);
+    }
+
+    std::printf("PASS: test_ninpia_kmd_unit (SMU DPM+Race+IdleBackoff+VcnWatchdog, Adaptive GFXOFF, Batch VM sel14, LazyPT, Comp0 Isolation/VMID/MSI/Wake/WrapAlign/Quarantine, PTE_FRAG+Split, Contig Backoff, IH v6.0, VMID Evict, VCN4 DPG/Isolation, GFX11 SQ_CMD/ENG1/S0i3-VMID/CanonVA/IB, CP_DEBUG/MSI/FaultDecode, Dynamic UMA/GTT + >=2GB VRAM)\n");
     return 0;
 }

@@ -187,6 +187,9 @@ static inline EcoreConfig parseEcoreConfig(const std::string &sel,
 }
 
 static inline int parseManualEpp(const std::string &cppc_mode) {
+    if (cppc_mode == "perf" || cppc_mode == "max") return 0;
+    if (cppc_mode == "balanced") return 128;
+    if (cppc_mode == "powersave") return 192;
     if (cppc_mode.rfind("epp ", 0) != 0) return -1;
     std::string rest = trimAscii(cppc_mode.substr(4));
     int v = -1;
@@ -264,7 +267,10 @@ static inline ClpcPlan evalClpcPlan(bool eff_is_batt,
 
     int rt_dc = 16, fg_dc = 56, norm_dc = 144, util_dc = 192, bg_dc = 200;
     int max_fg = 156, max_norm = 128, bg_cap = 1;
-    int rt_ac = 0, fg_ac = 16, norm_ac = 64, util_ac = 128, bg_ac = 176;
+    // AC power: keep RT/FG at EPP=0 and NORM at EPP=16 (on AMD Phoenix SMU 13.0.4, EPP=64
+    // costs ~19-24% boost on terminal/compiler/compute workloads classified as NORM under
+    // XCPM use_task_qos=2), while UTIL=128 / BG=176 keep background daemons calm.
+    int rt_ac = 0, fg_ac = 0, norm_ac = 16, util_ac = 128, bg_ac = 176;
 
     if (clpc_mode == "0") {
         p.clpc_val = 0;
@@ -274,7 +280,7 @@ static inline ClpcPlan evalClpcPlan(bool eff_is_batt,
         p.clpc_val = 2;
         rt_dc = 16; fg_dc = 32; norm_dc = 112; util_dc = 160; bg_dc = 192;
         max_fg = 0; max_norm = 180; bg_cap = 1;
-        rt_ac = 0; fg_ac = 0; norm_ac = 32; util_ac = 96; bg_ac = 160;
+        rt_ac = 0; fg_ac = 0; norm_ac = 0; util_ac = 64; bg_ac = 128;
     } else if (clpc_mode == "eco") {
         p.clpc_val = 2;
         if (auto_boost_active) {

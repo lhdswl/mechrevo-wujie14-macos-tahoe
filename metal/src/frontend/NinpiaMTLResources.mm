@@ -96,7 +96,13 @@ static inline bool ninpia_dcc_format_supported(MTLPixelFormat fmt)
     case MTLPixelFormatRGBA8Unorm_sRGB:
     case MTLPixelFormatBGR10A2Unorm:
     case MTLPixelFormatRGB10A2Unorm:
+    case MTLPixelFormatRG11B10Float:
+    case MTLPixelFormatRG16Float:
+    case MTLPixelFormatR32Float:
     case MTLPixelFormatRGBA16Float:
+    case MTLPixelFormatRGBA16Unorm:
+    case MTLPixelFormatRG32Float:
+    case MTLPixelFormatRGBA32Float:
         return true;
     default:
         return false;
@@ -570,21 +576,17 @@ gfx11_sampler_border_t ninpia_map_sampler_border(MTLSamplerBorderColor c)
     }
     ninpia_bo_t *dropBo = nullptr;
     uint64_t freed = 0ull;
-    @synchronized(self) {
-        if (_purgeableState != MTLPurgeableStateVolatile) {
-            return 0ull;
-        }
-        if (minAgeNs > 0ull && !ninpia_mem_age_expired(nowNs, _volatileSinceNs, minAgeNs)) {
-            return 0ull;
-        }
-        if (_bo && _ownsBo && !_heap && !_zeroCopy && !_slabAlloc.pool) {
-            dropBo = _bo;
-            freed = dropBo->size;
-            _bo = nullptr;
-            _purgeableState = MTLPurgeableStateEmpty;
-            _volatileSinceNs = 0ull;
-        }
+    os_unfair_lock_lock(&_stateLock);
+    if (_purgeableState == MTLPurgeableStateVolatile &&
+        !(minAgeNs > 0ull && !ninpia_mem_age_expired(nowNs, _volatileSinceNs, minAgeNs)) &&
+        _bo && _ownsBo && !_heap && !_zeroCopy && !_slabAlloc.pool) {
+        dropBo = _bo;
+        freed = dropBo->size;
+        _bo = nullptr;
+        _purgeableState = MTLPurgeableStateEmpty;
+        _volatileSinceNs = 0ull;
     }
+    os_unfair_lock_unlock(&_stateLock);
     if (dropBo) {
         if (_device) {
             [_device ninpiaUnregisterVolatileResource:self];
@@ -607,39 +609,36 @@ gfx11_sampler_border_t ninpia_map_sampler_border(MTLSamplerBorderColor c)
     ninpia_bo_t *dropBo = nullptr;
     bool regVol = false;
     bool unregVol = false;
-    @synchronized(self) {
-        prev = _purgeableState;
-        if (state == MTLPurgeableStateKeepCurrent) {
-            return prev;
+    os_unfair_lock_lock(&_stateLock);
+    prev = _purgeableState;
+    if (state == MTLPurgeableStateKeepCurrent || prev == MTLPurgeableStateEmpty) {
+        os_unfair_lock_unlock(&_stateLock);
+        return (prev == MTLPurgeableStateEmpty) ? MTLPurgeableStateEmpty : prev;
+    }
+    if (state == MTLPurgeableStateEmpty) {
+        if (_bo && _ownsBo && !_heap && !_zeroCopy && !_slabAlloc.pool) {
+            dropBo = _bo;
+            _bo = nullptr;
         }
-        if (prev == MTLPurgeableStateEmpty) {
-            /* Metal spec: once Empty, contents are discarded and state stays Empty. */
-            return MTLPurgeableStateEmpty;
+        _purgeableState = MTLPurgeableStateEmpty;
+        _volatileSinceNs = 0ull;
+        if (prev == MTLPurgeableStateVolatile) {
+            unregVol = true;
         }
-        if (state == MTLPurgeableStateEmpty) {
-            if (_bo && _ownsBo && !_heap && !_zeroCopy && !_slabAlloc.pool) {
-                dropBo = _bo;
-                _bo = nullptr;
-            }
-            _purgeableState = MTLPurgeableStateEmpty;
-            _volatileSinceNs = 0ull;
-            if (prev == MTLPurgeableStateVolatile) {
-                unregVol = true;
-            }
-        } else if (state == MTLPurgeableStateVolatile) {
-            _purgeableState = MTLPurgeableStateVolatile;
-            _volatileSinceNs = ninpia_uptime_ns();
-            if (prev != MTLPurgeableStateVolatile && _ownsBo && !_heap && !_zeroCopy && !_slabAlloc.pool) {
-                regVol = true;
-            }
-        } else if (state == MTLPurgeableStateNonVolatile) {
-            _purgeableState = MTLPurgeableStateNonVolatile;
-            _volatileSinceNs = 0ull;
-            if (prev == MTLPurgeableStateVolatile) {
-                unregVol = true;
-            }
+    } else if (state == MTLPurgeableStateVolatile) {
+        _purgeableState = MTLPurgeableStateVolatile;
+        _volatileSinceNs = ninpia_uptime_ns();
+        if (prev != MTLPurgeableStateVolatile && _ownsBo && !_heap && !_zeroCopy && !_slabAlloc.pool) {
+            regVol = true;
+        }
+    } else if (state == MTLPurgeableStateNonVolatile) {
+        _purgeableState = MTLPurgeableStateNonVolatile;
+        _volatileSinceNs = 0ull;
+        if (prev == MTLPurgeableStateVolatile) {
+            unregVol = true;
         }
     }
+    os_unfair_lock_unlock(&_stateLock);
     if (regVol && _device) {
         [_device ninpiaRegisterVolatileResource:self];
         [_device ninpiaArmIdleTrimIfNeeded];
@@ -673,24 +672,26 @@ gfx11_sampler_border_t ninpia_map_sampler_border(MTLSamplerBorderColor c)
 - (id<MTLHeap>)heap { return _heap; }
 - (NSUInteger)heapOffset { return _heapOffset; }
 - (BOOL)isAliasable {
-    @synchronized(self) {
-        return _aliasable;
-    }
+    os_unfair_lock_lock(&_stateLock);
+    const BOOL v = _aliasable;
+    os_unfair_lock_unlock(&_stateLock);
+    return v;
 }
 - (void)makeAliasable {
     NinpiaMTLHeap *h = nil;
     NSUInteger off = 0u;
     NSUInteger sz = 0u;
-    @synchronized(self) {
-        if (_aliasable) {
-            return;
-        }
-        _aliasable = YES;
-        h = _heap;
-        off = _heapOffset;
-        sz = _heapAllocSize;
-        _heapAllocSize = 0u;
+    os_unfair_lock_lock(&_stateLock);
+    if (_aliasable) {
+        os_unfair_lock_unlock(&_stateLock);
+        return;
     }
+    _aliasable = YES;
+    h = _heap;
+    off = _heapOffset;
+    sz = _heapAllocSize;
+    _heapAllocSize = 0u;
+    os_unfair_lock_unlock(&_stateLock);
     if (h && sz > 0u) {
         [h ninpiaFreeRange:off size:sz];
     }
@@ -1205,14 +1206,42 @@ NinpiaIOSurfaceBacking *ninpia_create_iosurface_backing(NinpiaMTLDevice *device,
         }
         const struct phxn_info *info = ninpia_dev_info(device->_dev);
         const uint32_t gbAddr = info ? info->gb_addr_config : 0u;
+        static int s_htileDisabled = -1;
+        if (s_htileDisabled < 0) {
+            const char *ev = getenv("NINPIA_NO_HTILE");
+            s_htileDisabled = (ev && ev[0] == '1') ? 1 : 0;
+        }
+        ninpia_htile_elig_t helig{};
+        helig.disabled = (s_htileDisabled != 0);
+        helig.is_memoryless = (desc.storageMode == MTLStorageModeMemoryless);
+        helig.is_private = (desc.storageMode == MTLStorageModePrivate);
+        helig.has_render_target = ((desc.usage & MTLTextureUsageRenderTarget) != 0u);
+        helig.has_shader_read = ((desc.usage & MTLTextureUsageShaderRead) != 0u);
+        helig.has_shader_write = ((desc.usage & MTLTextureUsageShaderWrite) != 0u);
+        helig.has_pixel_fmt_view = ((desc.usage & MTLTextureUsagePixelFormatView) != 0u);
+        helig.usage_is_unknown = (desc.usage == MTLTextureUsageUnknown);
+        helig.is_heap_backed = false;
+        helig.is_2d_or_msaa = (desc.textureType == MTLTextureType2D ||
+                               desc.textureType == MTLTextureType2DMultisample);
+        helig.fmt_supported = (dsFmt == NINPIA_DS_FMT_D32_FLOAT ||
+                               dsFmt == NINPIA_DS_FMT_D16_UNORM ||
+                               dsFmt == NINPIA_DS_FMT_D32_FLOAT_S8_UINT);
+        helig.width = static_cast<uint32_t>(w);
+        helig.height = static_cast<uint32_t>(h);
+        helig.mip_levels = static_cast<uint32_t>(mipCount);
+        helig.array_layers = static_cast<uint32_t>(totalSlices);
+        helig.samples = static_cast<uint32_t>(sampleCnt);
+        const bool wantHtile = ninpia_htile_is_eligible(&helig);
+
         ninpia_ds_layout_t lay{};
-        if (ninpia_compute_gfx11_ds_layout_v2(dsFmt,
+        if (ninpia_compute_gfx11_ds_layout_v3(dsFmt,
                                            static_cast<uint32_t>(w),
                                            static_cast<uint32_t>(h),
                                            static_cast<uint32_t>(totalSlices),
                                            static_cast<uint32_t>(mipCount),
                                            static_cast<uint32_t>(sampleCnt),
                                            isCubeDs,
+                                           wantHtile,
                                            gbAddr,
                                            &lay) != 0 ||
             lay.total_size == 0ull) {
@@ -1303,6 +1332,11 @@ NinpiaIOSurfaceBacking *ninpia_create_iosurface_backing(NinpiaMTLDevice *device,
         _gpuVA = dsBaseGpuVa;
         _zGpuVA = lay.z_format ? ninpia_va_canonical(dsBaseGpuVa + lay.z_offset) : 0ull;
         _sGpuVA = lay.s_format ? ninpia_va_canonical(dsBaseGpuVa + lay.s_offset) : 0ull;
+        _htileEnabled = (lay.htile_enabled && lay.htile_size > 0ull) ? YES : NO;
+        _htileVA = _htileEnabled ? ninpia_va_canonical(dsBaseGpuVa + lay.htile_offset) : 0ull;
+        _htileSize = _htileEnabled ? lay.htile_size : 0ull;
+        _htileInitialized = NO;
+        _lastClearDepth = 1.0f;
         return self;
     }
 
@@ -3915,6 +3949,13 @@ NinpiaIOSurfaceBacking *ninpia_create_iosurface_backing(NinpiaMTLDevice *device,
         view->_dsLayout = _dsLayout;
         view->_zGpuVA = _zGpuVA;
         view->_sGpuVA = _sGpuVA;
+        if (_htileEnabled && !view->_isStencilView &&
+            view->_baseMipLevel == 0u && view->_baseArraySlice == 0u) {
+            view->_htileEnabled = YES;
+            view->_htileVA = _htileVA;
+            view->_htileSize = _htileSize;
+        }
+        view->_lastClearDepth = 1.0f;
         view->_swizzleMode = view->_isStencilView ? _dsLayout.s_swizzle_mode : _dsLayout.z_swizzle_mode;
         view->_epitch = view->_isStencilView ? _dsLayout.s_epitch : _dsLayout.z_epitch;
         view->_sampleable = YES;
@@ -4302,41 +4343,58 @@ NinpiaIOSurfaceBacking *ninpia_create_iosurface_backing(NinpiaMTLDevice *device,
 - (MTLTextureCompressionType)compressionType { return MTLTextureCompressionTypeLossless; }
 - (MTLResourceID)gpuResourceID
 {
-    @synchronized(self) {
-        if (_srdAlloc.pool && _srdAlloc.gpu_va != 0ull) {
-            return MTLResourceID{ ninpia_va_canonical(_srdAlloc.gpu_va) };
-        }
-        if (!_device || !_device->_srdSlabPoolInit || _gpuVA == 0ull) {
-            return MTLResourceID{ _resId };
-        }
-        uint32_t srd[8] = {};
-        if (ninpia_make_tex_srd_for_argbuf(self, srd) != 0) {
-            return MTLResourceID{ _resId };
-        }
-        ninpia_slab_alloc_t alloc{};
-        if (ninpia_slab_alloc(&_device->_srdSlabPool, 32u, 32u, &alloc) != 0) {
-            return MTLResourceID{ _resId };
-        }
-        memcpy(alloc.cpu_ptr, srd, sizeof(srd));
-        __asm__ volatile("sfence" ::: "memory");
-        _srdAlloc = alloc;
-        _srdTimeoutGen = _device->_gpuTimeoutGen.load(std::memory_order_acquire);
-        return MTLResourceID{ ninpia_va_canonical(_srdAlloc.gpu_va) };
+    const uint64_t cached = _srdCachedVa.load(std::memory_order_acquire);
+    if (cached != 0ull) {
+        return MTLResourceID{ cached };
     }
+    os_unfair_lock_lock(&_stateLock);
+    if (_srdAlloc.pool && _srdAlloc.gpu_va != 0ull) {
+        const uint64_t cva = ninpia_va_canonical(_srdAlloc.gpu_va);
+        _srdCachedVa.store(cva, std::memory_order_release);
+        os_unfair_lock_unlock(&_stateLock);
+        return MTLResourceID{ cva };
+    }
+    if (!_device || !_device->_srdSlabPoolInit || _gpuVA == 0ull) {
+        const uint64_t rid = _resId;
+        os_unfair_lock_unlock(&_stateLock);
+        return MTLResourceID{ rid };
+    }
+    uint32_t srd[8] = {};
+    if (ninpia_make_tex_srd_for_argbuf(self, srd) != 0) {
+        const uint64_t rid = _resId;
+        os_unfair_lock_unlock(&_stateLock);
+        return MTLResourceID{ rid };
+    }
+    ninpia_slab_alloc_t alloc{};
+    if (ninpia_slab_alloc(&_device->_srdSlabPool, 32u, 32u, &alloc) != 0) {
+        const uint64_t rid = _resId;
+        os_unfair_lock_unlock(&_stateLock);
+        return MTLResourceID{ rid };
+    }
+    memcpy(alloc.cpu_ptr, srd, sizeof(srd));
+    __asm__ volatile("sfence" ::: "memory");
+    _srdAlloc = alloc;
+    _srdTimeoutGen = _device->_gpuTimeoutGen.load(std::memory_order_acquire);
+    const uint64_t cva = ninpia_va_canonical(_srdAlloc.gpu_va);
+    _srdCachedVa.store(cva, std::memory_order_release);
+    os_unfair_lock_unlock(&_stateLock);
+    return MTLResourceID{ cva };
 }
 
 - (NSString *)label
 {
-    @synchronized(self) {
-        return _label;
-    }
+    os_unfair_lock_lock(&_stateLock);
+    NSString *lbl = _label;
+    os_unfair_lock_unlock(&_stateLock);
+    return lbl;
 }
 
 - (void)setLabel:(NSString *)label
 {
-    @synchronized(self) {
-        _label = [label copy];
-    }
+    NSString *cp = [label copy];
+    os_unfair_lock_lock(&_stateLock);
+    _label = cp;
+    os_unfair_lock_unlock(&_stateLock);
 }
 
 - (uint64_t)ninpiaPurgeIfVolatileOlderThanNs:(uint64_t)nowNs minAgeNs:(uint64_t)minAgeNs
@@ -4347,13 +4405,9 @@ NinpiaIOSurfaceBacking *ninpia_create_iosurface_backing(NinpiaMTLDevice *device,
     }
     ninpia_bo_t *dropBo = nullptr;
     uint64_t freed = 0ull;
-    @synchronized(self) {
-        if (_purgeableState != MTLPurgeableStateVolatile) {
-            return 0ull;
-        }
-        if (minAgeNs > 0ull && !ninpia_mem_age_expired(nowNs, _volatileSinceNs, minAgeNs)) {
-            return 0ull;
-        }
+    os_unfair_lock_lock(&_stateLock);
+    if (_purgeableState == MTLPurgeableStateVolatile &&
+        !(minAgeNs > 0ull && !ninpia_mem_age_expired(nowNs, _volatileSinceNs, minAgeNs))) {
         const bool standalone =
             (_bo && _ownsBo && !_heap && !_iosurface && !_ioBacking &&
              !_parentTexture && !_parentBuffer && !_isSparse && !_slabAlloc.pool);
@@ -4364,6 +4418,8 @@ NinpiaIOSurfaceBacking *ninpia_create_iosurface_backing(NinpiaMTLDevice *device,
             _gpuVA = 0ull;
             _zGpuVA = 0ull;
             _sGpuVA = 0ull;
+            _htileVA = 0ull;
+            _htileInitialized = NO;
             _dccMetaVA = 0ull;
             _cachedReadSrdVa.store(0ull, std::memory_order_release);
             _cachedWriteSrdVa.store(0ull, std::memory_order_release);
@@ -4373,6 +4429,7 @@ NinpiaIOSurfaceBacking *ninpia_create_iosurface_backing(NinpiaMTLDevice *device,
             _volatileSinceNs = 0ull;
         }
     }
+    os_unfair_lock_unlock(&_stateLock);
     if (dropBo) {
         if (_device) {
             [_device ninpiaUnregisterVolatileResource:self];
@@ -4395,49 +4452,49 @@ NinpiaIOSurfaceBacking *ninpia_create_iosurface_backing(NinpiaMTLDevice *device,
     ninpia_bo_t *dropBo = nullptr;
     bool regVol = false;
     bool unregVol = false;
-    @synchronized(self) {
-        prev = _purgeableState;
-        if (state == MTLPurgeableStateKeepCurrent) {
-            return prev;
+    os_unfair_lock_lock(&_stateLock);
+    prev = _purgeableState;
+    if (state == MTLPurgeableStateKeepCurrent || prev == MTLPurgeableStateEmpty) {
+        os_unfair_lock_unlock(&_stateLock);
+        return (prev == MTLPurgeableStateEmpty) ? MTLPurgeableStateEmpty : prev;
+    }
+    const bool standalone =
+        (_ownsBo && !_heap && !_iosurface && !_ioBacking &&
+         !_parentTexture && !_parentBuffer && !_isSparse && !_slabAlloc.pool);
+    if (state == MTLPurgeableStateEmpty) {
+        if (standalone && _bo) {
+            dropBo = _bo;
+            _bo = nullptr;
+            _gpuVA = 0ull;
+            _zGpuVA = 0ull;
+            _sGpuVA = 0ull;
+            _htileVA = 0ull;
+            _htileInitialized = NO;
+            _dccMetaVA = 0ull;
+            _cachedReadSrdVa.store(0ull, std::memory_order_release);
+            _cachedWriteSrdVa.store(0ull, std::memory_order_release);
+            _cachedReadSrdState.store(0u, std::memory_order_release);
+            _cachedWriteSrdState.store(0u, std::memory_order_release);
         }
-        if (prev == MTLPurgeableStateEmpty) {
-            return MTLPurgeableStateEmpty;
+        _purgeableState = MTLPurgeableStateEmpty;
+        _volatileSinceNs = 0ull;
+        if (prev == MTLPurgeableStateVolatile) {
+            unregVol = true;
         }
-        const bool standalone =
-            (_ownsBo && !_heap && !_iosurface && !_ioBacking &&
-             !_parentTexture && !_parentBuffer && !_isSparse && !_slabAlloc.pool);
-        if (state == MTLPurgeableStateEmpty) {
-            if (standalone && _bo) {
-                dropBo = _bo;
-                _bo = nullptr;
-                _gpuVA = 0ull;
-                _zGpuVA = 0ull;
-                _sGpuVA = 0ull;
-                _dccMetaVA = 0ull;
-                _cachedReadSrdVa.store(0ull, std::memory_order_release);
-                _cachedWriteSrdVa.store(0ull, std::memory_order_release);
-                _cachedReadSrdState.store(0u, std::memory_order_release);
-                _cachedWriteSrdState.store(0u, std::memory_order_release);
-            }
-            _purgeableState = MTLPurgeableStateEmpty;
-            _volatileSinceNs = 0ull;
-            if (prev == MTLPurgeableStateVolatile) {
-                unregVol = true;
-            }
-        } else if (state == MTLPurgeableStateVolatile) {
-            _purgeableState = MTLPurgeableStateVolatile;
-            _volatileSinceNs = ninpia_uptime_ns();
-            if (prev != MTLPurgeableStateVolatile && standalone) {
-                regVol = true;
-            }
-        } else if (state == MTLPurgeableStateNonVolatile) {
-            _purgeableState = MTLPurgeableStateNonVolatile;
-            _volatileSinceNs = 0ull;
-            if (prev == MTLPurgeableStateVolatile) {
-                unregVol = true;
-            }
+    } else if (state == MTLPurgeableStateVolatile) {
+        _purgeableState = MTLPurgeableStateVolatile;
+        _volatileSinceNs = ninpia_uptime_ns();
+        if (prev != MTLPurgeableStateVolatile && standalone) {
+            regVol = true;
+        }
+    } else if (state == MTLPurgeableStateNonVolatile) {
+        _purgeableState = MTLPurgeableStateNonVolatile;
+        _volatileSinceNs = 0ull;
+        if (prev == MTLPurgeableStateVolatile) {
+            unregVol = true;
         }
     }
+    os_unfair_lock_unlock(&_stateLock);
     if (regVol && _device) {
         [_device ninpiaRegisterVolatileResource:self];
         [_device ninpiaArmIdleTrimIfNeeded];
@@ -4484,24 +4541,26 @@ NinpiaIOSurfaceBacking *ninpia_create_iosurface_backing(NinpiaMTLDevice *device,
 - (id<MTLHeap>)heap { return _heap; }
 - (NSUInteger)heapOffset { return _heapOffset; }
 - (BOOL)isAliasable {
-    @synchronized(self) {
-        return _aliasable;
-    }
+    os_unfair_lock_lock(&_stateLock);
+    const BOOL v = _aliasable;
+    os_unfair_lock_unlock(&_stateLock);
+    return v;
 }
 - (void)makeAliasable {
     NinpiaMTLHeap *h = nil;
     NSUInteger off = 0u;
     NSUInteger sz = 0u;
-    @synchronized(self) {
-        if (_aliasable) {
-            return;
-        }
-        _aliasable = YES;
-        h = _heap;
-        off = _heapOffset;
-        sz = _heapAllocSize;
-        _heapAllocSize = 0u;
+    os_unfair_lock_lock(&_stateLock);
+    if (_aliasable) {
+        os_unfair_lock_unlock(&_stateLock);
+        return;
     }
+    _aliasable = YES;
+    h = _heap;
+    off = _heapOffset;
+    sz = _heapAllocSize;
+    _heapAllocSize = 0u;
+    os_unfair_lock_unlock(&_stateLock);
     if (h && sz > 0u) {
         [h ninpiaFreeRange:off size:sz];
     }
@@ -4680,31 +4739,43 @@ NinpiaIOSurfaceBacking *ninpia_create_iosurface_backing(NinpiaMTLDevice *device,
 
 - (NSString *)label
 {
-    @synchronized(self) {
-        return _label;
-    }
+    os_unfair_lock_lock(&_stateLock);
+    NSString *lbl = _label;
+    os_unfair_lock_unlock(&_stateLock);
+    return lbl;
 }
 
 - (MTLResourceID)gpuResourceID
 {
-    @synchronized(self) {
-        if (_srdAlloc.pool && _srdAlloc.gpu_va != 0ull) {
-            return MTLResourceID{ ninpia_va_canonical(_srdAlloc.gpu_va) };
-        }
-        if (!_device || !_device->_srdSlabPoolInit) {
-            return MTLResourceID{ static_cast<uint64_t>(reinterpret_cast<uintptr_t>(self)) };
-        }
-        ninpia_slab_alloc_t alloc{};
-        if (ninpia_slab_alloc(&_device->_srdSlabPool, 32u, 32u, &alloc) != 0) {
-            return MTLResourceID{ static_cast<uint64_t>(reinterpret_cast<uintptr_t>(self)) };
-        }
-        memcpy(alloc.cpu_ptr, _srd, sizeof(_srd));
-        memset(static_cast<uint8_t *>(alloc.cpu_ptr) + sizeof(_srd), 0, 32u - sizeof(_srd));
-        __asm__ volatile("sfence" ::: "memory");
-        _srdAlloc = alloc;
-        _srdTimeoutGen = _device->_gpuTimeoutGen.load(std::memory_order_acquire);
-        return MTLResourceID{ ninpia_va_canonical(_srdAlloc.gpu_va) };
+    const uint64_t cached = _srdCachedVa.load(std::memory_order_acquire);
+    if (cached != 0ull) {
+        return MTLResourceID{ cached };
     }
+    os_unfair_lock_lock(&_stateLock);
+    if (_srdAlloc.pool && _srdAlloc.gpu_va != 0ull) {
+        const uint64_t cva = ninpia_va_canonical(_srdAlloc.gpu_va);
+        _srdCachedVa.store(cva, std::memory_order_release);
+        os_unfair_lock_unlock(&_stateLock);
+        return MTLResourceID{ cva };
+    }
+    if (!_device || !_device->_srdSlabPoolInit) {
+        os_unfair_lock_unlock(&_stateLock);
+        return MTLResourceID{ static_cast<uint64_t>(reinterpret_cast<uintptr_t>(self)) };
+    }
+    ninpia_slab_alloc_t alloc{};
+    if (ninpia_slab_alloc(&_device->_srdSlabPool, 32u, 32u, &alloc) != 0) {
+        os_unfair_lock_unlock(&_stateLock);
+        return MTLResourceID{ static_cast<uint64_t>(reinterpret_cast<uintptr_t>(self)) };
+    }
+    memcpy(alloc.cpu_ptr, _srd, sizeof(_srd));
+    memset(static_cast<uint8_t *>(alloc.cpu_ptr) + sizeof(_srd), 0, 32u - sizeof(_srd));
+    __asm__ volatile("sfence" ::: "memory");
+    _srdAlloc = alloc;
+    _srdTimeoutGen = _device->_gpuTimeoutGen.load(std::memory_order_acquire);
+    const uint64_t cva = ninpia_va_canonical(_srdAlloc.gpu_va);
+    _srdCachedVa.store(cva, std::memory_order_release);
+    os_unfair_lock_unlock(&_stateLock);
+    return MTLResourceID{ cva };
 }
 
 @end
@@ -4930,6 +5001,31 @@ NinpiaIOSurfaceBacking *ninpia_create_iosurface_backing(NinpiaMTLDevice *device,
     return ninpia_archive_add_function(_device, d, l, self, e);
 }
 
+- (BOOL)addLibraryWithDescriptor:(MTLStitchedLibraryDescriptor *)descriptor
+                           error:(NSError *__autoreleasing *)error
+{
+    if (error) *error = nil;
+    if (!descriptor || !_device) {
+        if (error) {
+            *error = [NSError errorWithDomain:MTLBinaryArchiveDomain
+                                         code:MTLBinaryArchiveErrorCompilationFailure
+                                     userInfo:@{NSLocalizedDescriptionKey: @"addLibraryWithDescriptor: missing descriptor or device"}];
+        }
+        return NO;
+    }
+    NSError *stitchErr = nil;
+    id<MTLLibrary> lib = [_device newLibraryWithStitchedDescriptor:descriptor error:&stitchErr];
+    if (!lib) {
+        if (error) {
+            *error = stitchErr ?: [NSError errorWithDomain:MTLBinaryArchiveDomain
+                                                      code:MTLBinaryArchiveErrorCompilationFailure
+                                                  userInfo:@{NSLocalizedDescriptionKey: @"addLibraryWithDescriptor: stitched library build failed"}];
+        }
+        return NO;
+    }
+    return YES;
+}
+
 - (BOOL)serializeToURL:(NSURL *)url error:(NSError *__autoreleasing *)e
 {
     if (e) *e = nil;
@@ -5013,116 +5109,134 @@ NinpiaIOSurfaceBacking *ninpia_create_iosurface_backing(NinpiaMTLDevice *device,
 }
 
 - (id<MTLDevice>)device { return _device; }
-- (NSString *)label { @synchronized(self) { return _label; } }
-- (void)setLabel:(NSString *)label { @synchronized(self) { _label = [label copy]; } }
+- (NSString *)label {
+    os_unfair_lock_lock(&_lock);
+    NSString *lbl = _label;
+    os_unfair_lock_unlock(&_lock);
+    return lbl;
+}
+- (void)setLabel:(NSString *)label {
+    NSString *cp = [label copy];
+    os_unfair_lock_lock(&_lock);
+    _label = cp;
+    os_unfair_lock_unlock(&_lock);
+}
 
 - (uint64_t)allocatedSize
 {
-    @synchronized(self) {
-        return _committedAllocatedSize;
-    }
+    os_unfair_lock_lock(&_lock);
+    const uint64_t sz = _committedAllocatedSize;
+    os_unfair_lock_unlock(&_lock);
+    return sz;
 }
 
 - (NSUInteger)allocationCount
 {
-    @synchronized(self) {
-        return _pendingAllocations.count;
-    }
+    os_unfair_lock_lock(&_lock);
+    const NSUInteger cnt = _pendingAllocations.count;
+    os_unfair_lock_unlock(&_lock);
+    return cnt;
 }
 
 - (NSArray<id<MTLAllocation>> *)allAllocations
 {
-    @synchronized(self) {
-        return [_pendingAllocations allObjects];
-    }
+    os_unfair_lock_lock(&_lock);
+    NSArray<id<MTLAllocation>> *objs = [_pendingAllocations allObjects];
+    os_unfair_lock_unlock(&_lock);
+    return objs;
 }
 
 - (BOOL)containsAllocation:(id<MTLAllocation>)anAllocation
 {
     if (!anAllocation) return NO;
-    @synchronized(self) {
-        return [_pendingAllocations containsObject:anAllocation];
-    }
+    os_unfair_lock_lock(&_lock);
+    const BOOL has = [_pendingAllocations containsObject:anAllocation];
+    os_unfair_lock_unlock(&_lock);
+    return has;
 }
 
 - (void)addAllocation:(id<MTLAllocation>)allocation
 {
     if (!allocation) return;
-    @synchronized(self) {
-        [_pendingAllocations addObject:allocation];
-    }
+    os_unfair_lock_lock(&_lock);
+    [_pendingAllocations addObject:allocation];
+    os_unfair_lock_unlock(&_lock);
 }
 
 - (void)addAllocations:(const id<MTLAllocation> __unsafe_unretained *)allocations
                  count:(NSUInteger)count
 {
     if (!allocations || count == 0u) return;
-    @synchronized(self) {
-        for (NSUInteger i = 0u; i < count; ++i) {
-            if (allocations[i]) [_pendingAllocations addObject:allocations[i]];
-        }
+    os_unfair_lock_lock(&_lock);
+    for (NSUInteger i = 0u; i < count; ++i) {
+        if (allocations[i]) [_pendingAllocations addObject:allocations[i]];
     }
+    os_unfair_lock_unlock(&_lock);
 }
 
 - (void)removeAllocation:(id<MTLAllocation>)allocation
 {
     if (!allocation) return;
-    @synchronized(self) {
-        [_pendingAllocations removeObject:allocation];
-    }
+    os_unfair_lock_lock(&_lock);
+    [_pendingAllocations removeObject:allocation];
+    os_unfair_lock_unlock(&_lock);
 }
 
 - (void)removeAllocations:(const id<MTLAllocation> __unsafe_unretained *)allocations
                     count:(NSUInteger)count
 {
     if (!allocations || count == 0u) return;
-    @synchronized(self) {
-        for (NSUInteger i = 0u; i < count; ++i) {
-            if (allocations[i]) [_pendingAllocations removeObject:allocations[i]];
-        }
+    os_unfair_lock_lock(&_lock);
+    for (NSUInteger i = 0u; i < count; ++i) {
+        if (allocations[i]) [_pendingAllocations removeObject:allocations[i]];
     }
+    os_unfair_lock_unlock(&_lock);
 }
 
 - (void)removeAllAllocations
 {
-    @synchronized(self) {
-        [_pendingAllocations removeAllObjects];
-    }
+    os_unfair_lock_lock(&_lock);
+    [_pendingAllocations removeAllObjects];
+    os_unfair_lock_unlock(&_lock);
 }
 
 - (void)commit
 {
-    @synchronized(self) {
-        _committedAllocations = [_pendingAllocations copy];
-        uint64_t total = 0ull;
-        for (id<MTLAllocation> alloc in _committedAllocations) {
-            if ([alloc respondsToSelector:@selector(allocatedSize)]) {
-                total += static_cast<uint64_t>([alloc allocatedSize]);
-            }
+    os_unfair_lock_lock(&_lock);
+    NSSet<id<MTLAllocation>> *snap = [_pendingAllocations copy];
+    os_unfair_lock_unlock(&_lock);
+    uint64_t total = 0ull;
+    for (id<MTLAllocation> alloc in snap) {
+        if ([alloc respondsToSelector:@selector(allocatedSize)]) {
+            total += static_cast<uint64_t>([alloc allocatedSize]);
         }
-        _committedAllocatedSize = total;
     }
+    os_unfair_lock_lock(&_lock);
+    _committedAllocations = snap;
+    _committedAllocatedSize = total;
+    os_unfair_lock_unlock(&_lock);
 }
 
 - (void)requestResidency
 {
-    @synchronized(self) {
-        _resident = YES;
-    }
+    os_unfair_lock_lock(&_lock);
+    _resident = YES;
+    os_unfair_lock_unlock(&_lock);
 }
 
 - (void)endResidency
 {
-    @synchronized(self) {
-        _resident = NO;
-    }
+    os_unfair_lock_lock(&_lock);
+    _resident = NO;
+    os_unfair_lock_unlock(&_lock);
 }
 
 - (NSArray<id<MTLAllocation>> *)ninpiaCommittedSnapshot
 {
-    @synchronized(self) {
-        return _committedAllocations ? [_committedAllocations allObjects] : @[];
-    }
+    os_unfair_lock_lock(&_lock);
+    NSSet<id<MTLAllocation>> *snap = _committedAllocations;
+    os_unfair_lock_unlock(&_lock);
+    return snap ? [snap allObjects] : @[];
 }
 
 @end

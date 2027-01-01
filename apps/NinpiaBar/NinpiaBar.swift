@@ -176,6 +176,9 @@ struct Telemetry {
     var psrFails: Int = 0
     var vblRelaxActive: Int = 0
     var vblRelaxEnters: Int = 0
+    var dsclActive: Int = 0
+    var dsclWidth: Int = 0
+    var dsclHeight: Int = 0
 
     // VCN 4.0.2 VideoToolbox HW Decode/Encode (NinpiaKMD build 47 + NinpiaVADriver)
     var vcnUp: Int = 0
@@ -199,6 +202,8 @@ struct Telemetry {
     var gcHasFault: Bool = false
     var vmNoMem: Int = 0
     var vmNoRes: Int = 0
+    var vmWiredMb: Int = 0
+    var vmUmaMb: Int = 0
     var dcnS0i3Mask: Int = 0
     var wifiUp: Bool = false
     var staleDriverProcs: [String] = []
@@ -457,7 +462,7 @@ final class BackgroundECoreCage {
     ]
     private static let headlessBgNameSubstrings: [String] = [
         "netdisk_service", "baidunetdisk", "onedrive", "dropbox", "googledrive",
-        "language_server", "gh-"
+        "language_server", "gh-", "mdworker"
     ]
     // Immutable critical session/system process deny list (never cage even if user enters them).
     private static let criticalSystemDenyNames: [String] = [
@@ -470,7 +475,8 @@ final class BackgroundECoreCage {
     // Liquid Glass LZFSE/ARGB16F/ISIconSegmentation pipeline; promoting them to normal priority removes both
     // E-Core throttling and disk I/O throttling (empirically 2.6x-4.2x faster cold icons at 0.00 W idle cost).
     private static let uiLatencyPromoteNames: [String] = [
-        "iconservicesagent", "quicklookuiservice", "quicklookd", "quicklooksatellite"
+        "iconservicesagent", "quicklookuiservice", "quicklookd", "quicklooksatellite",
+        "thumbnailsagent", "imagethumbnailextension", "textthumbnailextension"
     ]
 
     // Strict safety exclusions: never throttle or auto-hide VPN/proxy, input methods, desktop helpers,
@@ -1536,7 +1542,12 @@ func evaluateHealth(_ t: Telemetry, inWakeGrace: Bool = false, inPowerSwitchGrac
 
     // 4. GPU Kernel Stability
     if t.hangKills > 0 || t.gcHasFault || t.vmNoMem > 0 || t.vmNoRes > 0 {
-        items.append(HealthCheckItem(level: .error, text: "🔴 GPU 内核稳定：卡死恢复 \(t.hangKills) · Fault \(t.gcFaultHex) · 显存不足 \(t.vmNoMem + t.vmNoRes)"))
+        var parts: [String] = []
+        if t.hangKills > 0 { parts.append("队列恢复 \(t.hangKills)") }
+        if t.gcHasFault { parts.append("VM Fault \(t.gcFaultHex)") }
+        let vmErrs = t.vmNoMem + t.vmNoRes
+        if vmErrs > 0 { parts.append("显存不足 \(vmErrs)") }
+        items.append(HealthCheckItem(level: .error, text: "🔴 GPU 内核稳定：\(parts.joined(separator: " · "))"))
     } else {
         items.append(HealthCheckItem(level: .ok, text: "🟢 GPU 内核稳定：0 卡死 · 0 VM Fault · 显存页表健康"))
     }
@@ -1637,6 +1648,8 @@ func collectTelemetry(vcnMonitor: VcnMonitor, staleScanner: StaleDriverScanner, 
     if let vmDiag = sysctlString("debug.ninpia_vm_diag") {
         t.vmNoMem = extractIntAfter(vmDiag, prefix: "bo_nomem=") ?? 0
         t.vmNoRes = extractIntAfter(vmDiag, prefix: "bo_nores=") ?? 0
+        t.vmWiredMb = extractIntAfter(vmDiag, prefix: "wired_mb=") ?? 0
+        t.vmUmaMb = extractIntAfter(vmDiag, prefix: "uma_mb=") ?? 0
     }
     t.gfxAllows = sysctlInt("debug.ninpia_pm_gfx_allows") ?? 0
     t.gfxWakes = sysctlInt("debug.ninpia_pm_gfx_wakes") ?? 0
@@ -1683,6 +1696,17 @@ func collectTelemetry(vcnMonitor: VcnMonitor, staleScanner: StaleDriverScanner, 
         }
         if t.zcFaults == 0, let flt = extractIntAfter(drrStat, prefix: "flt=") {
             t.zcFaults = flt
+        }
+        if let sclRange = drrStat.range(of: "scl=") {
+            let tail = String(drrStat[sclRange.upperBound...])
+            let tok = tail.split(separator: " ").first.map(String.init) ?? ""
+            t.dsclActive = tok.hasPrefix("1(") ? 1 : 0
+            if let lPar = tok.firstIndex(of: "("),
+               let xIdx = tok[lPar...].firstIndex(of: "x"),
+               let rPar = tok[xIdx...].firstIndex(of: ")") {
+                t.dsclWidth = Int(tok[tok.index(after: lPar)..<xIdx]) ?? 0
+                t.dsclHeight = Int(tok[tok.index(after: xIdx)..<rPar]) ?? 0
+            }
         }
     }
     if let gammaStat = sysctlString("debug.ninpia_fb_gamma_stat") {
@@ -2251,7 +2275,7 @@ final class TelemetryCardView: NSView {
         mainStack.addArrangedSubview(sep)
         sep.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
 
-        let keys = ["整芯 / 核心功耗", "\(NinpiaHardwareIdentity.current.gpuShort) 核显 / 温度", "VCN 硬解观察", "电池 / 实时功率", "显示 / CPPC"]
+        let keys = ["整芯 / 核心功耗", "\(NinpiaHardwareIdentity.current.gpuShort) 核显 / 显存", "VCN 硬解观察", "电池 / 实时功率", "显示 / CPPC"]
         for (idx, pair) in gridLabels.enumerated() {
             pair[0].stringValue = keys[idx]
             let row = NSStackView(views: [pair[0], pair[1]])
@@ -2295,7 +2319,13 @@ final class TelemetryCardView: NSView {
                                            totalErrs)
 
         gridLabels[0][1].stringValue = String(format: "%.1fW  (核 %.1fW · SoC %.1fW)", apuW, coreW, socW)
-        gridLabels[1][1].stringValue = String(format: "%d MHz (%d%%) · %.0f°C", t.gfxClk, t.gfxBusy, tempC)
+        if t.vmUmaMb > 0 {
+            let wiredGb = Double(t.vmWiredMb) / 1024.0
+            let umaGb = Double(t.vmUmaMb) / 1024.0
+            gridLabels[1][1].stringValue = String(format: "%dMHz(%d%%) · %.0f°C · %.1f/%.0fG", t.gfxClk, t.gfxBusy, tempC, wiredGb, umaGb)
+        } else {
+            gridLabels[1][1].stringValue = String(format: "%d MHz (%d%%) · %.0f°C", t.gfxClk, t.gfxBusy, tempC)
+        }
 
         // Row 2: Live VCN 4.0.2 Hardware Decode/Encode Monitor
         let vcnVal = gridLabels[2][1]
@@ -2354,7 +2384,8 @@ final class TelemetryCardView: NSView {
         }
         let boostText = t.cppcBoost == 1 ? "睿频开" : "睿频关"
         let hzInt = Int(round(t.displayHz))
-        gridLabels[4][1].stringValue = "\(t.displayWidth)×\(t.displayHeight) @ \(hzInt)Hz · \(eppText) \(boostText)"
+        let sclTag = (t.dsclActive == 1) ? " DSCL0" : ""
+        gridLabels[4][1].stringValue = "\(t.displayWidth)×\(t.displayHeight)\(sclTag) @ \(hzInt)Hz · \(eppText) \(boostText)"
 
         let awdlMode = ControlBridge.read("awdl") ?? "auto"
         let airStr: String
@@ -2432,7 +2463,7 @@ enum TitleStyle: Int {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private let menu = NSMenu()
-    private let cardView = TelemetryCardView(frame: NSRect(x: 0, y: 0, width: 332, height: 172))
+    private let cardView = TelemetryCardView(frame: NSRect(x: 0, y: 0, width: 364, height: 172))
     private let vcnMonitor = VcnMonitor()
     private let staleScanner = StaleDriverScanner()
     private let telemetryQueue = DispatchQueue(label: "com.ninpia.ninpiabar.telemetry", qos: .utility)
@@ -2619,7 +2650,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshNow(forceMenuUpdate: true)
         rescheduleTimer(interval: 3.0)
         updateProMotionTimer()
+
+        // One-shot AC-only App Icon cache pre-warm (0% battery cost): eliminates cold Tahoe Liquid Glass
+        // ISIconSegmentation icon pop-in when opening /Applications or Launchpad.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20.0) { [weak self] in
+            guard let self = self else { return }
+            if self.latest.battExternal && !self.iconPrewarmInFlight {
+                self.prewarmAppIcons(manual: false)
+            }
+        }
     }
+
+    private var iconPrewarmInFlight = false
+    private var prewarmIconsItem: NSMenuItem?
+    private var exportDiagItem: NSMenuItem?
+    private var exportDiagInFlight = false
 
     private func updateProMotionTimer() {
         proMotionTimer?.invalidate()
@@ -2703,6 +2748,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         repairVcnItem.target = self
         healthSub.addItem(repairVcnItem)
 
+        let prewarmItem = NSMenuItem(title: "⚡️ 预热应用图标缓存（秒开不逐个弹）", action: #selector(triggerPrewarmIcons), keyEquivalent: "")
+        prewarmItem.target = self
+        prewarmIconsItem = prewarmItem
+        healthSub.addItem(prewarmItem)
+
         let repairIconsItem = NSMenuItem(title: "🎨 重建程序坞与系统图标缓存", action: #selector(repairIcons), keyEquivalent: "")
         repairIconsItem.target = self
         healthSub.addItem(repairIconsItem)
@@ -2715,6 +2765,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let fullCheckItem = NSMenuItem(title: "🧪 在终端运行完整硬件自检报告", action: #selector(openReleaseGateCheck), keyEquivalent: "")
         fullCheckItem.target = self
         healthSub.addItem(fullCheckItem)
+
+        let diagExportItem = NSMenuItem(title: "📦 一键导出诊断日志包（提 Issue 专用）", action: #selector(exportDiagnosticsReport), keyEquivalent: "")
+        diagExportItem.target = self
+        exportDiagItem = diagExportItem
+        healthSub.addItem(diagExportItem)
 
         healthParentItem = NSMenuItem(title: "🟢 系统驱动体检：检测中…", action: nil, keyEquivalent: "")
         healthParentItem.submenu = healthSub
@@ -3836,6 +3891,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    @objc private func triggerPrewarmIcons() {
+        prewarmAppIcons(manual: true)
+    }
+
+    private func prewarmAppIcons(manual: Bool) {
+        if iconPrewarmInFlight { return }
+        iconPrewarmInFlight = true
+        prewarmIconsItem?.title = "⚡️ 正在预热应用图标缓存…"
+        let qos: DispatchQoS.QoSClass = manual ? .userInitiated : .utility
+        DispatchQueue.global(qos: qos).async { [weak self] in
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let fm = FileManager.default
+            var appPaths: [String] = []
+            for dir in ["/Applications", "/System/Applications", "/System/Applications/Utilities"] {
+                if let items = try? fm.contentsOfDirectory(atPath: dir) {
+                    for it in items where it.hasSuffix(".app") {
+                        appPaths.append("\(dir)/\(it)")
+                    }
+                }
+            }
+            let ws = NSWorkspace.shared
+            let sizes: [CGFloat] = [64, 128, 256]
+            let group = DispatchGroup()
+            let sem = DispatchSemaphore(value: 4)
+            let q = DispatchQueue(label: "com.ninpia.iconprewarm", qos: manual ? .userInitiated : .utility, attributes: .concurrent)
+            for path in appPaths {
+                sem.wait()
+                group.enter()
+                q.async {
+                    autoreleasepool {
+                        let img = ws.icon(forFile: path)
+                        for sz in sizes {
+                            var r = NSRect(x: 0, y: 0, width: sz, height: sz)
+                            _ = img.cgImage(forProposedRect: &r, context: nil, hints: nil)
+                        }
+                    }
+                    sem.signal()
+                    group.leave()
+                }
+            }
+            group.wait()
+            let dt = CFAbsoluteTimeGetCurrent() - t0
+            let cnt = appPaths.count
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.iconPrewarmInFlight = false
+                self.prewarmIconsItem?.title = String(format: "⚡️ 预热应用图标缓存（已缓存 %d 个，%.1fs）", cnt, dt)
+            }
+        }
+    }
+
     @objc private func repairIcons() {
         ControlBridge.write("repair", "repair-icons \(Int(Date().timeIntervalSince1970))")
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
@@ -3869,6 +3975,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         p.arguments = ["-e", script]
         try? p.run()
+    }
+
+    @objc private func exportDiagnosticsReport() {
+        guard !exportDiagInFlight else { return }
+        exportDiagInFlight = true
+        exportDiagItem?.title = "📦 正在收集诊断日志…"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let df = DateFormatter()
+            df.dateFormat = "yyyyMMdd-HHmmss"
+            let stamp = df.string(from: Date())
+            let desktop = (NSHomeDirectory() as NSString).appendingPathComponent("Desktop")
+            let outPath = (desktop as NSString).appendingPathComponent("ninpia-diag-\(stamp).txt")
+            let cmd = """
+            {
+              echo "=== ninpia Diagnostics Report ($(date '+%F %T %Z')) ==="
+              sw_vers 2>/dev/null || true
+              uname -a 2>/dev/null || true
+              echo ""
+              if [ -x /Users/Shared/ninpia/bin/verify_ninpia.sh ]; then
+                bash /Users/Shared/ninpia/bin/verify_ninpia.sh 2>&1 || true
+              fi
+              echo ""
+              if [ -x /Users/Shared/ninpia/bin/ninpia_diag.sh ]; then
+                bash /Users/Shared/ninpia/bin/ninpia_diag.sh 2>&1 || true
+              fi
+              echo ""
+              echo "=== SPDisplaysDataType ==="
+              system_profiler SPDisplaysDataType 2>&1 || true
+            } > "\(outPath)"
+            """
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/bash")
+            p.arguments = ["-c", cmd]
+            try? p.run()
+            p.waitUntilExit()
+            let ok = FileManager.default.fileExists(atPath: outPath)
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.exportDiagInFlight = false
+                if ok {
+                    self.exportDiagItem?.title = "📦 已导出诊断包到桌面（点击重新导出）"
+                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: outPath)])
+                } else {
+                    self.exportDiagItem?.title = "📦 一键导出诊断日志包（导出失败，请重试）"
+                }
+            }
+        }
     }
 
     @objc private func openPmWatch() {

@@ -351,13 +351,15 @@ static inline uint64_t canonicalizeGpuVa48(uint64_t va) {
 }
 
 /* Validate a 48-bit AMD GFX11 GPUVM mapping range:
- *  - page-aligned gpuVa & mapSize, non-zero mapSize <= 8 GiB, no 64-bit or 48-bit wrap
- *  - accepts canonical low half [0..2^47), canonical high half [0xFFFF800000000000..2^64),
- *    and un-sign-extended 48-bit addresses [0..2^48), while rejecting garbage upper 16 bits
- *    or a single mapping crossing the canonical hole across bit 47. */
-static inline bool isValidGpuVaRange(uint64_t gpuVa, uint64_t mapSize) {
+ *  - page-aligned gpuVa & mapSize, non-zero mapSize <= maxMapBytes (default 8 GiB, up to 32 GiB on 64 GiB RAM),
+ *  - no 64-bit or 48-bit wrap, accepts canonical low/high halves and un-sign-extended 48-bit VAs,
+ *    while rejecting garbage upper 16 bits or crossing the canonical hole across bit 47. */
+static inline bool isValidGpuVaRange(uint64_t gpuVa, uint64_t mapSize,
+                                     uint64_t maxMapBytes = (8ull << 30)) {
+    if (maxMapBytes < (1ull << 30))
+        maxMapBytes = (8ull << 30);
     if ((gpuVa & 4095ull) != 0ull || (mapSize & 4095ull) != 0ull ||
-        mapSize == 0ull || mapSize > (8ull << 30)) {
+        mapSize == 0ull || mapSize > maxMapBytes) {
         return false;
     }
     if (mapSize > (UINT64_MAX - gpuVa))
@@ -640,8 +642,8 @@ static inline VcnBoostDecision evalVcnBoostStep(int pmVcnBoost,
     return {kVcnBoostNoop, 0u, 0u, false};
 }
 
-/* ---- 11c. Lazy Empty-PT Retention Policy (eliminates ~48 PT reclaims/s desktop VA churn) ---- */
-static constexpr uint32_t kPtReclaimWatermark = 2560u; /* out of 4096 max PTs (10 MiB max wired PTs) */
+/* ---- 11c. Lazy Empty-PT Retention Policy (eliminates ~48-100 PT reclaims/s desktop VA churn) ---- */
+static constexpr uint32_t kPtReclaimWatermark = 3328u; /* out of 4096 max PTs (13 MiB wired ceiling, 768 PTs = 1.5 GiB headroom) */
 
 static inline bool shouldReclaimEmptyPt(uint64_t ptUsed, uint64_t watermark = kPtReclaimWatermark) {
     return ptUsed >= watermark;
@@ -694,6 +696,178 @@ static inline VmBatchSummary classifyVmBatch(uint32_t count, uint32_t batchFlags
     s.valid = true;
     s.allBoFree = allFree;
     return s;
+}
+
+/* ---- 13. Hardware Async Compute (Comp0) Queue Isolation & Safety (Build 110) ---- */
+static inline bool isValidSubmitIpType(uint32_t ipType) {
+    return (ipType == 0u /* NINPIA_IP_GFX */) ||
+           (ipType == 1u /* NINPIA_IP_COMPUTE */) ||
+           (ipType == 7u /* NINPIA_IP_VCN_UNIFIED */);
+}
+
+/* Retired BOs and detached PT pages may only be unwired once ALL THREE engines
+ * (Gfx0, Comp0, VCN) have retired every sequence number observed before/during unmap. */
+static inline bool canReleaseRetiredMemory3(uint64_t retireGfxSeq, uint64_t retireCompSeq,
+                                            uint64_t retireVcnSeq,
+                                            uint64_t gfxRetiredNow, uint64_t compRetiredNow,
+                                            uint64_t vcnRetiredNow) {
+    if (retireGfxSeq > 0ull && gfxRetiredNow < retireGfxSeq)
+        return false;
+    if (retireCompSeq > 0ull && compRetiredNow < retireCompSeq)
+        return false;
+    if (retireVcnSeq > 0ull && vcnRetiredNow < retireVcnSeq)
+        return false;
+    return true;
+}
+
+/* Dual-queue (Gfx0 + Comp0) GFXHUB VMID eviction victim selection:
+ * never evicts a VMID while EITHER Gfx0 or Comp0 still has an unretired IB for its owner. */
+static inline VmidSlotPick selectGcVmidSlot(const uint32_t *owners,
+                                            const uint64_t *slotGfxSeq,
+                                            const uint64_t *slotCompSeq,
+                                            uint32_t numSlots, uint32_t rrCursor,
+                                            uint64_t gfxRetiredNow, uint64_t compRetiredNow) {
+    if (!owners || !slotGfxSeq || !slotCompSeq || numSlots == 0u)
+        return VmidSlotPick{false, 0u, 0ull};
+    const uint32_t start = rrCursor % numSlots;
+    for (uint32_t i = 0; i < numSlots; i++) {
+        const uint32_t idx = (start + i) % numSlots;
+        if (owners[idx] == 0u)
+            return VmidSlotPick{true, idx, 0ull};
+    }
+    for (uint32_t i = 0; i < numSlots; i++) {
+        const uint32_t idx = (start + i) % numSlots;
+        if (slotGfxSeq[idx] <= gfxRetiredNow && slotCompSeq[idx] <= compRetiredNow)
+            return VmidSlotPick{true, idx, 0ull};
+    }
+    uint32_t best = start;
+    uint64_t bestWait = UINT64_MAX;
+    for (uint32_t i = 0; i < numSlots; i++) {
+        const uint32_t idx = (start + i) % numSlots;
+        uint64_t slotWait = UINT64_MAX;
+        if (slotGfxSeq[idx] > gfxRetiredNow && slotGfxSeq[idx] < slotWait)
+            slotWait = slotGfxSeq[idx];
+        if (slotCompSeq[idx] > compRetiredNow && slotCompSeq[idx] < slotWait)
+            slotWait = slotCompSeq[idx];
+        if (slotWait < bestWait) {
+            bestWait = slotWait;
+            best = idx;
+        }
+    }
+    return VmidSlotPick{false, best, (bestWait == UINT64_MAX) ? 0ull : bestWait};
+}
+
+/* Prove Comp0 EOP MSI only when an IH interrupt fires while a solo Comp0 submission retired. */
+static inline bool shouldMarkCompIrqProven(bool ihActive, bool compSoloPending,
+                                           uint64_t compDoneNow, uint64_t compSoloSeq) {
+    return ihActive && compSoloPending && compSoloSeq > 0ull && compDoneNow >= compSoloSeq;
+}
+
+/* Select waitSequence() sleep slice: Comp0 stays on fast waitPollUs until Comp0 MSI is
+ * independently proven after boot/wake, avoiding 16 ms stalls if MEC EOP IRQ isn't firing. */
+static inline uint32_t selectWaitSleepUs(bool ihActive, uint64_t irqCount, uint64_t wakeIrqBase,
+                                         bool isCompWait, bool compIrqProven,
+                                         int irqFallbackUs, int waitPollUs) {
+    const bool msiOk = isMsiProvenSinceWake(ihActive, irqCount, wakeIrqBase) &&
+                       (!isCompWait || compIrqProven);
+    if (msiOk)
+        return static_cast<uint32_t>(clampIhFallbackUs(irqFallbackUs));
+    return static_cast<uint32_t>(waitPollUs > 0 ? waitPollUs : 50);
+}
+
+/* On S0i3 wake timeout, take optional Comp0 (qIdx==0) offline immediately so a dead MEC pipe
+ * never strands a wake fence or stalls Gfx0; Gfx0 (qIdx==1) stays eligible for Stage 2 retry. */
+static inline bool shouldDisableQueueOnWakeTimeout(uint32_t qIdx) {
+    return qIdx == 0u;
+}
+
+/* ---- 14. Comp0 MEC Ring Alignment, Wraparound Guard & Strict Hang Isolation (Build 111) ---- */
+static constexpr uint32_t kCompRingAlignMask = 0xFFu;       /* 256 dwords per MIT gfx_v11_0_ring_funcs_compute */
+static constexpr uint32_t kPkt3NopPad        = 0xFFFF1000u; /* PACKET3(PACKET3_NOP, 0x3FFF) */
+
+/* Never let a Comp0 MEC submission straddle the end of the power-of-two ring buffer:
+ * if fewer than pktDw remain before wrap, pad the tail with single-dword NOPs. */
+static inline uint32_t computeRingWrapPadDwords(uint64_t wptr, uint32_t ringDw, uint32_t pktDw) {
+    if (ringDw == 0u || (ringDw & (ringDw - 1u)) != 0u || pktDw == 0u || pktDw > ringDw)
+        return 0u;
+    const uint32_t pos = static_cast<uint32_t>(wptr & (ringDw - 1u));
+    const uint32_t rem = ringDw - pos;
+    return (rem < pktDw) ? rem : 0u;
+}
+
+/* Pad Comp0 submissions to an exact 256-dword boundary (align_mask = 0xff) matching
+ * MIT gfx_v11_0_ring_funcs_compute so MEC prefetch chunks never straddle ring wraparound. */
+static inline uint32_t computeRingAlignPadDwords(uint64_t wptrAfter, uint32_t alignMask = kCompRingAlignMask) {
+    if (alignMask == 0u || ((alignMask + 1u) & alignMask) != 0u)
+        return 0u;
+    const uint32_t mask = alignMask;
+    return static_cast<uint32_t>(((mask + 1u) - (static_cast<uint32_t>(wptrAfter) & mask)) & mask);
+}
+
+/* NEVER escalate a Comp0 (qIdx==0) hang to global all-waves SQ_CMD killAll, which would
+ * kill healthy WindowServer / app waves running on Gfx0 (qIdx==1). */
+static inline bool shouldEscalateHangKillAll(uint32_t qIdx, uint32_t killPasses,
+                                             uint32_t killVmid, uint32_t firstVmid) {
+    if (qIdx == 0u)
+        return false;
+    return (killPasses >= 2u) || (killVmid < firstVmid);
+}
+
+/* After 2 failed per-VMID recovery passes on optional Comp0 (qIdx==0), quarantine Comp0
+ * offline immediately and drain its stranded FIFO so Gfx0, GPUVM BO freeing, and GFXOFF
+ * power management stay 100% healthy. */
+static inline bool shouldQuarantineHungQueue(uint32_t qIdx, uint32_t killPasses) {
+    return (qIdx == 0u) && (killPasses >= 2u);
+}
+
+/* ---- 15. Dynamic Unified Memory (UMA/GTT) Pool & Reported VRAM Policy ---- */
+struct UmaPools {
+    uint64_t gttCap;
+    uint64_t gttMaxBo;
+    uint64_t sysWiredCap;
+};
+
+/* Apple Silicon-style dynamic unified memory budget scaled to physical RAM (max_mem):
+ *   - 16 GiB RAM -> 12 GiB GTT cap,  8 GiB max BO, 12.8 GiB wired guard
+ *   - 32 GiB RAM -> 24 GiB GTT cap, 16 GiB max BO, 25.6 GiB wired guard
+ *   - 64 GiB RAM -> 48 GiB GTT cap, 32 GiB max BO, 51.2 GiB wired guard
+ * Optional debug.ninpia_uma_budget_mb (>0) overrides budget within [2048..49152] MiB. */
+static inline UmaPools computeUmaPools(uint64_t physRamBytes, int umaBudgetOverrideMb = 0) {
+    uint64_t phys = physRamBytes;
+    if (phys < (4ull << 30))
+        phys = 16ull << 30;
+    uint64_t budget = 0ull;
+    if (umaBudgetOverrideMb > 0) {
+        uint64_t mb = static_cast<uint64_t>(umaBudgetOverrideMb);
+        if (mb < 2048ull)  mb = 2048ull;
+        if (mb > 49152ull) mb = 49152ull;
+        budget = mb << 20;
+    } else {
+        budget = (phys >= (8ull << 30)) ? ((phys * 3ull) / 4ull) : ((phys * 2ull) / 3ull);
+        if (budget < (4ull << 30))  budget = 4ull << 30;
+        if (budget > (48ull << 30)) budget = 48ull << 30;
+    }
+    budget &= ~((1ull << 20) - 1ull);
+    uint64_t maxBo = (budget * 2ull) / 3ull;
+    if (maxBo < (1ull << 30)) maxBo = 1ull << 30;
+    maxBo &= ~((1ull << 20) - 1ull);
+    uint64_t sysCap = (phys * 4ull) / 5ull;
+    if (sysCap < budget)
+        sysCap = budget;
+    return UmaPools{budget, maxBo, sysCap};
+}
+
+/* Report >= 2048 MiB (2 GB) VRAM to macOS / OpenGL / QuartzCore / creative apps even when
+ * BIOS UMA is 512 MiB, while preserving larger 2G/4G/8G BIOS UMA and optional ninpia_vram_mb=. */
+static inline uint32_t computeReportedVramMb(uint64_t hwFbSizeBytes, int bootOverrideMb = 0) {
+    if (bootOverrideMb > 0) {
+        uint32_t mb = static_cast<uint32_t>(bootOverrideMb);
+        if (mb < 512u)   mb = 512u;
+        if (mb > 16384u) mb = 16384u;
+        return mb;
+    }
+    const uint32_t hwMb = static_cast<uint32_t>(hwFbSizeBytes >> 20);
+    return (hwMb < 2048u) ? 2048u : hwMb;
 }
 
 } /* namespace ninpia::kmd */

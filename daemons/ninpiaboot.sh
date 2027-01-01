@@ -103,9 +103,13 @@ if ! "${BIN}/ninpiabringup" all "${FW}"; then
     exit 1
 fi
 
-# 5. Enable MMHUB 3.0.1 VM if VCN adopted, and wait for NinpiaAccelerator to attach after claim
+# 5. Enable MMHUB 3.0.1 VM if VCN adopted, auto-capture host eDP cold-boot S0i3 plans once
+#    while GOP native Pipe 0 is unscaled & lit, and wait for NinpiaAccelerator to attach after claim
 if [[ "$(sysctl -n debug.ninpia_vcn 2>/dev/null || echo 0)" -eq 1 ]]; then
     sysctl -w debug.ninpia_mmvm=1 >/dev/null 2>&1 || true
+fi
+if [[ -x "${BIN}/ninpiadmub" && ! -s "${BASE}/display/edp_link_host.txt" ]]; then
+    "${BIN}/ninpiadmub" edpcapture "${BASE}/display" || true
 fi
 for _ in $(seq 1 100); do
     if ioreg -rc NinpiaAccelerator -d0 2>/dev/null | grep -q NinpiaAccelerator; then
@@ -127,6 +131,17 @@ for _ in $(seq 1 50); do
     sleep 0.2
 done
 
+# Wait for the first live WindowServer frame BEFORE switching HUBP0 to VMID15 Zero-Copy
+# (prevents cold-boot white-screen race while SSE linear scanout is still initializing).
+if [[ "${M2}" -eq 1 ]]; then
+    for _ in $(seq 1 30); do
+        if [[ "$(sysctl -n debug.ninpia_disp_iop_ok 2>/dev/null || echo 0)" -gt 0 ]]; then
+            break
+        fi
+        sleep 0.5
+    done
+fi
+
 if [[ ! -e "${BASE}/zerocopy-off" ]]; then
     sysctl -w debug.ninpia_fb_zerocopy=1 >/dev/null 2>&1 || true
 fi
@@ -140,12 +155,6 @@ fi
 
 # 7. Fast 15-second WindowServer stability gate (after live frame confirmation) before arming S0i3 DCN
 if [[ "${M2}" -eq 1 ]]; then
-    for _ in $(seq 1 30); do
-        if [[ "$(sysctl -n debug.ninpia_disp_iop_ok 2>/dev/null || echo 0)" -gt 0 ]]; then
-            break
-        fi
-        sleep 0.5
-    done
     for ((t = 0; t < 15; t += 3)); do
         sleep 3
         NOW_WS=$(ls "${DR}" 2>/dev/null | grep -c '^WindowServer[-_]' || true)

@@ -399,11 +399,13 @@ int main() {
         assert(evalDisplayTxComplete(false, false, true, 10u, 11u, frame60 * 2ull + 1ull, frame60, false) == kTxDoneLate);
 
         /* OTG0 VBLANK phase-lock (pure integer, zero FPU/XMM):
-         * locked window [96..240] (strictly past BOE V_BLANK_END=86) -> zero jitter (exact periodNs);
-         * line 64 (before V_BLANK_END=86) gently stretches past 1 frame to land at line 132! */
-        assert(computeOtgPhaseLockNextPeriodNs(0x01000084u, 3778u, frame60) == frame60); /* vpos=132 locked */
+         * locked window [96..min(effVTotal/5,450)] absorbs Battery C3 ~1.2 ms timer coalescing jitter
+         * with zero steady-state nudges while staying strictly past BOE V_BLANK_END=86! */
+        assert(computeOtgPhaseLockNextPeriodNs(0x010000A0u, 3778u, frame60) == frame60); /* vpos=160 locked */
         assert(computeOtgPhaseLockNextPeriodNs(0x01000060u, 3778u, frame60) == frame60); /* vpos=96 locked */
-        assert(computeOtgPhaseLockNextPeriodNs(0x010000F0u, 3778u, frame60) == frame60); /* vpos=240 locked */
+        assert(computeOtgPhaseLockNextPeriodNs(0x010001C2u, 3778u, frame60) == frame60); /* vpos=450 locked on 60Hz */
+        assert(computeOtgPhaseLockNextPeriodNs(0x01000179u, 1889u, 8333333ull) == 8333333ull); /* vpos=377 locked on 120Hz */
+        assert(computeOtgPhaseLockNextPeriodNs(0x010001C3u, 3778u, frame60) < frame60);  /* vpos=451 nudges back */
         /* Mid-frame at line 1889/3778 (50% scanout): pulls next tick earlier (~55% of frame, clamped) */
         const uint64_t midPull = computeOtgPhaseLockNextPeriodNs(0x00500761u, 3778u, frame60);
         assert(midPull < frame60 && midPull >= (frame60 * 55ull) / 100ull);
@@ -423,6 +425,154 @@ int main() {
         assert(!shouldSuppressDrrAutoDrop(kWakeCurtainOff, tWake + 10000000000ull, tEnd));
     }
 
-    std::printf("PASS: test_ninpia_display_unit (DRR v2.1 + VBL relax, MPCC OGAM v2 + MPC_OUT0_CSC, ZC VMID15, HW-Latched VSYNC + OTG Phase-Lock, BLON gate, PSR1 gate, Zero-Flash Wake/SurfSkip, AppleBacklightDisplay, WSAA/Sync, DSCL0 6-tap)\n");
+    /* 15. Dynamic Native Panel Geometry, OTG0 Refresh Snap, Mode Table & >= 2 GB VRAM Policy */
+    {
+        /* UEFI GOP primary detection across diverse Phoenix/Hawk Point laptop panels */
+        const auto g2880 = resolveBuiltinPanelGeometry(2880u, 1800u, 2880u * 4u, 32u, 0u, 0u);
+        assert(g2880.fromGop && !g2880.fromHubp);
+        assert(g2880.width == 2880u && g2880.height == 1800u && g2880.rowBytes == 11520u);
+        assert(g2880.widthMm == 300u && g2880.heightMm == 190u);
+
+        const auto g2560 = resolveBuiltinPanelGeometry(2560u, 1600u, 2560u * 4u, 32u, 0u, 0u);
+        assert(g2560.fromGop && g2560.width == 2560u && g2560.height == 1600u);
+        assert(g2560.widthMm == 330u && g2560.heightMm == 206u);
+
+        const auto g1920 = resolveBuiltinPanelGeometry(1920u, 1200u, 1920u * 4u, 32u, 0u, 0u);
+        assert(g1920.fromGop && g1920.width == 1920u && g1920.height == 1200u);
+        assert(g1920.widthMm == 302u && g1920.heightMm == 189u);
+
+        /* Non-packed GOP stride (e.g. 1366x768 with 1408px pitch) preserved verbatim */
+        const auto g1366 = resolveBuiltinPanelGeometry(1366u, 768u, 1408u * 4u, 32u, 0u, 0u);
+        assert(g1366.fromGop && g1366.width == 1366u && g1366.height == 768u && g1366.rowBytes == 5632u);
+        assert(g1366.widthMm >= 290u && g1366.widthMm <= 325u && g1366.heightMm >= 160u && g1366.heightMm <= 185u);
+
+        /* Secondary fallback: DCN HUBP0 viewport + pitch when GOP console is unavailable */
+        const auto gHubp = resolveBuiltinPanelGeometry(0u, 0u, 0u, 0u, (1080u << 16) | 1920u, 1920u - 1u);
+        assert(!gHubp.fromGop && gHubp.fromHubp && gHubp.width == 1920u && gHubp.height == 1080u);
+        assert(gHubp.rowBytes == 1920u * 4u && gHubp.widthMm == 309u && gHubp.heightMm == 174u);
+
+        /* Last-resort fallback: 2880x1800 when both GOP and HUBP0 are unavailable */
+        const auto gFb = resolveBuiltinPanelGeometry(0u, 0u, 0u, 0u, 0xFFFFFFFFu, 0xFFFFFFFFu);
+        assert(!gFb.fromGop && !gFb.fromHubp && gFb.width == 2880u && gFb.height == 1800u);
+
+        /* OTG0 edge-synced refresh snap (+/-2% tolerance across 48..240 Hz) */
+        assert(snapMeasuredRefreshMilliHz(12u, 100200000ull) == 120000u);
+        assert(snapMeasuredRefreshMilliHz(6u,   99800000ull) ==  60000u);
+        assert(snapMeasuredRefreshMilliHz(16u,  97000000ull) == 165000u);
+        assert(snapMeasuredRefreshMilliHz(14u,  97200000ull) == 144000u);
+        assert(snapMeasuredRefreshMilliHz(9u,  100000000ull) ==  90000u);
+        assert(snapMeasuredRefreshMilliHz(0u,  100000000ull) ==  60000u); /* invalid -> safe 60 Hz */
+
+        /* Mode table builder: >=90 Hz panel gets native + 60 Hz (BOTH marked isNative=true);
+         * 60 Hz panel gets single native 60 Hz mode; -ninpia_refresh_off suppresses 60 Hz pair. */
+        BuiltinModeSpec m[kMaxBuiltinModes]{};
+        const uint32_t n120 = buildBuiltinModeTable(2880u, 1800u, 120000u, true, true, m, false);
+        assert(n120 == 2u);
+        assert(m[0].id == 1u && m[0].w == 2880u && m[0].h == 1800u && m[0].refreshMilliHz == 120000u && m[0].isNative && m[0].isDefault && m[0].hidpi);
+        assert(m[1].id == 2u && m[1].w == 2880u && m[1].h == 1800u && m[1].refreshMilliHz ==  60000u && m[1].isNative && !m[1].isDefault && m[1].hidpi);
+
+        const uint32_t n60 = buildBuiltinModeTable(1920u, 1200u, 60000u, true, true, m, false);
+        assert(n60 == 1u && m[0].w == 1920u && m[0].h == 1200u && m[0].refreshMilliHz == 60000u && m[0].isNative);
+
+        const uint32_t nNoDual = buildBuiltinModeTable(2560u, 1600u, 165000u, true, false, m, false);
+        assert(nNoDual == 1u && m[0].refreshMilliHz == 165000u);
+
+        /* DRR supports 165 Hz native panels cleanly (kDrrMaxHz == 240) */
+        const auto drr165 = computeDrrPlan(true, true, 0u, 48u, 165000u, 165000u, 1660u, 1000000000ull, 400u);
+        assert(drr165.drrActive && drr165.targetMilliHz == 48000u && drr165.vTotalMin > 1660u);
+
+        /* Reported VRAM: 2048 MB floor on 512M/1G BIOS UMA, preserves real 2G/4G/8G UMA, honors boot-arg */
+        assert(computeReportedVramMb(512ull << 20, 0)  == 2048u);
+        assert(computeReportedVramMb(1024ull << 20, 0) == 2048u);
+        assert(computeReportedVramMb(2048ull << 20, 0) == 2048u);
+        assert(computeReportedVramMb(4096ull << 20, 0) == 4096u);
+        assert(computeReportedVramMb(8192ull << 20, 0) == 8192u);
+        assert(computeReportedVramMb(0ull, 0)          == 2048u);
+        assert(computeReportedVramMb(512ull << 20, 4096)  == 4096u);
+        assert(computeReportedVramMb(512ull << 20, 256)   == 512u);   /* clamped min 512 */
+        assert(computeReportedVramMb(512ull << 20, 99999) == 16384u); /* clamped max 16384 */
+    }
+
+    /* 16. Universal DCN 3.1.4 DSCL0 Hardware HiDPI Scaler & Mode Matrix */
+    {
+        using namespace ninpia::scale;
+        /* Bit-exact DCN 3.1.4 ratio & 4-tap H / 3-tap V filter init verification for 2880x1800 panel */
+        const auto p3360 = buildDsclPlan(3360u, 2100u, 2880u, 1800u);
+        assert(p3360.valid && !p3360.bypass);
+        assert(p3360.pitchPx == 3392u && p3360.tapCtrl == kDsclTapCtrl4H3V);
+        assert(p3360.recoutSize == ((1800u << 16) | 2880u) && p3360.viewportDim == ((2100u << 16) | 3360u));
+        assert(p3360.hRatio == 0x012AAAA0u && p3360.vRatio == 0x012AAAA0u);
+        assert(p3360.hInit  == 0x03155540u && p3360.vInit  == 0x02955540u);
+
+        const auto p3840 = buildDsclPlan(3840u, 2400u, 2880u, 1800u);
+        assert(p3840.valid && !p3840.bypass && p3840.pitchPx == 3840u);
+        assert(p3840.hRatio == 0x01555540u && p3840.vRatio == 0x01555540u);
+        assert(p3840.hInit  == 0x032AAAA0u && p3840.vInit  == 0x02AAAAA0u);
+
+        const auto p2560 = buildDsclPlan(2560u, 1600u, 2880u, 1800u);
+        assert(p2560.valid && !p2560.bypass && p2560.pitchPx == 2560u);
+        assert(p2560.hRatio == 0x00E38E20u && p2560.vRatio == 0x00E38E20u);
+        assert(p2560.hInit  == 0x02F1C700u && p2560.vInit  == 0x0271C700u);
+
+        /* Native 1:1 returns bypass=true; out-of-range ratios rejected cleanly */
+        const auto pNat = buildDsclPlan(2880u, 1800u, 2880u, 1800u);
+        assert(pNat.valid && pNat.bypass);
+        assert(!buildDsclPlan(5120u, 3200u, 2880u, 1800u).valid);
+        assert(!buildDsclPlan(1024u, 640u, 2880u, 1800u).valid);
+
+        /* Verify ALL 33 symmetric phases (H 4-tap & V 3-tap) for all 3 ratios:
+         *  - bit 15 and bit 31 tap write-enable flags always set
+         *  - signed 14-bit S1.12 tap sum == 4096 (exact DC unity gain, zero brightness shift)
+         *  - V 3-tap always keeps c3 == 0; H phase 0 keeps c3 == 0 and c0 == c2 */
+        const DsclPlan *plans[3] = { &p3360, &p3840, &p2560 };
+        for (const DsclPlan *pl : plans) {
+            for (uint32_t p = 0u; p < kDsclHalfPhases; p++) {
+                const uint32_t h0 = pl->hCoefDwords[p * 2u + 0u];
+                const uint32_t h1 = pl->hCoefDwords[p * 2u + 1u];
+                assert((h0 & 0x80008000u) == 0x80008000u && (h1 & 0x80008000u) == 0x80008000u);
+                const int32_t hc0 = decodeSclTap(h0 & 0xFFFFu);
+                const int32_t hc1 = decodeSclTap(h0 >> 16);
+                const int32_t hc2 = decodeSclTap(h1 & 0xFFFFu);
+                const int32_t hc3 = decodeSclTap(h1 >> 16);
+                assert(hc0 + hc1 + hc2 + hc3 == 4096);
+                if (p == 0u) assert(hc3 == 0 && hc0 == hc2);
+
+                const uint32_t v0 = pl->vCoefDwords[p * 2u + 0u];
+                const uint32_t v1 = pl->vCoefDwords[p * 2u + 1u];
+                assert((v0 & 0x80008000u) == 0x80008000u && (v1 & 0x80008000u) == 0x80008000u);
+                const int32_t vc0 = decodeSclTap(v0 & 0xFFFFu);
+                const int32_t vc1 = decodeSclTap(v0 >> 16);
+                const int32_t vc2 = decodeSclTap(v1 & 0xFFFFu);
+                const int32_t vc3 = decodeSclTap(v1 >> 16);
+                assert(vc3 == 0 && vc0 + vc1 + vc2 == 4096);
+            }
+        }
+
+        /* Universal scaled mode tables across 2880x1800, 2560x1600, 1920x1200, and 1920x1080 */
+        BuiltinModeSpec sm[kMaxBuiltinModes]{};
+        const uint32_t nWujie14 = buildBuiltinModeTable(2880u, 1800u, 120000u, true, true, sm, true);
+        assert(nWujie14 == 8u);
+        assert(sm[0].w == 2880u && sm[0].h == 1800u && sm[0].refreshMilliHz == 120000u && sm[0].isNative && sm[0].isDefault);
+        assert(sm[1].w == 2880u && sm[1].h == 1800u && sm[1].refreshMilliHz ==  60000u && sm[1].isNative);
+        assert(sm[2].w == 3360u && sm[2].h == 2100u && sm[2].refreshMilliHz == 120000u && !sm[2].isNative && sm[2].hidpi);
+        assert(sm[4].w == 3840u && sm[4].h == 2400u && sm[4].refreshMilliHz == 120000u && !sm[4].isNative && sm[4].hidpi);
+        assert(sm[6].w == 2560u && sm[6].h == 1600u && sm[6].refreshMilliHz == 120000u && !sm[6].isNative && sm[6].hidpi);
+        /* Scaled 3360x2100 & 3840x2400 IOSurfaces (4 KiB page-aligned backing) are 100% VMID15 ZC eligible! */
+        const uint64_t alloc3360 = (3392ull * 2100ull * 4ull + 4095ull) & ~4095ull;
+        const uint64_t alloc3840 = (3840ull * 2400ull * 4ull + 4095ull) & ~4095ull;
+        assert(isZcSurfaceEligible(3360u, 2100u, 3392u * 4u, alloc3360, 3360u, 2100u));
+        assert(isZcSurfaceEligible(3840u, 2400u, 3840u * 4u, alloc3840, 3840u, 2400u));
+
+        const uint32_t nWujie15x = buildBuiltinModeTable(2560u, 1600u, 165000u, true, true, sm, true);
+        assert(nWujie15x == 8u && sm[0].w == 2560u && sm[0].isNative && sm[2].w == 3360u && sm[4].w == 3840u && sm[6].w == 2880u);
+
+        const uint32_t n1920x1200 = buildBuiltinModeTable(1920u, 1200u, 60000u, true, true, sm, true);
+        assert(n1920x1200 == 4u && sm[0].w == 1920u && sm[1].w == 3360u && sm[2].w == 2560u && sm[3].w == 2880u);
+
+        const uint32_t n1080p = buildBuiltinModeTable(1920u, 1080u, 144000u, true, true, sm, true);
+        assert(n1080p == 8u && sm[0].w == 1920u && sm[0].h == 1080u && sm[2].w == 2880u && sm[2].h == 1620u);
+    }
+
+    std::printf("PASS: test_ninpia_display_unit (DRR v2.1 + VBL relax, MPCC OGAM v2 + MPC_OUT0_CSC, ZC VMID15, HW-Latched VSYNC + OTG Phase-Lock, BLON gate, PSR1 gate, Zero-Flash Wake/SurfSkip, AppleBacklightDisplay, WSAA/Sync, DSCL0 64p Universal HiDPI Scaler, Dynamic Native Panel + >=2GB VRAM)\n");
     return 0;
 }

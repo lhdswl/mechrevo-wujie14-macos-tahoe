@@ -20,7 +20,7 @@
 #include "ninpia/NinpiaDisplayLink.h"
 #include "NinpiaKmdPolicies.hpp"
 
-static constexpr uint32_t kNinpiaKmdBuild = 109u;
+static constexpr uint32_t kNinpiaKmdBuild = 111u;
 
 namespace ninpia::kmd {
 class GpuVmManager;

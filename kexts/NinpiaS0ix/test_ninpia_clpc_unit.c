@@ -284,17 +284,28 @@ static void test_v22_2_adaptive_c3_and_thermal_clpc(void) {
     ninpia_clpc_thermal_adjust(&caps, true, 80, 1000, &d_fg_warm);
     assert(d_fg_warm.req_msr == fg_orig);
 
-    // Hot 88C on AC: NORM smoothly derates max_perf (232 - 4*12 = 184), BG=nominal(145), UTIL=nominal(145)
-    NinpiaClpcDecision d_nm_hot = ninpia_clpc_decide(&caps, &prof, true, NINPIA_URG_NORMAL, NINPIA_QOS_TIER_1, 0);
-    ninpia_clpc_thermal_adjust(&caps, true, 88, 1000, &d_nm_hot);
-    check_msr_invariants(&caps, &d_nm_hot);
-    assert(d_nm_hot.max_perf == 184 && d_nm_hot.epp == 112);
+    // Hot 88C on AC: Phoenix 54W TjMax=100C -> AC NORM stays uncapped at 88C (only derates >=95C),
+    // while Battery NORM smoothly derates at 88C (232 - 4*12 = 184).
+    NinpiaClpcDecision d_nm_hot_ac = ninpia_clpc_decide(&caps, &prof, true, NINPIA_URG_NORMAL, NINPIA_QOS_TIER_1, 0);
+    ninpia_clpc_thermal_adjust(&caps, true, 88, 1000, &d_nm_hot_ac);
+    check_msr_invariants(&caps, &d_nm_hot_ac);
+    assert(d_nm_hot_ac.max_perf == 232 && d_nm_hot_ac.epp == 96);
 
-    // Extreme 95C: BG drops to lnl(42), NORM reaches nominal(145), FG nudges EPP +16
+    NinpiaClpcDecision d_nm_hot_dc = ninpia_clpc_decide(&caps, &prof, false, NINPIA_URG_NORMAL, NINPIA_QOS_TIER_1, 0);
+    ninpia_clpc_thermal_adjust(&caps, false, 88, 1000, &d_nm_hot_dc);
+    check_msr_invariants(&caps, &d_nm_hot_dc);
+    assert(d_nm_hot_dc.max_perf == 184 && d_nm_hot_dc.epp == 144);
+
+    // Extreme 95C on AC: BG drops to lnl(42), NORM starts soft derate (232 - 12 = 220), FG nudges EPP +16
     NinpiaClpcDecision d_bg_ext = ninpia_clpc_decide(&caps, &prof, true, NINPIA_URG_BACKGROUND, 0, 0);
     ninpia_clpc_thermal_adjust(&caps, true, 95, 1000, &d_bg_ext);
     check_msr_invariants(&caps, &d_bg_ext);
     assert(d_bg_ext.max_perf == 42 && d_bg_ext.epp == 248);
+
+    NinpiaClpcDecision d_nm_ext_ac = ninpia_clpc_decide(&caps, &prof, true, NINPIA_URG_NORMAL, NINPIA_QOS_TIER_1, 0);
+    ninpia_clpc_thermal_adjust(&caps, true, 95, 1000, &d_nm_ext_ac);
+    check_msr_invariants(&caps, &d_nm_ext_ac);
+    assert(d_nm_ext_ac.max_perf == 220 && d_nm_ext_ac.epp == 112);
 
     NinpiaClpcDecision d_fg_ext = ninpia_clpc_decide(&caps, &prof, true, NINPIA_URG_NORMAL, NINPIA_QOS_TIER_0, NINPIA_QOS_TIER_0);
     ninpia_clpc_thermal_adjust(&caps, true, 95, 1000, &d_fg_ext);
@@ -686,6 +697,21 @@ static void test_v22_7_virtual_ecore_cluster(void) {
     assert(d_e_bg.max_perf == 145);
 }
 
+static void test_ui_fast_pid_promotion(void) {
+    int pids[NINPIA_UI_FAST_PIDS_MAX] = {};
+    uint32_t n = ninpia_clpc_parse_fast_pids("127, 657,657, 0, 1, 642 643,abc,999,1000,1001,1002,1003,1004", pids, NINPIA_UI_FAST_PIDS_MAX);
+    assert(n == NINPIA_UI_FAST_PIDS_MAX);
+    assert(pids[0] == 127 && pids[1] == 657 && pids[2] == 642 && pids[3] == 643);
+    assert(ninpia_clpc_is_fast_pid(657, pids, n));
+    assert(ninpia_clpc_is_fast_pid(127, pids, n));
+    assert(!ninpia_clpc_is_fast_pid(0, pids, n));
+    assert(!ninpia_clpc_is_fast_pid(1, pids, n));
+    assert(!ninpia_clpc_is_fast_pid(1004, pids, n));
+    assert(!ninpia_clpc_is_fast_pid(657, pids, 0u));
+    assert(ninpia_clpc_parse_fast_pids("", pids, NINPIA_UI_FAST_PIDS_MAX) == 0u);
+    assert(ninpia_clpc_parse_fast_pids("clear", pids, NINPIA_UI_FAST_PIDS_MAX) == 0u);
+}
+
 int main(void) {
     test_ryzen_7840hs_all_cores();
     test_qos_modes_and_caps_edge_cases();
@@ -698,6 +724,7 @@ int main(void) {
     test_v22_5_battery_vf_sweet_spot();
     test_v22_6_white_mac_race_to_idle();
     test_v22_7_virtual_ecore_cluster();
-    printf("PASS: test_ninpia_clpc_unit (Software-Defined Virtual E-Core Cluster + Race-to-Idle, all 8 Phoenix preferred cores, QoS modes, RT C-state guard, pmChooseCPU SMT steering, adaptive CC6, thermal closed-loop, WRMSR hysteresis, CC6/BG-SMT/E-Core packing, V/f caps, exhaustive matrix)\n");
+    test_ui_fast_pid_promotion();
+    printf("PASS: test_ninpia_clpc_unit (Software-Defined Virtual E-Core Cluster + Race-to-Idle, UI-fast PID promotion, all 8 Phoenix preferred cores, QoS modes, RT C-state guard, pmChooseCPU SMT steering, adaptive CC6, thermal closed-loop, WRMSR hysteresis, CC6/BG-SMT/E-Core packing, V/f caps, exhaustive matrix)\n");
     return 0;
 }

@@ -326,7 +326,7 @@ static int compute_gfx11_color_layout_v2_impl(uint32_t bpe,
                           (num_levels == 1u) &&
                           (samples == 1u) &&
                           (eff_layers == 1u) &&
-                          (bpe == 4u || bpe == 8u);
+                          (bpe == 4u || bpe == 8u || bpe == 16u);
 
     uint64_t surf_flags = RADEON_SURF_NO_FMASK;
     if (!want_dcc) {

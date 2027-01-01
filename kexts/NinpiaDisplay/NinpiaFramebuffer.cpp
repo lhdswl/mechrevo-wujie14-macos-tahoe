@@ -10,6 +10,7 @@
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOKitKeys.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/i2c/IOI2CInterface.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
@@ -63,7 +64,7 @@ static int drrStatSysctl SYSCTL_HANDLER_ARGS {
     char buf[512];
     NinpiaAMDFramebuffer *h0 = NinpiaAMDFramebuffer::head(0);
     int n = snprintf(buf, sizeof(buf),
-                     "en=%d auto=%d ov_hz=%d idle_hz=%d idle_ms=%d vbl_staged=%d vbl_relax=%d/%d(%u/%u) mode_mhz=%u eff_mhz=%u vmin=%u drops=%u snaps=%u vbl=%lld flips=%lld wc=%d blits=%llu(l10r=%llu) zc=%llu(zc10=%llu,hit=%llu,miss=%llu,flt=%d) last_us=%u max_us=%u plock=%u",
+                     "en=%d auto=%d ov_hz=%d idle_hz=%d idle_ms=%d vbl_staged=%d vbl_relax=%d/%d(%u/%u) mode_mhz=%u eff_mhz=%u vmin=%u drops=%u snaps=%u vbl=%lld flips=%lld wc=%d blits=%llu(l10r=%llu) zc=%llu(zc10=%llu,hit=%llu,miss=%llu,flt=%d) last_us=%u max_us=%u plock=%u scl=%d(%ux%u)",
                      gFbDrr, gFbDrrAuto, gFbDrrHz, gFbDrrIdleHz, gFbDrrIdleMs, gFbVblStaged,
                      gFbVblIdleRelax, (h0 && h0->vblRelaxed()) ? 1 : 0,
                      h0 ? h0->vblRelaxEnters() : 0u,
@@ -85,7 +86,10 @@ static int drrStatSysctl SYSCTL_HANDLER_ARGS {
                      gFbZcFaults,
                      h0 ? h0->lastBlitUs() : 0u,
                      h0 ? h0->maxBlitUs() : 0u,
-                     h0 ? h0->vblPhaseLocks() : 0u);
+                     h0 ? h0->vblPhaseLocks() : 0u,
+                     (h0 && h0->scaleActive()) ? 1 : 0,
+                     h0 ? h0->width() : 0u,
+                     h0 ? h0->height() : 0u);
     if (n < 0) n = 0;
     return SYSCTL_OUT(req, buf, static_cast<size_t>(n) + 1);
 }
@@ -657,6 +661,10 @@ void NinpiaAMDFramebuffer::setWakeCurtain(int mode) {
                 h0->fZcVmReady = false;
                 h0->fZcHwPixFmt = 0u;
             }
+            if (h0->fScaleActive) {
+                h0->fScaleHwDirty = true;
+                h0->ensureScaledHwLocked(true);
+            }
             h0->refreshHardwareGammaLocked();
             h0->refreshHardwareCscLocked();
             if (h0->fLock) IOLockUnlock(h0->fLock);
@@ -698,6 +706,10 @@ void NinpiaAMDFramebuffer::setWakeCurtain(int mode) {
                 h0->fZcPowerDirty = true;
                 h0->fZcVmReady = false;
                 h0->fZcHwPixFmt = 0u;
+                if (h0->fScaleActive) {
+                    h0->fScaleHwDirty = true;
+                    h0->ensureScaledHwLocked(true);
+                }
                 h0->refreshHardwareGammaLocked();
                 h0->refreshHardwareCscLocked();
                 if (h0->fLock) IOLockUnlock(h0->fLock);
@@ -915,28 +927,69 @@ bool NinpiaAMDFramebuffer::start(IOService *provider) {
         }
     }
 
-    /* Native Retina timing table for built-in 2880x1800@120Hz/60Hz BOE eDP:
-     * Expose ONLY real hardware timing modes with kDisplayModeValidForHiResFlag | kDisplayModeNativeFlag
-     * (matching AppleDCP). CoreDisplay + DisplayProductID-717 synthesize all HiDPI scales (1920x1200,
-     * 1680x1050, 1440x900, 1280x800, 1024x640) via Metal 3 GPU compositing into a native 2880x1800
-     * IOSurface -> 100% DCN VMID15 Zero-Copy (zero CPU software scaling on every HiDPI option!). */
+    /* Dynamic native built-in panel discovery (UEFI GOP console -> DCN HUBP0 viewport -> fallback)
+     * + fast edge-synced OTG0 refresh measurement (~115 ms). Exposes real native hardware modes with
+     * kDisplayModeValidForHiResFlag | kDisplayModeNativeFlag so both WUJIE 14 (2880x1800@120Hz) and
+     * arbitrary Phoenix/Hawk Point laptops (2560x1600@165Hz, 1920x1200@60Hz, 1920x1080@144Hz, etc.)
+     * keep their exact native resolution, refresh rate, physical DPI & DisplayProductID-717 HiDPI! */
+    char bootFlag[8] = {};
+    fHiRes = !PE_parse_boot_argn("-ninpia_hidpi_off", bootFlag, sizeof(bootFlag));
+    fDualRefresh = !PE_parse_boot_argn("-ninpia_refresh_off", bootFlag, sizeof(bootFlag));
+    fPanelDimsValid = !PE_parse_boot_argn("-ninpia_no_dims", bootFlag, sizeof(bootFlag));
+    const uint64_t hwFbBytes = (fFbMcTop >= fFbMcBase) ? (fFbMcTop - fFbMcBase + 1ull) : 0ull;
+    const bool scaleBootOff = PE_parse_boot_argn("-ninpia_scale_off", bootFlag, sizeof(bootFlag));
+    fScaleEnabled = (fHead == 0u) && (fMmio != nullptr) && (fFbPhys != 0ull) &&
+                    (hwFbBytes >= ninpia::regs::kVramDsclLinearOff + ninpia::regs::kVramDsclLinearBytes) &&
+                    !scaleBootOff;
+
     if (fHead == 0) {
-        fModes[0] = {1, 2880, 1800, 120000, true};
-        fModes[1] = {2, 2880, 1800,  60000, true};
-        for (uint32_t k = 2u; k < kNumModes; k++) fModes[k] = {};
-        fModeCount = 2u;
-        fPanelWidth = 2880u;
-        fPanelHeight = 1800u;
-        fHwPitchBytes = fPanelWidth * 4u;
+        PE_Video con{};
+        bzero(&con, sizeof(con));
+        if (IOPlatformExpert *pe = getPlatform())
+            (void)pe->getConsoleInfo(&con);
+        const uint32_t hubpVp    = fMmio ? rreg(ninpia::regs::kDcnHubp0PriViewportDim) : 0u;
+        const uint32_t hubpPitch = fMmio ? rreg(ninpia::regs::kDcnHubp0Pitch) : 0u;
+        const ninpia::display::PanelGeometry geom = ninpia::display::resolveBuiltinPanelGeometry(
+            static_cast<uint32_t>(con.v_width),
+            static_cast<uint32_t>(con.v_height),
+            static_cast<uint32_t>(con.v_rowBytes),
+            static_cast<uint32_t>(con.v_depth),
+            hubpVp, hubpPitch);
+
+        fPanelWidth    = geom.width;
+        fPanelHeight   = geom.height;
+        fHwPitchBytes  = geom.rowBytes;
+        fPanelWidthMm  = geom.widthMm;
+        fPanelHeightMm = geom.heightMm;
         fOnline = true;
+
+        probeHardwareTiming();
+        measureHardwareRefresh();
+
+        ninpia::display::BuiltinModeSpec specs[ninpia::display::kMaxBuiltinModes]{};
+        const uint32_t nModes = ninpia::display::buildBuiltinModeTable(
+            fPanelWidth, fPanelHeight, fNativeMilliHz, fHiRes, fDualRefresh, specs, fScaleEnabled);
+        for (uint32_t k = 0u; k < kNumModes; k++) {
+            if (k < nModes) {
+                fModes[k] = {
+                    static_cast<IODisplayModeID>(specs[k].id),
+                    specs[k].w, specs[k].h, specs[k].refreshMilliHz,
+                    specs[k].hidpi, specs[k].isNative
+                };
+            } else {
+                fModes[k] = {};
+            }
+        }
+        fModeCount = (nModes > 0u) ? nModes : 1u;
     } else {
-        fModes[0] = {1, 3840, 2160,  60000, true};
+        fModes[0] = {1, 3840, 2160, 60000, fHiRes, true};
         for (uint32_t k = 1u; k < kNumModes; k++) fModes[k] = {};
         fModeCount = 1u;
         fPanelWidth = 3840u;
         fPanelHeight = 2160u;
         fHwPitchBytes = ((fPanelWidth + 63u) & ~63u) * 4u;
         fOnline = false;
+        fNativeMilliHz = 60000u;
     }
 
     fCurMode = fModes[0].id;
@@ -944,21 +997,32 @@ bool NinpiaAMDFramebuffer::start(IOService *provider) {
     fHeight = fModes[0].h;
     fRowBytes = fHwPitchBytes;
     fRefreshMilliHz = fModes[0].refreshMilliHz;
-    fNativeMilliHz = fModes[0].refreshMilliHz;
     fFrameNs = (1000000000000ull + fRefreshMilliHz / 2u) / fRefreshMilliHz;
-
-    probeHardwareTiming();
     gHeads[fHead] = this;
 
     if (fHead == 0) {
         const uint8_t builtInByte = 0u;
-        const uint32_t vramMb = 512u;
-        const uint32_t vramBytesLe = 0x20000000u;
+        int vramOverrideMb = 0;
+        (void)PE_parse_boot_argn("ninpia_vram_mb", &vramOverrideMb, sizeof(vramOverrideMb));
+        fReportedVramMb = ninpia::display::computeReportedVramMb(hwFbBytes, vramOverrideMb);
+        const uint64_t vramBytes64 = static_cast<uint64_t>(fReportedVramMb) << 20;
         setProperty("built-in", const_cast<uint8_t *>(&builtInByte), 1u);
         setProperty("AAPL,backlight-control", 1ull, 32u);
         setProperty("IOFBNeedsRefresh", kOSBooleanTrue);
-        fPci->setProperty("VRAM,totalMB", vramMb, 32u);
-        fPci->setProperty("VRAM,totalsize", const_cast<uint32_t *>(&vramBytesLe), sizeof(vramBytesLe));
+        setProperty("NinpiaFBHiResModeFlag", fHiRes ? kOSBooleanTrue : kOSBooleanFalse);
+        setProperty("NinpiaFBDualRefreshEnabled", (fModeCount > 1u) ? kOSBooleanTrue : kOSBooleanFalse);
+        setProperty("NinpiaFBScaledModesEnabled", fScaleEnabled ? kOSBooleanTrue : kOSBooleanFalse);
+        setProperty("NinpiaFBScaledMode", 0ull, 32u);
+        setProperty("NinpiaFBNativeRefreshMilliHz", fNativeMilliHz, 32u);
+        if (fPanelDimsValid)
+            setProperty("NinpiaFBPanelDimsMM", (static_cast<uint64_t>(fPanelWidthMm) << 16) | fPanelHeightMm, 32u);
+        fPci->setProperty("VRAM,totalMB", fReportedVramMb, 32u);
+        if (fReportedVramMb < 4096u) {
+            const uint32_t vramBytes32 = static_cast<uint32_t>(vramBytes64);
+            fPci->setProperty("VRAM,totalsize", const_cast<uint32_t *>(&vramBytes32), sizeof(vramBytes32));
+        } else {
+            fPci->setProperty("VRAM,totalsize", const_cast<uint64_t *>(&vramBytes64), sizeof(vramBytes64));
+        }
         (void)readHardwareBrightness();
         if (fBrightness >= 16u)
             fLastNonZeroBrightness = fBrightness;
@@ -1106,6 +1170,7 @@ void NinpiaAMDFramebuffer::free() {
             gZcVmLock = nullptr;
         }
     }
+    OSSafeReleaseNULL(fScaleFbMap);
     OSSafeReleaseNULL(fFbMap);
     OSSafeReleaseNULL(fMmio);
     OSSafeReleaseNULL(fPci);
@@ -1128,7 +1193,59 @@ void NinpiaAMDFramebuffer::probeHardwareTiming() {
     if (ht > 500u && ht < 10000u && vt > 500u && vt < 10000u) {
         fHTotal = ht + 1u;
         fVTotal = vt + 1u;
+    } else {
+        fHTotal = fPanelWidth + 160u;
+        fVTotal = fPanelHeight + 89u;
     }
+}
+
+void NinpiaAMDFramebuffer::measureHardwareRefresh() {
+    fNativeMilliHz = 60000u;
+    if (fHead != 0 || !fMmio)
+        return;
+    const uint32_t ctl = rreg(ninpia::regs::kDcnOtg0Control);
+    if (ctl == 0xFFFFFFFFu || (ctl & 1u) == 0u) {
+        IOLog("NinpiaDisplay: OTG0 inactive (ctl=0x%x); assuming 60.000 Hz\n", ctl);
+        return;
+    }
+    /* Fast edge-synchronized OTG0 frame-counter measurement (~115 ms, <0.09% error at 120 Hz)
+     * with automatic 1000 ms fallback if edge misses. */
+    auto waitEdge = [&](uint32_t &outC, uint64_t &outT) -> bool {
+        const uint32_t initC = rreg(ninpia::regs::kDcnOtg0StatusFrameCount) & 0xFFFFFFu;
+        for (uint32_t waitedUs = 0u; waitedUs < 50000u; waitedUs += 100u) {
+            IODelay(100);
+            const uint32_t curC = rreg(ninpia::regs::kDcnOtg0StatusFrameCount) & 0xFFFFFFu;
+            if (curC != initC) {
+                outC = curC;
+                outT = mach_absolute_time();
+                return true;
+            }
+        }
+        return false;
+    };
+    uint32_t c0 = 0u, c1 = 0u;
+    uint64_t t0 = 0ull, t1 = 0ull;
+    bool edgeOk = waitEdge(c0, t0);
+    if (edgeOk) {
+        IOSleep(100);
+        edgeOk = waitEdge(c1, t1);
+    }
+    uint32_t frames = edgeOk ? ((c1 - c0) & 0xFFFFFFu) : 0u;
+    if (!edgeOk || frames < 4u) {
+        c0 = rreg(ninpia::regs::kDcnOtg0StatusFrameCount) & 0xFFFFFFu;
+        t0 = mach_absolute_time();
+        IOSleep(1000);
+        c1 = rreg(ninpia::regs::kDcnOtg0StatusFrameCount) & 0xFFFFFFu;
+        t1 = mach_absolute_time();
+        frames = (c1 - c0) & 0xFFFFFFu;
+    }
+    uint64_t ns = 0ull;
+    if (t1 > t0)
+        absolutetime_to_nanoseconds(t1 - t0, &ns);
+    fNativeMilliHz = ninpia::display::snapMeasuredRefreshMilliHz(frames, ns, 60000u);
+    IOLog("NinpiaDisplay: OTG0 refresh measured: %ux%u totals, %u frames in %llu us -> %u.%03u Hz\n",
+          fHTotal, fVTotal, frames, static_cast<unsigned long long>(ns / 1000ull),
+          fNativeMilliHz / 1000u, fNativeMilliHz % 1000u);
 }
 
 void NinpiaAMDFramebuffer::publishModeProperties() {
@@ -1707,20 +1824,288 @@ void NinpiaAMDFramebuffer::setZcHwPixFmtLocked(uint32_t hwFmt) {
     fZcHwPixFmt = hwFmt;
 }
 
+uint64_t NinpiaAMDFramebuffer::activeLinearHomeMcLocked() const {
+    return (fHead == 0u && fScaleActive && fScaleMc != 0ull) ? fScaleMc : fHomeMc;
+}
+
+uint32_t NinpiaAMDFramebuffer::activeLinearPitchPxLocked() const {
+    if (fHead == 0u && fScaleActive && fDsclPlan.pitchPx > 0u)
+        return fDsclPlan.pitchPx;
+    if (fHwPitchBytes >= 4u)
+        return fHwPitchBytes / 4u;
+    return (fPanelWidth > 0u) ? fPanelWidth : 2880u;
+}
+
+void NinpiaAMDFramebuffer::saveNativeScaleRegsLocked() {
+    if (fHead != 0u || !fMmio || fScaleSavedValid || !pipeLiveForHw())
+        return;
+    using namespace ninpia::regs;
+    static constexpr uint32_t kRegs[] = {
+        kDcnDscl0MemPwrCtrl, kDcnDscl0Autocal, kDcnDscl0Control,
+        kDcnDscl0RecoutStart, kDcnDscl0RecoutSize, kDcnDscl0MpcSize,
+        kDcnDscl0LbDataFormat, kDcnDscl0LbMemCtrl,
+        kDcnDscl0HorzRatio, kDcnDscl0VertRatio, kDcnDscl0HorzRatioC, kDcnDscl0VertRatioC,
+        kDcnDscl0HorzInit, kDcnDscl0HorzInitC, kDcnDscl0VertInit, kDcnDscl0VertInitC,
+        kDcnDscl0SclTapCtrl, kDcnDscl0TwoTapCtrl,
+        kDcnHubp0PriViewportDim, kDcnHubp0PriVpStart,
+        kDcnHubp0SecVpDim, kDcnHubp0SecVpStart,
+        kDcnHubp0PriVpDimC, kDcnHubp0PriVpStartC,
+        kDcnHubp0SecVpDimC, kDcnHubp0SecVpStartC,
+        kDcnDscl0SclMode,
+    };
+    fScaleSavedCount = 0u;
+    for (uint32_t reg : kRegs) {
+        if (fScaleSavedCount < kMaxSavedScaleRegs)
+            fScaleSaved[fScaleSavedCount++] = { reg, rreg(reg) };
+    }
+    fScaleSavedValid = true;
+}
+
+void NinpiaAMDFramebuffer::clearScaleLinearLocked(uint32_t pitchPx, uint32_t height) {
+    if (!fScaleFbMap || pitchPx == 0u || height == 0u)
+        return;
+    const uint64_t bytes = static_cast<uint64_t>(pitchPx) * height * 4ull;
+    if (bytes > fScaleFbMap->getLength())
+        return;
+    uint8_t *dst = reinterpret_cast<uint8_t *>(fScaleFbMap->getVirtualAddress());
+    uint64_t rem = bytes;
+    static constexpr uint64_t kOpaqueBlackPair = 0xFF000000FF000000ull;
+    while (rem >= 64ull) {
+        __asm__ __volatile__(
+            "movntiq %[z],  0(%[d])\n\t"
+            "movntiq %[z],  8(%[d])\n\t"
+            "movntiq %[z], 16(%[d])\n\t"
+            "movntiq %[z], 24(%[d])\n\t"
+            "movntiq %[z], 32(%[d])\n\t"
+            "movntiq %[z], 40(%[d])\n\t"
+            "movntiq %[z], 48(%[d])\n\t"
+            "movntiq %[z], 56(%[d])\n\t"
+            :
+            : [d] "r"(dst), [z] "r"(kOpaqueBlackPair)
+            : "memory");
+        dst += 64u;
+        rem -= 64u;
+    }
+    while (rem >= 8ull) {
+        __asm__ __volatile__("movntiq %[z], (%[d])" :: [d] "r"(dst), [z] "r"(kOpaqueBlackPair) : "memory");
+        dst += 8u;
+        rem -= 8u;
+    }
+    __asm__ __volatile__("sfence" ::: "memory");
+    if (fMmio && mmioSafe()) {
+        wreg(ninpia::regs::kNbioHdpMemCoherencyFlush, 0u);
+        (void)rreg(ninpia::regs::kNbioHdpMemCoherencyFlush);
+    }
+}
+
+void NinpiaAMDFramebuffer::programDsclPlanLocked(const ninpia::scale::DsclPlan &plan, bool programLinearAddr) {
+    if (fHead != 0u || !fMmio || !plan.valid || plan.bypass || !pipeLiveForHw())
+        return;
+    using namespace ninpia::regs;
+    if (__atomic_load_n(&fPsrActive, __ATOMIC_ACQUIRE))
+        exitPsr1SyncLocked();
+
+    /* Wake DSCL0 SRAM before streaming polyphase filter taps */
+    wreg(kDcnDscl0MemPwrCtrl, 0u);
+
+    otgLockLocked();
+    const uint32_t curBank = (rreg(kDcnDscl0SclMode) >> 12) & 1u;
+    wreg(kDcnDscl0SclMode, 1u | (curBank << 8));
+    wreg(kDcnDscl0Autocal, 0u);
+    wreg(kDcnDscl0Control, 0u);
+    wreg(kDcnDscl0RecoutStart, 0u);
+    wreg(kDcnDscl0RecoutSize, plan.recoutSize);
+    wreg(kDcnDscl0MpcSize, plan.recoutSize);
+    wreg(kDcnDscl0LbDataFormat, 0u);
+    wreg(kDcnDscl0LbMemCtrl, ninpia::scale::kDsclLbMemCtrl);
+    wreg(kDcnDscl0HorzRatio, plan.hRatio);
+    wreg(kDcnDscl0VertRatio, plan.vRatio);
+    wreg(kDcnDscl0HorzRatioC, plan.hRatio);
+    wreg(kDcnDscl0VertRatioC, plan.vRatio);
+    wreg(kDcnDscl0HorzInit, plan.hInit);
+    wreg(kDcnDscl0HorzInitC, plan.hInit);
+    wreg(kDcnDscl0VertInit, plan.vInit);
+    wreg(kDcnDscl0VertInitC, plan.vInit);
+    wreg(kDcnDscl0SclTapCtrl, plan.tapCtrl);
+    wreg(kDcnDscl0TwoTapCtrl, 0u);
+    wreg(kDcnHubp0PriViewportDim, plan.viewportDim);
+    wreg(kDcnHubp0PriVpStart, 0u);
+    wreg(kDcnHubp0SecVpDim, plan.viewportDim);
+    wreg(kDcnHubp0SecVpStart, 0u);
+    wreg(kDcnHubp0PriVpDimC, plan.viewportDim);
+    wreg(kDcnHubp0PriVpStartC, 0u);
+    wreg(kDcnHubp0SecVpDimC, plan.viewportDim);
+    wreg(kDcnHubp0SecVpStartC, 0u);
+
+    /* Load 33 symmetric phases (64 phases total) into inactive H and V coefficient RAM banks */
+    wreg(kDcnDscl0CoefRamTapSel, ninpia::scale::kDsclTapSelHorz);
+    for (uint32_t i = 0u; i < ninpia::scale::kDsclCoefDwords; i++)
+        wreg(kDcnDscl0CoefRamTapData, plan.hCoefDwords[i]);
+    wreg(kDcnDscl0CoefRamTapSel, ninpia::scale::kDsclTapSelVert);
+    for (uint32_t i = 0u; i < ninpia::scale::kDsclCoefDwords; i++)
+        wreg(kDcnDscl0CoefRamTapData, plan.vCoefDwords[i]);
+
+    /* Atomically swap coefficient bank + enable RGB polyphase scaling */
+    wreg(kDcnDscl0SclMode, 1u | ((curBank ^ 1u) << 8));
+    if (programLinearAddr && fScaleMc != 0ull) {
+        setZcHwPixFmtLocked(ninpia::display::kDcnSurfPixFmtArgb8888);
+        wreg(kDcnHubp0Pitch, (plan.pitchPx > 0u) ? (plan.pitchPx - 1u) : (plan.srcW - 1u));
+        wreg(kDcnHubp0VmidSettings0, 0u);
+        wreg(kDcnHubp0PriAddrHi, static_cast<uint32_t>((fScaleMc >> 32) & 0xFFFFu));
+        wreg(kDcnHubp0PriAddrLo, static_cast<uint32_t>(fScaleMc & 0xFFFFFFFFull));
+    }
+    otgUnlockLocked();
+    fZcLastPitch = 0u;
+    fScaleHwDirty = false;
+}
+
+void NinpiaAMDFramebuffer::restoreNativeScaleRegsLocked() {
+    if (fHead != 0u || !fMmio || !pipeLiveForHw())
+        return;
+    using namespace ninpia::regs;
+    if (__atomic_load_n(&fPsrActive, __ATOMIC_ACQUIRE))
+        exitPsr1SyncLocked();
+
+    const uint32_t nativeDim = (fPanelHeight << 16) | fPanelWidth;
+    const uint32_t nativePitch = (fHwPitchBytes >= 4u) ? (fHwPitchBytes / 4u - 1u) : (fPanelWidth - 1u);
+    otgLockLocked();
+    if (fScaleSavedValid) {
+        for (uint32_t i = 0u; i < fScaleSavedCount; i++)
+            wreg(fScaleSaved[i].reg, fScaleSaved[i].val);
+    } else {
+        wreg(kDcnDscl0SclMode, 0u);
+        wreg(kDcnDscl0RecoutSize, nativeDim);
+        wreg(kDcnDscl0MpcSize, nativeDim);
+        wreg(kDcnHubp0PriViewportDim, nativeDim);
+        wreg(kDcnHubp0PriVpStart, 0u);
+        wreg(kDcnHubp0SecVpDim, nativeDim);
+        wreg(kDcnHubp0SecVpStart, 0u);
+        wreg(kDcnHubp0PriVpDimC, nativeDim);
+        wreg(kDcnHubp0PriVpStartC, 0u);
+        wreg(kDcnHubp0SecVpDimC, nativeDim);
+        wreg(kDcnHubp0SecVpStartC, 0u);
+    }
+    setZcHwPixFmtLocked(ninpia::display::kDcnSurfPixFmtArgb8888);
+    wreg(kDcnHubp0Pitch, nativePitch);
+    wreg(kDcnHubp0VmidSettings0, 0u);
+    wreg(kDcnHubp0PriAddrHi, static_cast<uint32_t>((fHomeMc >> 32) & 0xFFFFu));
+    wreg(kDcnHubp0PriAddrLo, static_cast<uint32_t>(fHomeMc & 0xFFFFFFFFull));
+    otgUnlockLocked();
+    fZcLastPitch = 0u;
+    fScaleHwDirty = false;
+}
+
+void NinpiaAMDFramebuffer::ensureScaledHwLocked(bool programLinearAddr) {
+    if (fHead != 0u || !fScaleActive || !fDsclPlan.valid || !fMmio || !pipeLiveForHw())
+        return;
+    const uint32_t liveVp = rreg(ninpia::regs::kDcnHubp0PriViewportDim);
+    const uint32_t liveScl = rreg(ninpia::regs::kDcnDscl0SclMode);
+    const bool addrLost = programLinearAddr && !fZcActive && (fScaleMc != 0ull) &&
+                          (rreg(ninpia::regs::kDcnHubp0PriAddrLo) != static_cast<uint32_t>(fScaleMc));
+    if (liveVp != fDsclPlan.viewportDim || (liveScl & 1u) == 0u || addrLost) {
+        if (programLinearAddr && fScaleFbMap)
+            clearScaleLinearLocked(fDsclPlan.pitchPx, fDsclPlan.srcH);
+        programDsclPlanLocked(fDsclPlan, programLinearAddr);
+    } else {
+        fScaleHwDirty = false;
+    }
+}
+
+IOReturn NinpiaAMDFramebuffer::applyHardwareScaleMode(uint32_t targetW, uint32_t targetH, uint32_t targetRowBytes) {
+    if (fHead != 0u || !fLock)
+        return kIOReturnUnsupported;
+    const bool wantScale = (targetW != fPanelWidth || targetH != fPanelHeight);
+    ninpia::scale::DsclPlan plan{};
+    IOMemoryMap *newScaleMap = nullptr;
+
+    if (wantScale) {
+        if (!fScaleEnabled || fFbPhys == 0ull)
+            return kIOReturnUnsupportedMode;
+        plan = ninpia::scale::buildDsclPlan(targetW, targetH, fPanelWidth, fPanelHeight);
+        if (!plan.valid || plan.bypass)
+            return kIOReturnUnsupportedMode;
+        if (!fScaleFbMap) {
+            if (IODeviceMemory *dm = IODeviceMemory::withRange(
+                    fFbPhys + ninpia::regs::kVramDsclLinearOff, ninpia::regs::kVramDsclLinearBytes)) {
+                newScaleMap = dm->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+                dm->release();
+            }
+            if (!newScaleMap)
+                return kIOReturnNoMemory;
+        }
+    }
+
+    IOMemoryDescriptor *deferredMds[ninpia::display::kZcMaxSlots]{};
+    IOLockLock(fLock);
+    if (newScaleMap) {
+        if (!fScaleFbMap) {
+            fScaleFbMap = newScaleMap;
+            newScaleMap = nullptr;
+            fScaleMc = fFbMcBase + ninpia::regs::kVramDsclLinearOff;
+        }
+    }
+
+    /* Exit VMID15 cleanly and release old-resolution pinned ZC slots before changing viewport/pitch */
+    returnToHomeLocked();
+    releaseZcSlotsLocked(gZcVmReady, deferredMds);
+
+    const uint32_t prevW = fWidth;
+    const uint32_t prevH = fHeight;
+    if (wantScale) {
+        if (!fScaleActive && !fScaleSavedValid && pipeLiveForHw())
+            saveNativeScaleRegsLocked();
+        clearScaleLinearLocked(plan.pitchPx, plan.srcH);
+        fDsclPlan = plan;
+        fScaleActive = true;
+        fWidth = targetW;
+        fHeight = targetH;
+        fRowBytes = targetRowBytes;
+        if (pipeLiveForHw())
+            programDsclPlanLocked(fDsclPlan, true);
+        else
+            fScaleHwDirty = true;
+    } else {
+        fScaleActive = false;
+        fScaleHwDirty = false;
+        fDsclPlan = {};
+        fWidth = fPanelWidth;
+        fHeight = fPanelHeight;
+        fRowBytes = fHwPitchBytes;
+        if (pipeLiveForHw())
+            restoreNativeScaleRegsLocked();
+    }
+    IOLockUnlock(fLock);
+
+    OSSafeReleaseNULL(newScaleMap);
+    for (uint32_t i = 0u; i < ninpia::display::kZcMaxSlots; i++) {
+        if (deferredMds[i]) {
+            deferredMds[i]->complete(kIODirectionOut);
+            deferredMds[i]->release();
+        }
+    }
+    setProperty("NinpiaFBScaledMode", wantScale ? static_cast<uint64_t>(targetW) : 0ull, 32u);
+    IOLog("NinpiaDisplay: DSCL0 mode %ux%u -> %ux%u (panel %ux%u, pitch=%u px, scaled=%d)\n",
+          prevW, prevH, fWidth, fHeight, fPanelWidth, fPanelHeight,
+          fRowBytes / 4u, wantScale ? 1 : 0);
+    return kIOReturnSuccess;
+}
+
 void NinpiaAMDFramebuffer::zcHomeSoftLocked() {
     if (!fMmio) return;
     const uint32_t stride = fHead * ninpia::regs::kDcnHubpStride;
     if (!fZcActive && fZcHwPixFmt == ninpia::display::kDcnSurfPixFmtArgb8888)
         return;
     if (pipeLiveForHw()) {
+        const uint64_t homeMc = activeLinearHomeMcLocked();
+        const uint32_t homePitchPx = activeLinearPitchPxLocked();
         /* Transient ~2 us VMID=0 + 8-bit ARGB8888 switch under OTG_MASTER_UPDATE_LOCK without
          * blocking on VSYNC or tearing down pinned VMID15 slots. */
         otgLockLocked();
         setZcHwPixFmtLocked(ninpia::display::kDcnSurfPixFmtArgb8888);
-        wreg(ninpia::regs::kDcnHubp0Pitch + stride, (fPanelWidth > 0u) ? (fPanelWidth - 1u) : 2879u);
+        wreg(ninpia::regs::kDcnHubp0Pitch + stride, (homePitchPx > 0u) ? (homePitchPx - 1u) : 2879u);
         wreg(ninpia::regs::kDcnHubp0VmidSettings0 + stride, 0u);
-        wreg(ninpia::regs::kDcnHubp0PriAddrHi + stride, static_cast<uint32_t>((fHomeMc >> 32) & 0xFFFFu));
-        wreg(ninpia::regs::kDcnHubp0PriAddrLo + stride, static_cast<uint32_t>(fHomeMc & 0xFFFFFFFFull));
+        wreg(ninpia::regs::kDcnHubp0PriAddrHi + stride, static_cast<uint32_t>((homeMc >> 32) & 0xFFFFu));
+        wreg(ninpia::regs::kDcnHubp0PriAddrLo + stride, static_cast<uint32_t>(homeMc & 0xFFFFFFFFull));
         otgUnlockLocked();
     }
     fZcActive = false;
@@ -1740,14 +2125,16 @@ void NinpiaAMDFramebuffer::returnToHomeLocked() {
         return;
     }
     if (live) {
-        /* Atomically restore VMID=0 + 8-bit ARGB8888 + fHomeMc under OTG_MASTER_UPDATE_LOCK without
+        const uint64_t homeMc = activeLinearHomeMcLocked();
+        const uint32_t homePitchPx = activeLinearPitchPxLocked();
+        /* Atomically restore VMID=0 + 8-bit ARGB8888 + homeMc under OTG_MASTER_UPDATE_LOCK without
          * touching FLIP_CONTROL (0x3ADB = 0x04100000), then wait for EARLIEST_INUSE to exit VMID=15. */
         otgLockLocked();
         setZcHwPixFmtLocked(ninpia::display::kDcnSurfPixFmtArgb8888);
-        wreg(ninpia::regs::kDcnHubp0Pitch + stride, (fPanelWidth > 0u) ? (fPanelWidth - 1u) : 2879u);
+        wreg(ninpia::regs::kDcnHubp0Pitch + stride, (homePitchPx > 0u) ? (homePitchPx - 1u) : 2879u);
         wreg(ninpia::regs::kDcnHubp0VmidSettings0 + stride, 0u);
-        wreg(ninpia::regs::kDcnHubp0PriAddrHi + stride, static_cast<uint32_t>((fHomeMc >> 32) & 0xFFFFu));
-        wreg(ninpia::regs::kDcnHubp0PriAddrLo + stride, static_cast<uint32_t>(fHomeMc & 0xFFFFFFFFull));
+        wreg(ninpia::regs::kDcnHubp0PriAddrHi + stride, static_cast<uint32_t>((homeMc >> 32) & 0xFFFFu));
+        wreg(ninpia::regs::kDcnHubp0PriAddrLo + stride, static_cast<uint32_t>(homeMc & 0xFFFFFFFFull));
         otgUnlockLocked();
         if (fZcActive || hwVmid15)
             waitVmid0Locked();
@@ -2105,7 +2492,7 @@ bool NinpiaAMDFramebuffer::isSurfaceZcEligible(IOMemoryDescriptor *md, uint32_t 
     if (fStopping || fDarkPower || !fOnline || !pipeLiveForHw())
         return false;
     return ninpia::display::isZcSurfaceEligible(srcW, srcH, srcStrideBytes, md->getLength(),
-                                                fPanelWidth, fPanelHeight);
+                                                fWidth, fHeight);
 }
 
 uint64_t NinpiaAMDFramebuffer::frameAbsTicks() const {
@@ -2149,7 +2536,7 @@ bool NinpiaAMDFramebuffer::tryPresentSurfaceZeroCopy(IOMemoryDescriptor *md, uin
         return false;
     const uint64_t allocBytes = md->getLength();
     if (!ninpia::display::isZcSurfaceEligible(srcW, srcH, srcStrideBytes, allocBytes,
-                                              fPanelWidth, fPanelHeight)) {
+                                              fWidth, fHeight)) {
         return false;
     }
     const uint64_t needBytes = (static_cast<uint64_t>(srcH) * srcStrideBytes + 4095ull) & ~4095ull;
@@ -2327,6 +2714,8 @@ bool NinpiaAMDFramebuffer::tryPresentSurfaceZeroCopy(IOMemoryDescriptor *md, uin
     /* Mandatory synchronous PSR1 exit BEFORE touching HUBP/OTG0 for a new scanout flip */
     if (fHead == 0u && __atomic_load_n(&fPsrActive, __ATOMIC_ACQUIRE))
         exitPsr1SyncLocked();
+    if (fHead == 0u && fScaleActive && fScaleHwDirty)
+        ensureScaledHwLocked(false);
     /* Atomically latch pixel format + VMID=15 + scanVa under OTG_MASTER_UPDATE_LOCK without touching FLIP_CONTROL (0x3ADB). */
     otgLockLocked();
     setZcHwPixFmtLocked(hwPixFmt);
@@ -2399,20 +2788,26 @@ bool NinpiaAMDFramebuffer::presentBacking(const void *srcPixels, uint32_t srcW, 
         return true;
     }
 
-    /* Path 2: Write-Combined linear BAR0 framebuffer blit (~0.8 ms on 2880x1800 WC BAR0).
-     * Always honor 64-pixel aligned hardware pitch (fHwPitchBytes) on external heads 1..3! */
-    if (!srcPixels || !fFbMap || srcW == 0 || srcH == 0)
+    /* Path 2: Write-Combined linear BAR0 / DSCL0 scaled UMA framebuffer blit (~0.8 ms on WC).
+     * Always honor active DSCL0 scaled geometry on Head 0 and 64-pixel aligned hardware pitch! */
+    if (!srcPixels || srcW == 0 || srcH == 0)
         return false;
-    const uint64_t vramOff = headVramOffset();
-    const uint32_t dstW = fPanelWidth;
-    const uint32_t dstH = fPanelHeight;
+    const bool useScaledLinear = (fHead == 0u && fScaleActive && fScaleFbMap != nullptr);
+    IOMemoryMap *targetMap = useScaledLinear ? fScaleFbMap : fFbMap;
+    if (!targetMap)
+        return false;
+    const uint64_t vramOff = useScaledLinear ? 0ull : headVramOffset();
+    const uint32_t dstW = useScaledLinear ? fWidth : fPanelWidth;
+    const uint32_t dstH = useScaledLinear ? fHeight : fPanelHeight;
     const uint32_t copyRowBytes = dstW * 4u;
-    const uint32_t dstStride = (fHwPitchBytes >= copyRowBytes) ? fHwPitchBytes : copyRowBytes;
-    if (vramOff + static_cast<uint64_t>(dstH) * dstStride > fFbMap->getLength())
+    const uint32_t dstStride = useScaledLinear
+                                   ? ((fRowBytes >= copyRowBytes) ? fRowBytes : copyRowBytes)
+                                   : ((fHwPitchBytes >= copyRowBytes) ? fHwPitchBytes : copyRowBytes);
+    if (vramOff + static_cast<uint64_t>(dstH) * dstStride > targetMap->getLength())
         return false;
 
     const uint64_t t0 = mach_absolute_time();
-    uint8_t *dst = reinterpret_cast<uint8_t *>(fFbMap->getVirtualAddress() + vramOff);
+    uint8_t *dst = reinterpret_cast<uint8_t *>(targetMap->getVirtualAddress() + vramOff);
     const uint8_t *src = static_cast<const uint8_t *>(srcPixels);
     if (srcW == dstW && srcH == dstH) {
         if (isL10r) {
@@ -2491,6 +2886,8 @@ bool NinpiaAMDFramebuffer::presentBacking(const void *srcPixels, uint32_t srcW, 
     }
     if (fLock) {
         IOLockLock(fLock);
+        if (fHead == 0u && fScaleActive && fScaleHwDirty)
+            ensureScaledHwLocked(true);
         if (fZcActive || fZcHwPixFmt != ninpia::display::kDcnSurfPixFmtArgb8888)
             zcHomeSoftLocked();
         IOLockUnlock(fLock);
@@ -2660,6 +3057,8 @@ void NinpiaAMDFramebuffer::blankHomeLinearLocked() {
         rem -= 64u;
     }
     __asm__ __volatile__("sfence" ::: "memory");
+    if (fScaleActive && fScaleFbMap)
+        clearScaleLinearLocked(fDsclPlan.pitchPx ? fDsclPlan.pitchPx : (fRowBytes / 4u), fHeight);
     if (fMmio && mmioSafe()) {
         wreg(ninpia::regs::kNbioHdpMemCoherencyFlush, 0u);
         (void)rreg(ninpia::regs::kNbioHdpMemCoherencyFlush);
@@ -2738,6 +3137,8 @@ void NinpiaAMDFramebuffer::setDarkPower(bool dark) {
         fZcHwPixFmt = 0u;
         fGammaBypassSynced = false;
         fCscBypassSynced = false;
+        if (fHead == 0u && fScaleActive)
+            fScaleHwDirty = true;
         if (fLock) IOLockUnlock(fLock);
         if (fOnline && !fVblRunning)
             startVblTimer();
@@ -2824,6 +3225,8 @@ void NinpiaAMDFramebuffer::forceWakeDisplay() {
     fZcHwPixFmt = 0u;
     fGammaBypassSynced = false;
     fCscBypassSynced = false;
+    if (fHead == 0u && fScaleActive)
+        fScaleHwDirty = true;
     __atomic_store_n(&fPsrActive, false, __ATOMIC_RELEASE);
     if (fHead == 0u && gZcVmLock) {
         IOLockLock(gZcVmLock);
@@ -2844,6 +3247,11 @@ void NinpiaAMDFramebuffer::forceWakeDisplay() {
     const bool blonCurtained = ninpia::display::wakeCurtainBlocksBlon(curtainMode);
     if (fHead == 0 && fOnline && mmioSafe() && !gpuSleeping()) {
         if (!ninpia::display::wakeCurtainBlocksScanout(curtainMode)) {
+            if (fScaleActive && fLock) {
+                IOLockLock(fLock);
+                ensureScaledHwLocked(true);
+                IOLockUnlock(fLock);
+            }
             applyHardwareDrr(false, true);
             refreshHardwareGamma();
             refreshHardwareCsc();
@@ -2950,8 +3358,8 @@ bool NinpiaAMDFramebuffer::applyExtConfig(const NinpiaFbExtConfig &cfg) {
     /* Advertise the exact configured hardware timing mode with HiRes flag for >=2K panels so
      * macOS composites all external HiDPI scaled modes on Metal 3 GPU into a native surface
      * -> 100% 4-head DCN VMID15 zero-copy scanout without CPU software scaling! */
-    const bool extHiRes = (cfg.width >= 2048u && cfg.height >= 1152u);
-    fModes[0] = {1, cfg.width, cfg.height, hz, extHiRes};
+    const bool extHiRes = fHiRes && (cfg.width >= 2048u && cfg.height >= 1152u);
+    fModes[0] = {1, cfg.width, cfg.height, hz, extHiRes, true};
     for (uint32_t k = 1u; k < kNumModes; k++)
         fModes[k] = {};
     fModeCount = 1u;
@@ -2995,6 +3403,9 @@ IOReturn NinpiaAMDFramebuffer::enableController() {
 IODeviceMemory *NinpiaAMDFramebuffer::getApertureRange(IOPixelAperture aperture) {
     if (aperture != kIOFBSystemAperture || !fPci)
         return nullptr;
+    if (fHead == 0u && fScaleActive && fFbPhys != 0ull)
+        return IODeviceMemory::withRange(fFbPhys + ninpia::regs::kVramDsclLinearOff,
+                                         ninpia::regs::kVramDsclLinearBytes);
     IODeviceMemory *bar0 = fPci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
     if (!bar0) return nullptr;
     const uint64_t off = headVramOffset();
@@ -3033,10 +3444,11 @@ IOReturn NinpiaAMDFramebuffer::getDisplayModes(IODisplayModeID *allDisplayModes)
 IOReturn NinpiaAMDFramebuffer::getInformationForDisplayMode(IODisplayModeID displayMode,
                                                          IODisplayModeInformation *info) {
     if (!info) return kIOReturnBadArgument;
-    const ModeDesc *m = &fModes[0];
+    const ModeDesc *m = nullptr;
     for (uint32_t i = 0; i < fModeCount; i++) {
         if (fModes[i].id == displayMode) { m = &fModes[i]; break; }
     }
+    if (!m) return kIOReturnBadArgument;
     bzero(info, sizeof(*info));
     info->nominalWidth = m->w;
     info->nominalHeight = m->h;
@@ -3046,14 +3458,16 @@ IOReturn NinpiaAMDFramebuffer::getInformationForDisplayMode(IODisplayModeID disp
                   kDisplayModeAcceleratorBackedFlag | kFramebufferSupportsGammaCorrection;
     if (m->hidpi)
         info->flags |= kDisplayModeValidForHiResFlag;
+    if (m->isNative)
+        info->flags |= kDisplayModeNativeFlag;
+    if (m->id == 1)
+        info->flags |= kDisplayModeDefaultFlag;
     if (fHead == 0) {
         info->flags |= kDisplayModeBuiltInFlag;
-        info->imageWidth = 300u;  /* 300 x 190 mm physical BOE 14" 16:10 panel (243.8 DPI) */
-        info->imageHeight = 190u;
-        if (m->id == 1)
-            info->flags |= kDisplayModeDefaultFlag | kDisplayModeNativeFlag;
-    } else if (m->id == 1) {
-        info->flags |= kDisplayModeDefaultFlag | kDisplayModeNativeFlag;
+        if (fPanelDimsValid) {
+            info->imageWidth  = static_cast<UInt16>(fPanelWidthMm);
+            info->imageHeight = static_cast<UInt16>(fPanelHeightMm);
+        }
     }
     return kIOReturnSuccess;
 }
@@ -3066,14 +3480,15 @@ IOReturn NinpiaAMDFramebuffer::getPixelInformation(IODisplayModeID displayMode, 
                                                 IOPixelAperture aperture, IOPixelInformation *pixelInfo) {
     if (!pixelInfo || aperture != kIOFBSystemAperture || depth != 0)
         return kIOReturnUnsupported;
-    const ModeDesc *m = &fModes[0];
+    const ModeDesc *m = nullptr;
     for (uint32_t i = 0; i < fModeCount; i++) {
         if (fModes[i].id == displayMode) { m = &fModes[i]; break; }
     }
+    if (!m) return kIOReturnUnsupportedMode;
     bzero(pixelInfo, sizeof(*pixelInfo));
-    pixelInfo->bytesPerRow = (fHead > 0u && m->w == fPanelWidth && fHwPitchBytes >= m->w * 4u)
+    pixelInfo->bytesPerRow = (m->w == fPanelWidth && m->h == fPanelHeight && fHwPitchBytes >= m->w * 4u)
                                  ? fHwPitchBytes
-                                 : (m->w * 4u);
+                                 : (((m->w + 63u) & ~63u) * 4u);
     pixelInfo->bytesPerPlane = 0;
     pixelInfo->bitsPerPixel = 32;
     pixelInfo->pixelType = kIORGBDirectPixels;
@@ -3098,12 +3513,22 @@ IOReturn NinpiaAMDFramebuffer::setDisplayMode(IODisplayModeID displayMode, IOInd
     if (depth != 0) return kIOReturnUnsupported;
     for (uint32_t i = 0; i < fModeCount; i++) {
         if (fModes[i].id == displayMode) {
+            const uint32_t newW = fModes[i].w;
+            const uint32_t newH = fModes[i].h;
+            const uint32_t newRowBytes =
+                (newW == fPanelWidth && newH == fPanelHeight && fHwPitchBytes >= newW * 4u)
+                    ? fHwPitchBytes
+                    : (((newW + 63u) & ~63u) * 4u);
+            if (fHead == 0u && (newW != fWidth || newH != fHeight)) {
+                const IOReturn sr = applyHardwareScaleMode(newW, newH, newRowBytes);
+                if (sr != kIOReturnSuccess)
+                    return sr;
+            } else {
+                fWidth = newW;
+                fHeight = newH;
+                fRowBytes = newRowBytes;
+            }
             fCurMode = fModes[i].id;
-            fWidth = fModes[i].w;
-            fHeight = fModes[i].h;
-            fRowBytes = (fHead > 0u && fWidth == fPanelWidth && fHwPitchBytes >= fWidth * 4u)
-                            ? fHwPitchBytes
-                            : (fWidth * 4u);
             fRefreshMilliHz = fModes[i].refreshMilliHz;
             fFrameNs = (1000000000000ull + fRefreshMilliHz / 2u) / fRefreshMilliHz;
             publishModeProperties();
@@ -3122,14 +3547,34 @@ IOReturn NinpiaAMDFramebuffer::getStartupDisplayMode(IODisplayModeID *displayMod
 IOReturn NinpiaAMDFramebuffer::getTimingInfoForDisplayMode(IODisplayModeID displayMode,
                                                         IOTimingInformation *info) {
     if (!info) return kIOReturnBadArgument;
-    bzero(info, sizeof(*info));
-    info->appleTimingID = kIOTimingIDInvalid;
-    info->flags = kIODetailedTimingValid;
-    const ModeDesc *m = &fModes[0];
+    const ModeDesc *m = nullptr;
     for (uint32_t i = 0; i < fModeCount; i++) {
         if (fModes[i].id == displayMode) { m = &fModes[i]; break; }
     }
+    if (!m) return kIOReturnUnsupportedMode;
+    bzero(info, sizeof(*info));
+    info->appleTimingID = kIOTimingIDInvalid;
+    if (fHead == 0u) {
+        return kIOReturnSuccess;
+    }
+    info->flags = kIODetailedTimingValid;
     auto &d = info->detailedInfo.v2;
+    if (fExtCfg.online && fExtCfg.pixelClockKHz > 0u) {
+        d.pixelClock = d.minPixelClock = d.maxPixelClock =
+            static_cast<UInt64>(fExtCfg.pixelClockKHz) * 1000ull;
+        d.horizontalActive = fExtCfg.width;
+        d.horizontalBlanking = (fExtCfg.hTotal > fExtCfg.width) ? (fExtCfg.hTotal - fExtCfg.width) : 160u;
+        d.horizontalSyncOffset = (fExtCfg.hSyncStart > fExtCfg.width) ? (fExtCfg.hSyncStart - fExtCfg.width) : 48u;
+        d.horizontalSyncPulseWidth = (fExtCfg.hSyncEnd > fExtCfg.hSyncStart) ? (fExtCfg.hSyncEnd - fExtCfg.hSyncStart) : 32u;
+        d.verticalActive = fExtCfg.height;
+        d.verticalBlanking = (fExtCfg.vTotal > fExtCfg.height) ? (fExtCfg.vTotal - fExtCfg.height) : 45u;
+        d.verticalSyncOffset = (fExtCfg.vSyncStart > fExtCfg.height) ? (fExtCfg.vSyncStart - fExtCfg.height) : 3u;
+        d.verticalSyncPulseWidth = (fExtCfg.vSyncEnd > fExtCfg.vSyncStart) ? (fExtCfg.vSyncEnd - fExtCfg.vSyncStart) : 5u;
+        d.horizontalSyncConfig = (fExtCfg.syncFlags & 1u) ? kIOSyncPositivePolarity : 0u;
+        d.verticalSyncConfig   = (fExtCfg.syncFlags & 2u) ? kIOSyncPositivePolarity : 0u;
+        d.numLinks = 1u;
+        return kIOReturnSuccess;
+    }
     d.horizontalActive = m->w;
     d.verticalActive = m->h;
     d.horizontalBlanking = (fHead == 0 && fHTotal > m->w) ? (fHTotal - m->w) : 160u;
@@ -3255,12 +3700,13 @@ IOReturn NinpiaAMDFramebuffer::setAttributeForConnection(IOIndex connectIndex, I
 
 IOReturn NinpiaAMDFramebuffer::getAttributeForConnection(IOIndex connectIndex, IOSelect attribute,
                                                       uintptr_t *value) {
-    /* IOGraphicsFamily calls capability sense probes with value == nullptr! */
+    /* IOGraphicsFamily calls capability sense probes with value == nullptr!
+     * Return kIOReturnUnsupported for kConnectionSupportsAppleSense ('asns') so Tahoe
+     * IODisplay::start() assigns kDisplayVendorIDUnknown (0x756e6b6e) + kDisplayProductIDGeneric
+     * (0x717 / 1815) instead of DisplayProductID=0, enabling DisplayProductID-717 HiDPI scales.
+     * AppleBacklightDisplay::probe() invokes getAppleSense() directly without checking 'asns',
+     * so built-in backlight slider, Fn keys, and Night Shift continue to bind identically. */
     if (attribute == kConnectionSupportsAppleSense) {
-        if (fHead == 0 && connectIndex == 0 && fBacklight != nullptr) {
-            if (value) *value = 1;
-            return kIOReturnSuccess;
-        }
         return kIOReturnUnsupported;
     }
     if (attribute == kConnectionSupportsHLDDCSense) {
@@ -3331,9 +3777,21 @@ IOReturn NinpiaAMDFramebuffer::connectFlags(IOIndex connectIndex, IODisplayModeI
                                             IOOptionBits *flags) {
     if (connectIndex != 0 || !flags)
         return kIOReturnBadArgument;
+    const ModeDesc *m = nullptr;
+    for (uint32_t i = 0; i < fModeCount; i++) {
+        if (fModes[i].id == displayMode) { m = &fModes[i]; break; }
+    }
+    if (!m) {
+        *flags = 0u;
+        return kIOReturnSuccess;
+    }
     IOOptionBits f = kDisplayModeValidFlag | kDisplayModeSafeFlag;
-    if (displayMode == 1)
+    if (m->id == 1)
         f |= kDisplayModeDefaultFlag;
+    if (m->hidpi)
+        f |= kDisplayModeValidForHiResFlag;
+    if (m->isNative)
+        f |= kDisplayModeNativeFlag;
     if (fHead == 0)
         f |= kDisplayModeBuiltInFlag;
     *flags = f;

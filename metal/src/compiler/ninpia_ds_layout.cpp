@@ -65,6 +65,7 @@ struct DsLayoutKey {
     uint32_t num_levels;
     uint32_t samples;
     bool is_cube;
+    bool want_htile;
     uint32_t cfg;
 };
 
@@ -77,6 +78,7 @@ static bool ds_layout_keys_equal(const DsLayoutKey &a, const DsLayoutKey &b)
            a.num_levels == b.num_levels &&
            a.samples == b.samples &&
            a.is_cube == b.is_cube &&
+           a.want_htile == b.want_htile &&
            a.cfg == b.cfg;
 }
 
@@ -155,13 +157,14 @@ static struct ac_addrlib *get_addrlib_locked(DsLayoutCache &cache,
     return slot.addrlib;
 }
 
-extern "C" int ninpia_compute_gfx11_ds_layout_v2(ninpia_ds_format_t fmt,
+extern "C" int ninpia_compute_gfx11_ds_layout_v3(ninpia_ds_format_t fmt,
                                               uint32_t width,
                                               uint32_t height,
                                               uint32_t array_layers,
                                               uint32_t num_levels,
                                               uint32_t samples,
                                               bool is_cube,
+                                              bool allow_htile,
                                               uint32_t gb_addr_config,
                                               ninpia_ds_layout_t *out)
 {
@@ -206,7 +209,16 @@ extern "C" int ninpia_compute_gfx11_ds_layout_v2(ninpia_ds_format_t fmt,
         addr_is_array = true;
     }
 
-    uint64_t surf_flags = RADEON_SURF_NO_HTILE;
+    const bool want_htile = allow_htile &&
+                            !is_cube &&
+                            (eff_layers == 1u) &&
+                            (num_levels == 1u) &&
+                            (width >= 32u && height >= 32u) &&
+                            (fmt == NINPIA_DS_FMT_D32_FLOAT ||
+                             fmt == NINPIA_DS_FMT_D16_UNORM ||
+                             fmt == NINPIA_DS_FMT_D32_FLOAT_S8_UINT);
+
+    uint64_t surf_flags = want_htile ? 0ull : RADEON_SURF_NO_HTILE;
     uint8_t bpe = 0u;
     uint32_t z_fmt = GFX11_DB_Z_INVALID;
     uint32_t s_fmt = GFX11_DB_STENCIL_INVALID;
@@ -248,7 +260,7 @@ extern "C" int ninpia_compute_gfx11_ds_layout_v2(ninpia_ds_format_t fmt,
     }
 
     const uint32_t cfg = (gb_addr_config != 0u) ? gb_addr_config : kNinpiaDefaultGbAddrConfig;
-    const DsLayoutKey key = { fmt, width, height, eff_layers, num_levels, samples, is_cube, cfg };
+    const DsLayoutKey key = { fmt, width, height, eff_layers, num_levels, samples, is_cube, want_htile, cfg };
 
     std::lock_guard<std::mutex> lock(g_ds_layout_cache.mutex);
 
@@ -307,9 +319,13 @@ extern "C" int ninpia_compute_gfx11_ds_layout_v2(ninpia_ds_format_t fmt,
     }
 
     const uint64_t align = uint64_t{1} << surf.alignment_log2;
+    const uint64_t plane_end = (surf.surf_size != 0u) ? surf.surf_size : surf.total_size;
     const uint64_t s_off = has_s ? surf.u.gfx9.zs.stencil_offset : 0u;
 
-    if (has_s && ((s_off & 0xFFu) != 0u || s_off >= surf.total_size)) {
+    if (plane_end == 0u || plane_end > surf.total_size) {
+        return -EIO;
+    }
+    if (has_s && ((s_off & 0xFFu) != 0u || s_off >= plane_end)) {
         return -EIO;
     }
     if (has_z && has_s &&
@@ -329,6 +345,8 @@ extern "C" int ninpia_compute_gfx11_ds_layout_v2(ninpia_ds_format_t fmt,
     result.base_mip_width = surf.u.gfx9.base_mip_width ? surf.u.gfx9.base_mip_width : width;
     result.base_mip_height = surf.u.gfx9.base_mip_height ? surf.u.gfx9.base_mip_height : height;
 
+    /* CRITICAL: Use plane_end (surf.surf_size), NOT surf.total_size, because addrlib
+     * appends HTILE metadata after surf.surf_size inside surf.total_size! */
     if (has_z && has_s) {
         result.z_offset = 0u;
         result.z_size = s_off;
@@ -337,13 +355,13 @@ extern "C" int ninpia_compute_gfx11_ds_layout_v2(ninpia_ds_format_t fmt,
         result.z_epitch = surf.u.gfx9.epitch;
         result.z_swizzle_mode = surf.u.gfx9.swizzle_mode;
         result.s_offset = s_off;
-        result.s_size = surf.total_size - s_off;
+        result.s_size = plane_end - s_off;
         result.s_slice_size = (eff_layers > 0u) ? (result.s_size / eff_layers) : result.s_size;
         result.s_epitch = surf.u.gfx9.zs.stencil_epitch;
         result.s_swizzle_mode = surf.u.gfx9.zs.stencil_swizzle_mode;
     } else if (has_z) {
         result.z_offset = 0u;
-        result.z_size = surf.total_size;
+        result.z_size = plane_end;
         result.z_slice_size = surf.u.gfx9.surf_slice_size;
         result.z_pitch_pixels = surf.u.gfx9.surf_pitch;
         result.z_epitch = surf.u.gfx9.epitch;
@@ -358,13 +376,30 @@ extern "C" int ninpia_compute_gfx11_ds_layout_v2(ninpia_ds_format_t fmt,
         result.z_slice_size = 0u;
         result.z_swizzle_mode = 0u;
         result.s_offset = s_off;
-        result.s_size = surf.total_size - s_off;
+        result.s_size = plane_end - s_off;
         result.s_slice_size = (eff_layers > 0u) ? (result.s_size / eff_layers) : result.s_size;
         result.s_epitch = surf.u.gfx9.zs.stencil_epitch;
         result.s_swizzle_mode = surf.u.gfx9.zs.stencil_swizzle_mode;
     }
     if ((has_z && (result.z_size & 3u) != 0u) || (has_s && (result.s_size & 3u) != 0u)) {
         return -EIO;
+    }
+
+    if (want_htile && surf.meta_size > 0u && surf.meta_offset >= plane_end &&
+        surf.meta_offset <= surf.total_size &&
+        surf.meta_size <= (surf.total_size - surf.meta_offset) &&
+        (surf.meta_offset & 0xFFu) == 0u &&
+        (surf.meta_size & 3u) == 0u &&
+        surf.meta_alignment_log2 < 63u) {
+        const uint64_t h_align = uint64_t{1} << surf.meta_alignment_log2;
+        result.htile_enabled = true;
+        result.htile_offset = surf.meta_offset;
+        result.htile_size = surf.meta_size;
+        result.htile_alignment = (h_align < 256u) ? 256u : h_align;
+        result.htile_slice_size = surf.meta_slice_size ? surf.meta_slice_size : surf.meta_size;
+        if (result.htile_alignment > result.alignment) {
+            result.alignment = result.htile_alignment;
+        }
     }
 
     DsLayoutEntry &slot = g_ds_layout_cache.layouts[victim];
@@ -375,6 +410,20 @@ extern "C" int ninpia_compute_gfx11_ds_layout_v2(ninpia_ds_format_t fmt,
 
     *out = result;
     return 0;
+}
+
+extern "C" int ninpia_compute_gfx11_ds_layout_v2(ninpia_ds_format_t fmt,
+                                              uint32_t width,
+                                              uint32_t height,
+                                              uint32_t array_layers,
+                                              uint32_t num_levels,
+                                              uint32_t samples,
+                                              bool is_cube,
+                                              uint32_t gb_addr_config,
+                                              ninpia_ds_layout_t *out)
+{
+    return ninpia_compute_gfx11_ds_layout_v3(fmt, width, height, array_layers, num_levels,
+                                             samples, is_cube, false, gb_addr_config, out);
 }
 
 extern "C" int ninpia_compute_gfx11_ds_layout_ex(ninpia_ds_format_t fmt,

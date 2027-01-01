@@ -59,6 +59,8 @@ def check_vram_layout() -> None:
     fw_sz = parse_u64(regs_txt, "kVramFwBufSize")
     tmr_off = parse_u64(regs_txt, "kVramTmrOff")
     tmr_sz = parse_u64(regs_txt, "kVramTmrSize")
+    dscl_off = parse_u64(regs_txt, "kVramDsclLinearOff")
+    dscl_sz = parse_u64(regs_txt, "kVramDsclLinearBytes")
 
     cw3 = parse_u64(dmub_txt, "CW3_O")
     cw4 = parse_u64(dmub_txt, "CW4_O")
@@ -115,6 +117,7 @@ def check_vram_layout() -> None:
         ("Head2_DP1_FB", h_offs[2], 0x03000000),
         ("Head3_DP2_FB", h_offs[3], 0x03000000),
         ("PSP_TMR", tmr_off, tmr_sz),
+        ("Head0_DSCL0_ScaledFB", dscl_off, dscl_sz),
     ]
     regions.sort(key=lambda r: r[1])
     for i in range(len(regions) - 1):

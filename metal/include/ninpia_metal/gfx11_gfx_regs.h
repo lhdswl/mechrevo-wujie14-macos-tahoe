@@ -229,6 +229,8 @@ extern "C" {
 #define GFX11_REG_DB_RENDER_OVERRIDE2           0x28010u
 #define GFX11_REG_DB_HTILE_DATA_BASE            0x28014u
 #define GFX11_REG_DB_DEPTH_SIZE_XY              0x2801Cu
+#define GFX11_REG_DB_STENCIL_CLEAR              0x28028u
+#define GFX11_REG_DB_DEPTH_CLEAR                0x2802Cu
 #define GFX11_REG_DB_Z_INFO                     0x28040u
 #define GFX11_REG_DB_STENCIL_INFO               0x28044u
 #define GFX11_REG_DB_Z_READ_BASE                0x28048u
@@ -614,6 +616,17 @@ extern "C" {
 /* DB_RENDER_CONTROL (0x28000) */
 #define GFX11_DB_RC_STENCIL_COMPRESS_DISABLE    (1u << 5)
 #define GFX11_DB_RC_DEPTH_COMPRESS_DISABLE      (1u << 6)
+#define GFX11_DB_RC_DECOMPRESS_ENABLE           (1u << 12)
+#define GFX11_DB_RC_MAX_ALLOWED_TILES_IN_WAVE(x) (((uint32_t)(x) & 0xFu) << 20)
+
+/* DB_RENDER_OVERRIDE2 (0x28010) */
+#define GFX11_DB_OVR2_DECOMPRESS_Z_ON_FLUSH     (1u << 8)
+#define GFX11_DB_OVR2_CENTROID_COMPUTATION_MODE(x) (((uint32_t)(x) & 0x3u) << 27)
+
+/* DB_HTILE_SURFACE (0x28ABC) */
+#define GFX11_DB_HTILE_SURFACE_FULL_CACHE       (1u << 1)
+#define GFX11_DB_HTILE_SURFACE_PIPE_ALIGNED     (1u << 18)
+#define GFX11_DB_HTILE_SURFACE_DEFAULT          (GFX11_DB_HTILE_SURFACE_FULL_CACHE | GFX11_DB_HTILE_SURFACE_PIPE_ALIGNED)
 
 /* DB_DEPTH_VIEW (0x28008) */
 #define GFX11_DB_VIEW_SLICE_START(x)            (((uint32_t)(x) & 0x7FFu) << 0)
@@ -638,6 +651,10 @@ extern "C" {
 #define GFX11_DB_Z_INFO_SW_MODE(x)              (((uint32_t)(x) & 0x1Fu) << 4)
 #define GFX11_DB_Z_INFO_MAXMIP(x)               (((uint32_t)(x) & 0xFu) << 16)
 #define GFX11_DB_Z_INFO_ITERATE_256(x)          (((uint32_t)(x) & 0x1u) << 20)
+#define GFX11_DB_Z_INFO_DECOMPRESS_ON_N_ZPLANES(x) (((uint32_t)(x) & 0xFu) << 23)
+#define GFX11_DB_Z_INFO_ALLOW_EXPCLEAR          (1u << 27)
+#define GFX11_DB_Z_INFO_TILE_SURFACE_ENABLE     (1u << 29)
+#define GFX11_DB_Z_INFO_ZRANGE_PRECISION        (1u << 31)
 
 /* DB_STENCIL_INFO (0x28044) */
 #define GFX11_DB_S_INFO_FORMAT(x)               (((uint32_t)(x) & 0x1u) << 0)
@@ -645,6 +662,7 @@ extern "C" {
 #define   GFX11_DB_STENCIL_8                    1u
 #define GFX11_DB_S_INFO_SW_MODE(x)              (((uint32_t)(x) & 0x1Fu) << 4)
 #define GFX11_DB_S_INFO_ITERATE_256(x)          (((uint32_t)(x) & 0x1u) << 20)
+#define GFX11_DB_S_INFO_TILE_STENCIL_DISABLE    (1u << 29)
 
 /* DB_*_BASE_HI (0x28068..0x28078) */
 #define GFX11_DB_BASE_HI(x)                     ((uint32_t)(x) & 0xFFu)
@@ -766,7 +784,9 @@ extern "C" {
 #define GFX11_DCC_CLEAR_0000                    0x00000000u
 #define GFX11_DCC_CLEAR_1111_UNORM              0x02020202u
 #define GFX11_DCC_CLEAR_1111_FP16               0x04040404u
+#define GFX11_DCC_CLEAR_1111_FP32               0x06060606u
 #define GFX11_DCC_CLEAR_0001_UNORM              0x08080808u
+#define GFX11_DCC_CLEAR_1110_UNORM              0x0A0A0A0Au
 #define GFX11_DCC_UNCOMPRESSED                  0xFFFFFFFFu
 
 /* GFX11 RB+ SX_PS_DOWNCONVERT (0x28754), SX_BLEND_OPT_EPSILON (0x28758),

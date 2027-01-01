@@ -144,18 +144,38 @@ log_wake_health() {
 # DisallowGfxOff before touching SMU/DCN/MMHUB
 "$P" smu 0x1a 0 >/dev/null 2>&1 || true
 
-# Fast check: if Pipe 0 never lost VDD (shallow sleep), skip cold link retrain
+# Fast check: if Pipe 0 never lost VDD (shallow sleep), skip cold link retrain (panel-agnostic bitmasks)
 OTG0="$("$P" regs 0x5001 2>/dev/null | awk '/^0x/{print $2}')"
 VID0="$("$P" regs 0x55cc 2>/dev/null | awk '/^0x/{print $2}')"
 BL0="$("$P" regs 0x63d4 2>/dev/null | awk '/^0x/{print $2}')"
 DET0="$("$P" regs 0x397b 2>/dev/null | awk '/^0x/{print $2}')"
-if [ "${OTG0:-}" = "0x00011201" ] && [ "${VID0:-}" = "0x00010201" ] && [ "${BL0:-}" = "0x00030011" ] && [ "${DET0:-}" = "0x00000303" ]; then
+if [[ "${OTG0:-}" =~ ^0x[0-9a-fA-F]+$ && "${VID0:-}" =~ ^0x[0-9a-fA-F]+$ && "${BL0:-}" =~ ^0x[0-9a-fA-F]+$ && "${DET0:-}" =~ ^0x[0-9a-fA-F]+$ ]] && \
+   [ $(( OTG0 & 1 )) -eq 1 ] && [ $(( VID0 & 1 )) -eq 1 ] && [ $(( BL0 & 0x11 )) -eq 17 ] && [ $(( DET0 & 0xFF )) -ne 0 ]; then
     echo "$(date '+%F %T') edp-on: Pipe 0 already lit (OTG0=$OTG0 VID0=$VID0 BL0=$BL0 DET0=$DET0)" >> "$L"
     wake_vcn
     if [ "${ZC_WANT}" = "1" ] && [ ! -e "${BASE}/zerocopy-off" ]; then
         sysctl -w debug.ninpia_fb_zerocopy=1 >/dev/null 2>&1 || true
     fi
     exit 0
+fi
+
+# Select eDP Pipe 0 register plans: use auto-captured host plans on non-2880x1800 panels
+# (or when NINPIA_EDP_USE_HOST_PLANS=1), keeping proven golden 2880x1800 plans on WUJIE 14.
+PLAN_PRE="${DISP}/plans/plan_edp_pre.txt"
+PLAN_POST="${DISP}/plans/plan_edp_post.txt"
+PLAN_PLANE="${DISP}/plans/plan_edp_plane.txt"
+HOST_W="$(awk '$1=="w"{print strtonum("0x"$2)}' "${DISP}/edp_link_host.txt" 2>/dev/null || true)"
+HOST_H="$(awk '$1=="h"{print strtonum("0x"$2)}' "${DISP}/edp_link_host.txt" 2>/dev/null || true)"
+if [ -z "${HOST_W}" ] || [ -z "${HOST_H}" ]; then
+    HOST_W="$(python3 -c 'import re,pathlib; p=pathlib.Path("/Users/Shared/ninpia/display/edp_link_host.txt"); t=p.read_text() if p.exists() else ""; m=re.search(r"^w\s+([0-9a-fA-F]+)",t,re.M); print(int(m.group(1),16) if m else "")' 2>/dev/null || true)"
+    HOST_H="$(python3 -c 'import re,pathlib; p=pathlib.Path("/Users/Shared/ninpia/display/edp_link_host.txt"); t=p.read_text() if p.exists() else ""; m=re.search(r"^h\s+([0-9a-fA-F]+)",t,re.M); print(int(m.group(1),16) if m else "")' 2>/dev/null || true)"
+fi
+if [ -s "${DISP}/plans/plan_edp_pre_host.txt" ] && [ -s "${DISP}/plans/plan_edp_post_host.txt" ] && [ -s "${DISP}/plans/plan_edp_plane_host.txt" ]; then
+    if [ "${NINPIA_EDP_USE_HOST_PLANS:-0}" = "1" ] || { [ -n "${HOST_W}" ] && [ -n "${HOST_H}" ] && { [ "${HOST_W}" != "2880" ] || [ "${HOST_H}" != "1800" ]; }; }; then
+        PLAN_PRE="${DISP}/plans/plan_edp_pre_host.txt"
+        PLAN_POST="${DISP}/plans/plan_edp_post_host.txt"
+        PLAN_PLANE="${DISP}/plans/plan_edp_plane_host.txt"
+    fi
 fi
 
 # Engage S0i3 wake curtain: freezes kernel BLON, DRR, MPCC OGAM, and DCN VMID15 Zero-Copy
@@ -211,7 +231,7 @@ lock_dmub
         "${DMUB}" start "${DISP}/vbios.bin" || true
         "${DMUB}" edpglobals "${GFILE}" || true
         "${DMUB}" edpdccg "${GFILE}" || true
-        "${DMUB}" run "${DISP}/plans/plan_edp_pre.txt" || true
+        "${DMUB}" run "${PLAN_PRE}" || true
         if "${DMUB}" edptrain; then
             TRAIN_OK=1
             break
@@ -224,8 +244,8 @@ lock_dmub
 
     # Enable DP0 video stream & Pipe 0 plane under continuous OPP0 DPG0 pure-black curtain (0x31)
     "${DMUB}" edpblack || true
-    "${DMUB}" run "${DISP}/plans/plan_edp_post.txt" || true
-    "${DMUB}" run "${DISP}/plans/plan_edp_plane.txt" || true
+    "${DMUB}" run "${PLAN_POST}" || true
+    "${DMUB}" run "${PLAN_PLANE}" || true
     "${DMUB}" edppostplane "${GFILE}" || true
     D124="$("$P" regs 0x124 2>/dev/null | awk '/^0x/{print $2}')"
     [ -n "${D124}" ] && "$P" wreg 0x124 "${D124}" 1 >/dev/null || true

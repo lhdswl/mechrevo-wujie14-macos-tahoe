@@ -43,6 +43,8 @@ public:
                           uint64_t *retiredOut, bool *timedOutOut, bool interruptible = true);
 
     bool     gcReady() const { return fQueues[kQueueGfx].ready || fQueues[kQueueCompute].ready; }
+    bool     gfxReady() const { return fQueues[kQueueGfx].ready; }
+    bool     compReady() const { return fQueues[kQueueCompute].ready; }
     bool     vcnReady() const { return fVcnReady; }
     bool     anyQueueBusy() const;
     void     lockGcQueues() const { if (fQueueLock) IOLockLock(fQueueLock); }
@@ -51,9 +53,12 @@ public:
     void     syncSubmitBarrier(bool includeVcn) const;
     void     triggerHangRecovery();
     uint64_t seqEmitted() const { return __atomic_load_n(&fSeqPublished, __ATOMIC_ACQUIRE); }
+    uint64_t queueSeqRetired(uint32_t qIdx) const;
+    uint64_t gfxSeqRetired() const { return queueSeqRetired(kQueueGfx); }
+    uint64_t compSeqRetired() const { return queueSeqRetired(kQueueCompute); }
     uint64_t gcSeqRetired() const;
     uint64_t vcnSeqRetired() const;
-    uint64_t seqRetiredFor(uint64_t targetSeq) const;
+    uint64_t seqRetiredFor(uint64_t targetSeq, bool *isCompOut = nullptr) const;
     uint64_t seqRetired() const;
 
     /* IH v6.0 MSI fence interrupts & True S0i3 sleep/wake queue management */
@@ -78,6 +83,10 @@ public:
     uint64_t vcnSubmits() const { return fVcnSubmits; }
     int vcnStuck() const { return fVcnStuck; }
     uint32_t vcnWptr() const { return fVcnWptr; }
+    uint64_t compSubmits() const { return __atomic_load_n(&fCompSubmits, __ATOMIC_RELAXED); }
+    bool     compIrqProven() const { return __atomic_load_n(&fCompIrqProven, __ATOMIC_ACQUIRE); }
+    uint64_t compWptr() const { return fQueues[kQueueCompute].wptr; }
+    uint64_t compFenceDone() const { return readQueueFence(fQueues[kQueueCompute]); }
 
     /* Tunables */
     int gfxAcquireMask{7};    /* 1=ACQUIRE_MEM(0xc3b1) 2=PFP_SYNC_ME 4=REL_GL2_INV */
@@ -164,6 +173,10 @@ private:
     volatile uint64_t fWakeIrqBase{0};
     volatile uint64_t fIrqOverflows{0};
     volatile uint64_t fIrqEpoch{0};
+    volatile uint64_t fCompSubmits{0};
+    volatile bool     fCompIrqProven{false};
+    volatile bool     fCompSoloPending{false};
+    volatile uint64_t fCompSoloSeq{0};
 
     /* Hang soft-recovery watchdog */
     thread_call_t fHangCall{nullptr};

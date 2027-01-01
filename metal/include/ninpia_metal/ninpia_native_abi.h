@@ -71,6 +71,7 @@ enum {
 #define NINPIAN_INFO_NATIVE_BOOT  (1u << 2)
 #define NINPIAN_INFO_VCN          (1u << 3)
 #define NINPIAN_INFO_VM_BATCH     (1u << 7)
+#define NINPIAN_INFO_COMP_READY   (1u << 8)
 
 /* NINPIAN_SEL_BOCREATE scalar out [3] placement bits */
 #define NINPIAN_PLACED_CPU_MAPPABLE (1u << 0)
@@ -200,7 +201,9 @@ struct phxn_info {
     uint64_t va_high_last;
     uint32_t max_bos;
     uint32_t fence_slots;
-    uint32_t reserved[8];
+    uint32_t pci_device_id;
+    uint32_t pci_revision_id;
+    uint32_t reserved[6];
 };
 
 /* Phoenix GPU topology (NINPIAN_SEL_TOPOLOGY = 30) */

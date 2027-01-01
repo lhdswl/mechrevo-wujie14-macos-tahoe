@@ -141,12 +141,48 @@ typedef struct ninpia_compiled_shader {
     bool uses_global_size;
     ninpia_binding_desc_t bindings[NINPIA_MAX_SHADER_BINDINGS];
     uint32_t num_bindings;
+    /* Precomputed O(1) texture binding masks for hot compute dispatch & IOSurface write scan. */
+    uint64_t tex_found_mask[2];
+    uint64_t tex_read_mask[2];
+    uint64_t tex_write_mask[2];
     uint32_t inline_sampler_srds[NINPIA_MAX_INLINE_SAMPLERS][4];
     uint32_t num_inline_samplers;
     char *disasm;
     char *nir_text;
     char error_msg[NINPIA_COMPILER_ERROR_CAP];
 } ninpia_compiled_shader_t;
+
+static inline void ninpia_shader_populate_tex_masks(ninpia_compiled_shader_t *sh)
+{
+    if (!sh) return;
+    sh->tex_found_mask[0] = 0ull;
+    sh->tex_found_mask[1] = 0ull;
+    sh->tex_read_mask[0] = 0ull;
+    sh->tex_read_mask[1] = 0ull;
+    sh->tex_write_mask[0] = 0ull;
+    sh->tex_write_mask[1] = 0ull;
+    uint8_t acc_by_slot[128] = {0};
+    const uint32_t n = (sh->num_bindings < NINPIA_MAX_SHADER_BINDINGS)
+                           ? sh->num_bindings
+                           : NINPIA_MAX_SHADER_BINDINGS;
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (sh->bindings[i].kind != NINPIA_BIND_TEXTURE) continue;
+        const uint32_t ti = sh->bindings[i].metal_index;
+        if (ti >= 128u) continue;
+        sh->tex_found_mask[ti >> 6] |= (1ull << (ti & 63u));
+        acc_by_slot[ti] |= (uint8_t)(sh->bindings[i].access_flags & 0xFFu);
+    }
+    for (uint32_t ti = 0u; ti < 128u; ++ti) {
+        if (((sh->tex_found_mask[ti >> 6] >> (ti & 63u)) & 1ull) == 0ull) continue;
+        const uint8_t acc = acc_by_slot[ti];
+        if (acc == 0u || (acc & 1u) != 0u) {
+            sh->tex_read_mask[ti >> 6] |= (1ull << (ti & 63u));
+        }
+        if ((acc & 2u) != 0u) {
+            sh->tex_write_mask[ti >> 6] |= (1ull << (ti & 63u));
+        }
+    }
+}
 
 /*
  * Create a compiler instance. Passing cache_dir == NULL disables the disk cache.

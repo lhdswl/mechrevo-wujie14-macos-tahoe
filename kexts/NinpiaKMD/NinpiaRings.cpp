@@ -159,36 +159,43 @@ void RingScheduler::triggerHangRecovery() {
     checkHangs();
 }
 
-uint64_t RingScheduler::gcSeqRetired() const {
-    uint64_t minActive = __atomic_load_n(&fSeqPublished, __ATOMIC_ACQUIRE);
-    for (uint32_t i = 0; i < kNumGcQueues; i++) {
-        const GcQueue &q = fQueues[i];
-        if (!q.ready) continue;
-        uint32_t h = 0u, t = 0u;
-        bool ok = false;
-        for (int tries = 0; tries < 8; tries++) {
-            h = __atomic_load_n(&q.head, __ATOMIC_ACQUIRE);
-            t = __atomic_load_n(&q.tail, __ATOMIC_ACQUIRE);
-            if (static_cast<uint32_t>(t - h) <= kFifoDepth) { ok = true; break; }
+uint64_t RingScheduler::queueSeqRetired(uint32_t qIdx) const {
+    const uint64_t pub = __atomic_load_n(&fSeqPublished, __ATOMIC_ACQUIRE);
+    if (qIdx >= kNumGcQueues)
+        return pub;
+    const GcQueue &q = fQueues[qIdx];
+    if (!q.ready)
+        return pub;
+    uint32_t h = 0u, t = 0u;
+    bool ok = false;
+    for (int tries = 0; tries < 8; tries++) {
+        h = __atomic_load_n(&q.head, __ATOMIC_ACQUIRE);
+        t = __atomic_load_n(&q.tail, __ATOMIC_ACQUIRE);
+        if (static_cast<uint32_t>(t - h) <= kFifoDepth) { ok = true; break; }
+    }
+    if (!ok)
+        return 0ull; /* Torn read under reap contention: conservative retry, never false-retire */
+    if (h != t) {
+        const uint64_t done = readQueueFence(q);
+        uint32_t cur = h;
+        while (cur != t) {
+            const uint64_t s = __atomic_load_n(&q.fseq[cur & (kFifoDepth - 1u)], __ATOMIC_ACQUIRE);
+            if (s > done) break;
+            cur++;
         }
-        if (!ok)
-            return 0ull; /* Torn read under reap contention: conservative retry, never false-retire */
-        if (h != t) {
-            const uint64_t done = readQueueFence(q);
-            uint32_t cur = h;
-            while (cur != t) {
-                const uint64_t s = __atomic_load_n(&q.fseq[cur & (kFifoDepth - 1u)], __ATOMIC_ACQUIRE);
-                if (s > done) break;
-                cur++;
-            }
-            if (cur != t) {
-                const uint64_t oldest = __atomic_load_n(&q.fseq[cur & (kFifoDepth - 1u)], __ATOMIC_ACQUIRE);
-                const uint64_t ret = (oldest > 0ull) ? (oldest - 1ull) : 0ull;
-                if (ret < minActive) minActive = ret;
-            }
+        if (cur != t) {
+            const uint64_t oldest = __atomic_load_n(&q.fseq[cur & (kFifoDepth - 1u)], __ATOMIC_ACQUIRE);
+            const uint64_t ret = (oldest > 0ull) ? (oldest - 1ull) : 0ull;
+            return (ret < pub) ? ret : pub;
         }
     }
-    return minActive;
+    return pub;
+}
+
+uint64_t RingScheduler::gcSeqRetired() const {
+    const uint64_t gr = queueSeqRetired(kQueueGfx);
+    const uint64_t cr = queueSeqRetired(kQueueCompute);
+    return (cr < gr) ? cr : gr;
 }
 
 uint64_t RingScheduler::vcnSeqRetired() const {
@@ -221,11 +228,12 @@ uint64_t RingScheduler::vcnSeqRetired() const {
     return minActive;
 }
 
-uint64_t RingScheduler::seqRetiredFor(uint64_t targetSeq) const {
-    /* Exact per-engine FIFO check (zero lossy ring-table wraparound):
-     * 1. Check active VCN FIFO (O(1) empty when VCN idle; <=63 entries when busy).
-     * 2. Check active GC FIFOs.
-     * 3. If present on neither engine with consistent snapshots & targetSeq <= fSeqPublished, retired! */
+uint64_t RingScheduler::seqRetiredFor(uint64_t targetSeq, bool *isCompOut) const {
+    /* Exact per-engine FIFO check (zero lossy ring-table wraparound, zero Gfx0/Comp0 HOL blocking):
+     * 1. Check active VCN FIFO.
+     * 2. Check active Gfx0 & Comp0 FIFOs independently so WindowServer on Gfx0 never waits on Comp0.
+     * 3. If present on no engine with consistent snapshots & targetSeq <= fSeqPublished, retired! */
+    if (isCompOut) *isCompOut = false;
     bool anyTorn = false;
     if (fVcnReady) {
         uint32_t h = 0u, t = 0u;
@@ -258,8 +266,10 @@ uint64_t RingScheduler::seqRetiredFor(uint64_t targetSeq) const {
             anyTorn = true;
         } else {
             for (uint32_t cur = h; cur != t; cur++) {
-                if (__atomic_load_n(&q.fseq[cur & (kFifoDepth - 1u)], __ATOMIC_ACQUIRE) == targetSeq)
-                    return gcSeqRetired();
+                if (__atomic_load_n(&q.fseq[cur & (kFifoDepth - 1u)], __ATOMIC_ACQUIRE) == targetSeq) {
+                    if (isCompOut && i == kQueueCompute) *isCompOut = true;
+                    return queueSeqRetired(i);
+                }
             }
         }
     }
@@ -425,6 +435,8 @@ IOReturn RingScheduler::submitIbs(uint32_t clientId, const NinpiaSubmitIn &in,
         }
     }
 
+    if (!isValidSubmitIpType(ibs[0].ip_type))
+        return kIOReturnBadArgument;
     const bool isVcn = (ibs[0].ip_type == NINPIA_IP_VCN_UNIFIED);
     const bool isGfx = (ibs[0].ip_type == NINPIA_IP_GFX);
 
@@ -465,7 +477,8 @@ IOReturn RingScheduler::submitIbs(uint32_t clientId, const NinpiaSubmitIn &in,
         uint32_t vmid = 0u;
         for (int attempt = 0; attempt < 40; attempt++) {
             uint64_t waitSeq = 0ull;
-            IOReturn br = fKmd->vm()->tryBindClientVmid(clientId, true, gcSeqRetired(), vcnSeqRetired(),
+            IOReturn br = fKmd->vm()->tryBindClientVmid(clientId, true,
+                                                        gfxSeqRetired(), compSeqRetired(), vcnSeqRetired(),
                                                         &vmid, &waitSeq);
             if (br == kIOReturnSuccess)
                 break;
@@ -492,7 +505,8 @@ IOReturn RingScheduler::submitIbs(uint32_t clientId, const NinpiaSubmitIn &in,
             }
         }
         GpuVmManager::PtRetireList vcnRetire{};
-        fKmd->vm()->flushTlbIfDirty(clientId, vmid, true, gcSeqRetired(), vcnSeqRetired(), &vcnRetire);
+        fKmd->vm()->flushTlbIfDirty(clientId, vmid, true,
+                                    gfxSeqRetired(), compSeqRetired(), vcnSeqRetired(), &vcnRetire);
         if (vcnSerialize && fVcnLastVmid != 0u && fVcnLastVmid != vmid) {
             for (int w = 0; w < 100; w++) {
                 if (fKmd->rreg(ninpia::regs::kVcnRbRptr) == fVcnWptr) break;
@@ -555,7 +569,7 @@ IOReturn RingScheduler::submitIbs(uint32_t clientId, const NinpiaSubmitIn &in,
         fVcnLastVmid = vmid;
         fVcnSubmits++;
         /* Record seq BEFORE releasing fVcnLock so no concurrent submit can evict vmid early! */
-        fKmd->vm()->recordClientSeq(clientId, seq, true);
+        fKmd->vm()->recordClientSeq(clientId, seq, GpuVmManager::kSeqVcn);
         IOLockUnlock(fVcnLock);
         if (vcnRetire.count > 0u)
             fKmd->vm()->releaseRetireList(vcnRetire);
@@ -572,6 +586,7 @@ IOReturn RingScheduler::submitIbs(uint32_t clientId, const NinpiaSubmitIn &in,
     }
 
     const uint32_t estDw = (isGfx ? 10u : 28u) + numIbs * 4u + 8u;
+    const uint32_t alignedCompDw = (estDw + kCompRingAlignMask) & ~kCompRingAlignMask;
     /* Do NOT wrap normal BAR2 doorbell submissions in ScopedGfxAwake: RDNA 3 hardware GFXOFF
      * wakes autonomously in <10 us on doorbell write and re-enters GFXOFF via RLC_PG_DELAY_3
      * without SMU DisallowGfxOff mailbox traffic. Any rare GC MMIO write inside
@@ -615,8 +630,12 @@ IOReturn RingScheduler::submitIbs(uint32_t clientId, const NinpiaSubmitIn &in,
         reapQueue(q);
         uint64_t roomDl = 0;
         bool hasRoomDl = false;
+        auto needRingDw = [&]() -> uint32_t {
+            if (isGfx) return estDw;
+            return computeRingWrapPadDwords(q.wptr, q.ringDw, alignedCompDw) + alignedCompDw;
+        };
         while ((q.tail - q.head) >= (kFifoDepth - 1u) ||
-               (q.wptr - q.doneEnd) + estDw >= (q.ringDw - 32u)) {
+               (q.wptr - q.doneEnd) + needRingDw() >= (q.ringDw - 32u)) {
             if (!hasRoomDl) {
                 clock_interval_to_deadline(500u, kMillisecondScale, &roomDl);
                 hasRoomDl = true;
@@ -639,13 +658,14 @@ IOReturn RingScheduler::submitIbs(uint32_t clientId, const NinpiaSubmitIn &in,
             reapQueue(q);
         }
         if ((q.tail - q.head) >= (kFifoDepth - 1u) ||
-            (q.wptr - q.doneEnd) + estDw >= (q.ringDw - 32u)) {
+            (q.wptr - q.doneEnd) + needRingDw() >= (q.ringDw - 32u)) {
             IOLockUnlock(fQueueLock);
             if (submitRetire.count > 0u) fKmd->vm()->releaseRetireList(submitRetire);
             return kIOReturnNoResources;
         }
         uint64_t waitSeq = 0ull;
-        IOReturn br = fKmd->vm()->tryBindClientVmid(clientId, false, gcSeqRetired(), vcnSeqRetired(),
+        IOReturn br = fKmd->vm()->tryBindClientVmid(clientId, false,
+                                                    gfxSeqRetired(), compSeqRetired(), vcnSeqRetired(),
                                                     &vmid, &waitSeq, &rootPhys, &vmGen, &submitRetire);
         if (br == kIOReturnSuccess)
             break;
@@ -669,28 +689,40 @@ IOReturn RingScheduler::submitIbs(uint32_t clientId, const NinpiaSubmitIn &in,
         return kIOReturnBusy;
     }
 
-    fKmd->vm()->flushTlbIfDirty(clientId, vmid, false, gcSeqRetired(), vcnSeqRetired(), &submitRetire);
+    fKmd->vm()->flushTlbIfDirty(clientId, vmid, false,
+                                gfxSeqRetired(), compSeqRetired(), vcnSeqRetired(), &submitRetire);
 
     const uint64_t seq = __atomic_add_fetch(&fSeqEmitted, 1ull, __ATOMIC_ACQ_REL);
     uint32_t k = 0;
 
+    /* On Comp0 (MEC), never allow a submission to straddle the ring wrap boundary. */
+    if (!isGfx) {
+        const uint32_t wrapPad = computeRingWrapPadDwords(q.wptr, q.ringDw, alignedCompDw);
+        for (uint32_t p = 0; p < wrapPad; p++)
+            ringPut(q, k++, kPkt3NopPad);
+    }
+
     /* Compute MEC in-ring VM flush (official MIT gfx_v11_0_ring_emit_vm_flush on ENG1):
-     * CPU MMIO ENG17 does not reliably sync MEC UTCL1 across VMID reuse or True S0i3 wake. */
+     * CPU MMIO ENG17 does not reliably sync MEC UTCL1 across VMID reuse or True S0i3 wake.
+     * Only rewrite CTX_BASE_LO/HI (with WR_CONFIRM) when the VMID owner changed, avoiding
+     * concurrent CTX_BASE register writes while Gfx0 runs on the same client VMID. */
     if (!isGfx && vmid >= GpuVmManager::kFirstVmid &&
         vmid < GpuVmManager::kFirstVmid + GpuVmManager::kNumVmids && rootPhys != 0ull) {
         const uint32_t vi = vmid - GpuVmManager::kFirstVmid;
         if (needsComputeRingVmFlush(q.seenClient[vi], q.seenGen[vi], clientId, vmGen)) {
-            const uint64_t base = (rootPhys & 0x0000FFFFFFFFF000ull) | ninpia::regs::kPdeSysFlags;
-            ringPut(q, k++, 0xC0033700u); /* PACKET3_WRITE_DATA, dst=register(0), engine=ME(0) */
-            ringPut(q, k++, 0x00000000u);
-            ringPut(q, k++, ninpia::regs::kGcVmCtx0BaseLo + 2u * vmid);
-            ringPut(q, k++, 0u);
-            ringPut(q, k++, static_cast<uint32_t>(base));
-            ringPut(q, k++, 0xC0033700u);
-            ringPut(q, k++, 0x00000000u);
-            ringPut(q, k++, ninpia::regs::kGcVmCtx0BaseLo + 2u * vmid + 1u);
-            ringPut(q, k++, 0u);
-            ringPut(q, k++, static_cast<uint32_t>(base >> 32));
+            if (q.seenClient[vi] != clientId) {
+                const uint64_t base = (rootPhys & 0x0000FFFFFFFFF000ull) | ninpia::regs::kPdeSysFlags;
+                ringPut(q, k++, 0xC0033700u); /* PACKET3_WRITE_DATA, dst=register(0), WR_CONFIRM(1<<20) */
+                ringPut(q, k++, 0x00100000u);
+                ringPut(q, k++, ninpia::regs::kGcVmCtx0BaseLo + 2u * vmid);
+                ringPut(q, k++, 0u);
+                ringPut(q, k++, static_cast<uint32_t>(base));
+                ringPut(q, k++, 0xC0033700u);
+                ringPut(q, k++, 0x00100000u);
+                ringPut(q, k++, ninpia::regs::kGcVmCtx0BaseLo + 2u * vmid + 1u);
+                ringPut(q, k++, 0u);
+                ringPut(q, k++, static_cast<uint32_t>(base >> 32));
+            }
             ringPut(q, k++, 0xC0053C00u); /* PACKET3_WAIT_REG_MEM */
             ringPut(q, k++, 0x00000043u); /* reg space, OP=1 (wr_wait_wr_reg), FUNC=3 (==) */
             ringPut(q, k++, ninpia::regs::kGcVmInvEng1Req);
@@ -739,6 +771,13 @@ IOReturn RingScheduler::submitIbs(uint32_t clientId, const NinpiaSubmitIn &in,
     ringPut(q, k++, static_cast<uint32_t>(seq >> 32));
     ringPut(q, k++, 0u);
 
+    /* Pad Comp0 submissions to an exact 256-dw MEC chunk boundary (align_mask = 0xff). */
+    if (!isGfx) {
+        const uint32_t alignPad = computeRingAlignPadDwords(q.wptr + k);
+        for (uint32_t p = 0; p < alignPad; p++)
+            ringPut(q, k++, kPkt3NopPad);
+    }
+
     q.wptr += k;
     const uint32_t curTail = __atomic_load_n(&q.tail, __ATOMIC_RELAXED);
     const uint32_t slot = curTail & (kFifoDepth - 1u);
@@ -752,7 +791,21 @@ IOReturn RingScheduler::submitIbs(uint32_t clientId, const NinpiaSubmitIn &in,
     publishSeq(seq);
 
     /* Record client seq BEFORE unlocking fQueueLock so VMID eviction sees this in-flight IB! */
-    fKmd->vm()->recordClientSeq(clientId, seq, false);
+    fKmd->vm()->recordClientSeq(clientId, seq, isGfx ? GpuVmManager::kSeqGfx : GpuVmManager::kSeqCompute);
+    if (!isGfx) {
+        __atomic_fetch_add(&fCompSubmits, 1ull, __ATOMIC_RELAXED);
+        if (!__atomic_load_n(&fCompIrqProven, __ATOMIC_ACQUIRE)) {
+            /* Mark solo Comp0 proof probe ONLY when Gfx0 is idle so a Gfx0 EOP IRQ cannot false-prove Comp0 */
+            reapQueue(fQueues[kQueueGfx]);
+            if (fQueues[kQueueGfx].head == fQueues[kQueueGfx].tail) {
+                __atomic_store_n(&fCompSoloSeq, seq, __ATOMIC_RELEASE);
+                __atomic_store_n(&fCompSoloPending, true, __ATOMIC_RELEASE);
+            }
+        }
+    } else if (__atomic_load_n(&fCompSoloPending, __ATOMIC_ACQUIRE)) {
+        /* Gfx0 became active before the Comp0 probe fired; cancel solo proof until next quiet window */
+        __atomic_store_n(&fCompSoloPending, false, __ATOMIC_RELEASE);
+    }
 
     __asm__ __volatile__("sfence" ::: "memory");
     fKmd->hdpFlush();
@@ -787,7 +840,8 @@ IOReturn RingScheduler::waitSequence(uint64_t targetSeq, uint64_t timeoutNs,
 
     bool timedOut = false;
     bool aborted = false;
-    while (seqRetiredFor(targetSeq) < targetSeq) {
+    bool isCompWait = false;
+    while (seqRetiredFor(targetSeq, &isCompWait) < targetSeq) {
         const uint64_t now = mach_absolute_time();
         if (now >= deadlineAbs) {
             timedOut = true;
@@ -797,7 +851,7 @@ IOReturn RingScheduler::waitSequence(uint64_t targetSeq, uint64_t timeoutNs,
             fIhActive,
             __atomic_load_n(&fIrqCount, __ATOMIC_RELAXED),
             __atomic_load_n(&fWakeIrqBase, __ATOMIC_ACQUIRE));
-        const uint32_t sleepUs = msiProven
+        const uint32_t sleepUs = (msiProven && (!isCompWait || __atomic_load_n(&fCompIrqProven, __ATOMIC_ACQUIRE)))
                                      ? static_cast<uint32_t>(clampIhFallbackUs(irqFallbackUs))
                                      : static_cast<uint32_t>(waitPollUs > 0 ? waitPollUs : 50);
         uint64_t wakeAbs = 0;
@@ -929,6 +983,7 @@ void RingScheduler::checkHangs() {
     uint32_t killQ = 0;
     uint32_t killVmid = 0;
     uint64_t killSeq = 0;
+    uint32_t killPasses = 0;
     bool killAll = false;
     bool needKill = false;
     bool vcnTimedOut = false;
@@ -961,7 +1016,8 @@ void RingScheduler::checkHangs() {
                     q.killedSeq = killSeq;
                     q.killPasses = 1u;
                 }
-                killAll = (q.killPasses >= 2u) || (killVmid < GpuVmManager::kFirstVmid);
+                killPasses = q.killPasses;
+                killAll = shouldEscalateHangKillAll(killQ, killPasses, killVmid, GpuVmManager::kFirstVmid);
                 needKill = true;
                 break;
             }
@@ -1000,7 +1056,33 @@ void RingScheduler::checkHangs() {
             __atomic_fetch_add(&fLostFences, 1ull, __ATOMIC_RELAXED);
             recovered = tryRecoverLostAck(killQ, killSeq, killVmid);
         }
-        if (recovered) {
+        if (!recovered && shouldQuarantineHungQueue(killQ, killPasses) &&
+            !fKmd->isSleeping() && !fKmd->isSuspended()) {
+            IOLockLock(fQueueLock);
+            GcQueue &qd = fQueues[killQ];
+            if (qd.ready) {
+                if (readQueueFence(qd) >= killSeq) {
+                    reapQueue(qd);
+                    recovered = true;
+                } else {
+                    const uint32_t h0 = __atomic_load_n(&qd.head, __ATOMIC_RELAXED);
+                    const uint32_t t0 = __atomic_load_n(&qd.tail, __ATOMIC_RELAXED);
+                    for (uint32_t c = h0; c != t0; c++)
+                        __atomic_store_n(&qd.fseq[c & (kFifoDepth - 1u)], 0ull, __ATOMIC_RELEASE);
+                    __atomic_store_n(&qd.head, t0, __ATOMIC_RELEASE);
+                    qd.doneEnd = qd.wptr;
+                    qd.ready = false;
+                    __atomic_store_n(&fCompIrqProven, false, __ATOMIC_RELEASE);
+                    __atomic_store_n(&fCompSoloPending, false, __ATOMIC_RELEASE);
+                    IOLog("NinpiaKMD: Comp0 unrecoverable hang (seq=%llu vmid=%u) -> quarantined offline so Gfx0 stays healthy\n",
+                          static_cast<unsigned long long>(killSeq), killVmid);
+                }
+            }
+            IOLockUnlock(fQueueLock);
+            IOLockLock(fWaitLock);
+            IOLockWakeup(fWaitLock, &fWaitChan, false);
+            IOLockUnlock(fWaitLock);
+        } else if (recovered) {
             IOLockLock(fWaitLock);
             IOLockWakeup(fWaitLock, &fWaitChan, false);
             IOLockUnlock(fWaitLock);
@@ -1090,6 +1172,13 @@ void RingScheduler::drainIhRing() {
     }
     __atomic_fetch_add(&fIrqCount, 1ull, __ATOMIC_RELAXED);
     __atomic_fetch_add(&fIrqEpoch, 1ull, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&fCompSoloPending, __ATOMIC_ACQUIRE) && fQueues[kQueueCompute].ready) {
+        const uint64_t soloSeq = __atomic_load_n(&fCompSoloSeq, __ATOMIC_ACQUIRE);
+        if (shouldMarkCompIrqProven(true, true, readQueueFence(fQueues[kQueueCompute]), soloSeq)) {
+            __atomic_store_n(&fCompIrqProven, true, __ATOMIC_RELEASE);
+            __atomic_store_n(&fCompSoloPending, false, __ATOMIC_RELEASE);
+        }
+    }
     IOLockUnlock(fIhLock);
 
     IOLockLock(fWaitLock);
@@ -1101,6 +1190,8 @@ void RingScheduler::drainIhRing() {
  * eliminating IOWorkLoop/IOPCIDevice interrupt-gate deadlocks inside setPowerState(0/1)). */
 void RingScheduler::ihDisableHwLocked() {
     __atomic_store_n(&fIhActive, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&fCompIrqProven, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&fCompSoloPending, false, __ATOMIC_RELEASE);
     if (fKmd && fKmd->hasMmio()) {
         const uint32_t c = fKmd->rreg(ninpia::regs::kIhRbCntl) & ~(1u | (1u << 17));
         fKmd->wreg(ninpia::regs::kIhRbCntl, c);
@@ -1302,10 +1393,18 @@ bool RingScheduler::probeQueueWake(uint32_t qIdx, int maxWaitMs) {
     IOLockLock(fQueueLock);
     GcQueue &q = fQueues[qIdx];
     reapQueue(q);
-    if (q.ready && (q.tail - q.head) < (kFifoDepth - 1u) && (q.wptr + 16u - q.doneEnd) <= (q.ringDw - 16u)) {
+    const uint32_t probeNeed = (qIdx == kQueueCompute)
+                                   ? (computeRingWrapPadDwords(q.wptr, q.ringDw, 256u) + 256u)
+                                   : 16u;
+    if (q.ready && (q.tail - q.head) < (kFifoDepth - 1u) && (q.wptr + probeNeed - q.doneEnd) <= (q.ringDw - 16u)) {
         wakeSeq = __atomic_add_fetch(&fSeqEmitted, 1ull, __ATOMIC_ACQ_REL);
         const uint64_t fenceMc = fKmd->fbMcBase() + q.fenceOff;
         uint32_t k = 0;
+        if (qIdx == kQueueCompute) {
+            const uint32_t wrapPad = computeRingWrapPadDwords(q.wptr, q.ringDw, 256u);
+            for (uint32_t p = 0; p < wrapPad; p++)
+                ringPut(q, k++, kPkt3NopPad);
+        }
         ringPut(q, k++, 0xC0064900u); /* PM4 RELEASE_MEM */
         ringPut(q, k++, 0x06603514u); /* CACHE_FLUSH_AND_INV_TS */
         ringPut(q, k++, 0x40000000u); /* DATA_SEL=2 (64-bit), no IRQ while IH paused */
@@ -1314,6 +1413,11 @@ bool RingScheduler::probeQueueWake(uint32_t qIdx, int maxWaitMs) {
         ringPut(q, k++, static_cast<uint32_t>(wakeSeq));
         ringPut(q, k++, static_cast<uint32_t>(wakeSeq >> 32));
         ringPut(q, k++, 0u);
+        if (qIdx == kQueueCompute) {
+            const uint32_t alignPad = computeRingAlignPadDwords(q.wptr + k);
+            for (uint32_t p = 0; p < alignPad; p++)
+                ringPut(q, k++, kPkt3NopPad);
+        }
         q.wptr += k;
         wakeWptr = q.wptr;
         dbOff = q.dbByteOff;
@@ -1358,6 +1462,25 @@ bool RingScheduler::probeQueueWake(uint32_t qIdx, int maxWaitMs) {
     if (retired) {
         IOLockLock(fQueueLock);
         reapQueue(fQueues[qIdx]);
+        IOLockUnlock(fQueueLock);
+    } else if (shouldDisableQueueOnWakeTimeout(qIdx)) {
+        IOLockLock(fQueueLock);
+        GcQueue &qd = fQueues[qIdx];
+        if (readQueueFence(qd) >= wakeSeq) {
+            reapQueue(qd);
+            retired = true;
+        } else {
+            /* Drain stranded probe & take half-dead Comp0 offline so Gfx0 never freezes on wake */
+            const uint32_t h0 = __atomic_load_n(&qd.head, __ATOMIC_RELAXED);
+            const uint32_t t0 = __atomic_load_n(&qd.tail, __ATOMIC_RELAXED);
+            for (uint32_t c = h0; c != t0; c++)
+                __atomic_store_n(&qd.fseq[c & (kFifoDepth - 1u)], 0ull, __ATOMIC_RELEASE);
+            __atomic_store_n(&qd.head, t0, __ATOMIC_RELEASE);
+            qd.doneEnd = qd.wptr;
+            qd.ready = false;
+            IOLog("NinpiaKMD: Comp0 wake probe timed out (seq=%llu), taking Comp0 offline so Gfx0 stays healthy\n",
+                  static_cast<unsigned long long>(wakeSeq));
+        }
         IOLockUnlock(fQueueLock);
     }
     return retired;
@@ -1422,6 +1545,8 @@ void RingScheduler::rearmIrqOnWake() {
         return;
     /* Require a fresh post-wake MSI IRQ before using long fallback sleeps in waitSequence(). */
     __atomic_store_n(&fWakeIrqBase, __atomic_load_n(&fIrqCount, __ATOMIC_RELAXED), __ATOMIC_RELEASE);
+    __atomic_store_n(&fCompIrqProven, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&fCompSoloPending, false, __ATOMIC_RELEASE);
     ScopedGfxAwake awake(fKmd->pm());
     IOLockLock(fIhLock);
     ihEnableHwLocked();

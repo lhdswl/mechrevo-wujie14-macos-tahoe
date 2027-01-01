@@ -10,10 +10,10 @@
 
 | 项目 | 要求与说明 |
 |---|---|
-| **核显芯片** | AMD Phoenix1（`1002:15BF`，Radeon 780M / 760M）或 Hawk Point（`1002:15BF` rev `0xD0+` / `1002:1900`）开箱支持。<br>Phoenix2（`1002:15C8`，Radeon 740M）已被 `NinpiaBoardProfile` 识别，但微码需使用对应的 `gc_11_0_4_*` / `psp_13_0_11_*` 固件集。 |
+| **核显芯片** | AMD Phoenix1（`1002:15BF`，Radeon 780M / 760M）、Hawk Point（`1002:15BF` rev `0xD0+` / `1002:1900`）与 Phoenix2（`1002:15C8`，Radeon 740M）均支持自动识别：`setup_deps.sh`、`install_ninpia.sh` 与 `ninpiabringup` 会按本机 PCI ID 自动匹配 `gc_11_0_1 / psp_13_0_4` 或 `gc_11_0_4 / psp_13_0_11` 微码集。 |
 | **操作系统** | macOS Tahoe 26.x（`x86_64`），且已安装 Xcode Command Line Tools（`xcode-select --install`）与 `python3`。 |
-| **BIOS 设置** | `UMA Frame Buffer Size >= 512 MB`（推荐 `512 MB` 或 `1 GB`）；`Above 4G Decoding = Enabled`；关闭 `Secure Boot` 与 `Fast Boot`。 |
-| **内置面板与 S0i3 说明** | 开机点亮、Metal 3、VCN 4.0.2、ProMotion DRR 与外接 HDMI/USB-C DP 通过 UEFI GOP + EDID 动态适配**任意分辨率面板**。<br>深度 S0i3 唤醒的冷重训寄存器方案（`display/plans/plan_edp_*.txt`）当前预置了 **2880×1800@120Hz** 参数；若您的内置屏为其他分辨率（如 1920×1200 / 2560×1600），首次安装后建议先执行 `echo dark > /Users/Shared/ninpia/ctl/sleep-mode`（或按本机面板抓取对应 `plan_edp_*.txt`）。 |
+| **BIOS 设置** | `UMA Frame Buffer Size >= 512 MB`（推荐 `512 MB` 或 `1 GB`；驱动会自动按系统内存 75% 动态分配统一显存池并向 macOS 保底上报 **`>= 2 GB` 显存**，无需在 BIOS 中强划 2–4 GB 浪费内存）；`Above 4G Decoding = Enabled`；关闭 `Secure Boot` 与 `Fast Boot`。 |
+| **内置面板与 S0i3 说明** | 开机点亮、Metal 3、VCN 4.0.2、ProMotion DRR、通用 `DSCL0` 硬件 HiDPI 多档缩放与外接 HDMI/USB-C DP 均通过 UEFI GOP / HUBP0 / EDID 自动适配**任意分辨率面板**（支持 `-ninpia_scale_off` 关闭缩放、`ninpia_vram_mb=4096` 自定义显存上报）。<br>首次冷启动时 `ninpiaboot.sh` 会自动调用 `ninpiadmub edpcapture` 抓取本机原生 Pipe 0 寄存器与 DPCD 链路参数（支持 1/2/4-lane 与本机 PWM 频率），供后续真硬件 S0i3 唤醒自动使用；如个别 OEM 面板 S0i3 仍有兼容差异，可随时切换 `echo dark > /Users/Shared/ninpia/ctl/sleep-mode`。 |
 
 ---
 
@@ -89,8 +89,41 @@ sudo bash scripts/install_ninpia.sh --cutover
   - 自动在 OpenCore 分区保留 `EFI/OC/config.plist.bak-YYYYMMDD-HHMMSS`，并在 `/Users/Shared/ninpia-backup-origin` 永久留存首次安装前的完整备份。
 - 安装完成后重启电脑即可进入完整 `ninpia` 加速环境。
 
-### 后续日常更新
-- **仅更新用户态（Metal 3 / VCN / 工具守护 / NinpiaBar，无需重建 AuxKC）**：
+### 从旧版本升级指南
+
+#### 场景 A：从老仓库（`mechrevo-wujie14-macos-tahoe` 旧版 `Phx*` 驱动栈）迁移到 `ninpia v1.0.0`
+1. **拉取新仓库并准备构建依赖**：
+   ```bash
+   git clone https://github.com/lhdswl/ninpia.git
+   cd ninpia
+   make deps          # 若本机已有旧微码目录，也可设 NINPIA_FW_DIR=/path/to/fw 复用
+   ```
+2. **编译并跑完所有门禁测试**：
+   ```bash
+   make build && make test
+   ```
+3. **一键原子切换（自动接管并完整备份）**：
+   ```bash
+   sudo bash scripts/install_ninpia.sh --cutover
+   ```
+   脚本会自动完成以下迁移工作（无需手工改 `config.plist`）：
+   - 永久留存 `/Users/Shared/ninpia-backup-origin`（含原 `config.plist`、原 `AuxiliaryKernelExtensions.kc`、旧 `/L/E` 驱动与旧 `LaunchDaemons`）；
+   - 在 OpenCore `config.plist` 中自动禁用旧 `Phx*` / `NootedRed` / `WhateverGreen` 并启用 `NinpiaS0ix.kext` + `NinpiaKMD.kext`（保留 `-v`）；
+   - 重建纯净 `AuxiliaryKernelExtensions.kc`（仅含 `NinpiaDisplay.kext` 及现有 `AppleHDA`）、清理旧 `LaunchDaemons` 与旧 AV1 插件、并将菜单栏自动切换为 `NinpiaBar.app`。
+4. **重启电脑**，执行下方第 6 节验证命令确认 `35/35` 与 `25/25` 全绿（如遇任何异常可随时 `sudo bash scripts/rollback_ninpia.sh` 一键无损回退）。
+
+#### 场景 B：从早期 `ninpia` 提交（`cac4a88` / `0109b10`）升级到 `ninpia v1.0.0`
+已有 `third_party/MacKernelSDK`、`third_party/mesa-aco` 和 `firmware/` 均完全兼容，**无需重跑 `make deps`**：
+```bash
+cd ninpia
+git pull --ff-only
+make build && make test
+sudo bash scripts/install_ninpia.sh --update   # 同步更新 3 个 Kext、AuxKC、Metal/VCN Bundle、守护进程与 NinpiaBar
+```
+> 升级完成后**请重启电脑**，使新版 `NinpiaS0ix`（AC 全速调度修复）、`NinpiaDisplay`（通用 `DSCL0` 硬件 HiDPI 缩放 + `>= 2 GB` 显存保底）与 `NinpiaKMD`（动态 75% UMA + `Comp0` 隔离自愈）生效；重启后首次冷启动 `ninpiaboot.sh` 会自动抓取本机面板的 S0i3 eDP 方案。
+
+### 后续日常增量更新
+- **仅更新用户态（Metal 3 / VCN / 工具守护 / NinpiaBar，无需重建 AuxKC 与重启）**：
   ```bash
   make build && sudo bash scripts/install_ninpia.sh --userspace
   ```
@@ -128,3 +161,14 @@ make contracts
   - 在 OpenCore 启动参数中临时加入 `-ninpiadisplayoff`，或执行 `sudo nvram ninpiafb-boot=0` / `sudo touch /Users/Shared/ninpia/boot-off`。
 - **无法进入 macOS 时的离线恢复**：
   - 从 OpenCore Shell / macOS 恢复模式 / Linux 挂载您的 OpenCore ESP，将自动生成的 `EFI/OC/config.plist.bak-YYYYMMDD-HHMMSS` 覆盖回 `EFI/OC/config.plist` 即可恢复原引导。
+
+---
+
+## 8. 常见问题与外设 FAQ
+
+- **Q：外设驱动（Wi-Fi / 蓝牙 / 声卡 / 触摸板）包含在 `ninpia` 中吗？**
+  - 不包含。`ninpia` 专注 AMD APU 图形（Metal 3）、显示（DCN 4 头 + DRR + `DSCL0` HiDPI）、硬编硬解（VCN 4.0.2）与电源/睡眠（S0i3 + CLPC + CPPC）；Wi-Fi/BT、声卡（`AppleALC` / `SimpleHDA`）与 I2C 触摸板仍由您自己的 OpenCore EFI 提供。
+- **Q：如何调整 HiDPI 缩放档位、关闭缩放或指定上报显存？**
+  - 安装重启后可直接在 **系统设置 → 显示器** 切换各档 HiDPI（如 16:10 面板提供 4 档 HiDPI @ 原生/60 Hz）与 1x 原生分辨率。如需禁用 `DSCL0` 硬件缩放仅保留原生分辨率，在 `boot-args` 加 `-ninpia_scale_off`；如需自定义关于本机显存容量，可加 `ninpia_vram_mb=4096`。
+- **Q：遇到问题如何提交 Issue 诊断日志？**
+  - 点击顶部菜单栏 `NinpiaBar` → **系统驱动体检 → 📦 一键导出诊断日志包（提 Issue 专用）**（免输密码，自动生成脱敏报告并定位到桌面），或在终端运行 `bash /Users/Shared/ninpia/bin/ninpia_diag.sh`。

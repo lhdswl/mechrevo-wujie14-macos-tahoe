@@ -356,9 +356,19 @@ void tightenCtlDir() {
     chmod(kCtlDir, 0770);
 }
 
-/* Zero-fork root promotion of iconservicesd / iconservicesagent out of PRIO_DARWIN_BG. */
+/* Zero-fork root promotion of iconservices / QuickLook / ThumbnailsAgent out of PRIO_DARWIN_BG,
+ * slight nice boost (-4) so icon rendering preempts background builds/indexing, and publication
+ * of live PIDs into NinpiaS0ix's lock-free FG fast-path (debug.ninpia_s0ix_ui_fast_pids). */
 void promoteIconServices() {
-    if (readCtl("icon-promote", "1") == "0") return;
+    static std::string lastFastCsv;
+    if (readCtl("icon-promote", "1") == "0") {
+        if (!lastFastCsv.empty()) {
+            const char empty[1] = {'\0'};
+            (void)sysctlbyname("debug.ninpia_s0ix_ui_fast_pids", nullptr, nullptr, const_cast<char *>(empty), 1);
+            lastFastCsv.clear();
+        }
+        return;
+    }
     int mib[3] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL};
     size_t sz = 0;
     if (sysctl(mib, 3, nullptr, &sz, nullptr, 0) != 0 || sz == 0) return;
@@ -367,28 +377,61 @@ void promoteIconServices() {
     if (sysctl(mib, 3, buf.data(), &got, nullptr, 0) != 0) return;
     size_t count = got / sizeof(struct kinfo_proc);
     const auto *procs = reinterpret_cast<const struct kinfo_proc *>(buf.data());
+    std::vector<pid_t> prioFast;
+    std::vector<pid_t> secFast;
     for (size_t i = 0; i < count; i++) {
         pid_t pid = procs[i].kp_proc.p_pid;
         if (pid <= 1) continue;
-        const char *comm = procs[i].kp_proc.p_comm;
-        if (strncmp(comm, "iconservices", 12) != 0 && strncmp(comm, "quicklook", 9) != 0) continue;
         char full[PROC_PIDPATHINFO_MAXSIZE];
         full[0] = '\0';
         proc_name(pid, full, sizeof(full));
-        const char *nm = full[0] ? full : comm;
-        if (strcmp(nm, "iconservicesd") != 0 &&
-            strcmp(nm, "iconservicesagent") != 0 &&
-            strcmp(nm, "quicklookd") != 0 &&
-            strcmp(nm, "quicklooksatellite") != 0 &&
-            strcmp(nm, "quicklookuiservice") != 0) {
-            continue;
+        const char *nm = full[0] ? full : procs[i].kp_proc.p_comm;
+        std::string low(nm);
+        for (char &ch : low) {
+            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
         }
+        const bool isCoreIcon = (low == "iconservicesagent" || low == "iconservicesd");
+        const bool isThumbOrQl = (low == "quicklookuiservice" || low == "quicklookd" ||
+                                  low == "quicklooksatellite" || low == "imagethumbnailextension" ||
+                                  low == "textthumbnailextension" || low == "lsd" ||
+                                  low.find("thumbnailsagent") != std::string::npos);
+        if (!isCoreIcon && !isThumbOrQl) continue;
+
         errno = 0;
         int pr = getpriority(PRIO_DARWIN_PROCESS, static_cast<id_t>(pid));
         if (errno == 0 && pr == PRIO_DARWIN_BG) {
             if (setpriority(PRIO_DARWIN_PROCESS, static_cast<id_t>(pid), 0) == 0) {
                 logLine("iconPromote: promoted %s(pid=%d) from PRIO_DARWIN_BG -> 0", nm, (int)pid);
             }
+        }
+        if (isCoreIcon) {
+            errno = 0;
+            int ni = getpriority(PRIO_PROCESS, static_cast<id_t>(pid));
+            if (errno == 0 && ni >= 0) {
+                (void)setpriority(PRIO_PROCESS, static_cast<id_t>(pid), -4);
+            }
+            prioFast.push_back(pid);
+        } else {
+            secFast.push_back(pid);
+        }
+    }
+
+    std::string csv;
+    size_t added = 0;
+    auto pushPid = [&](pid_t p) {
+        if (added >= 8) return;
+        if (!csv.empty()) csv.push_back(',');
+        csv += std::to_string(static_cast<int>(p));
+        added++;
+    };
+    for (pid_t p : prioFast) pushPid(p);
+    for (pid_t p : secFast) pushPid(p);
+
+    if (csv != lastFastCsv) {
+        if (sysctlbyname("debug.ninpia_s0ix_ui_fast_pids", nullptr, nullptr,
+                         const_cast<char *>(csv.c_str()), csv.size() + 1) == 0) {
+            lastFastCsv = csv;
+            logLine("iconPromote: synced ui_fast_pids=[%s]", csv.c_str());
         }
     }
 }

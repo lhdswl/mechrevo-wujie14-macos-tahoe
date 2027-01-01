@@ -18,11 +18,11 @@
 
 | 子系统 | 实测能力与关键指标 |
 |---|---|
-| **原生 Metal 3.2** (`NinpiaMTLDriver`) | `AIR → Mesa NIR → ACO GFX11.0.3` 零翻译层直出原生 ISA；支持 `WindowServer` 全局接管、MetalFX、WMMA、MTLIO、`MTLResidencySet`、Adaptive Burst CB Coalescing、16-Slot 流水线、16-BO 合并回收（`-86.8%` 内核释放陷入）、512 MiB IOSurface 缓存；可选 `NINPIA_GFX_NGG_WGP=1` RDNA 3 整 WGP 加速 |
+| **原生 Metal 3.2** (`NinpiaMTLDriver`) | `AIR → Mesa NIR → ACO GFX11.0.3` 零翻译层直出原生 ISA；**Geekbench 7.1.0 Metal 满血实测 `34,908` 分**（`0` Fault / `0` 卡死）；支持 **HTILE Hi-Z / Fast Depth Clear + Compute Expand**、**PWS 零气泡硬件屏障**、全量 `WindowServer` 接管、MetalFX、WMMA、MTLIO、`MTLResidencySet`、Adaptive Burst CB Coalescing、16-Slot 流水线、16-BO 合并回收（`-86.8%` 内核陷入）、512 MiB IOSurface 缓存；动态统一内存池（75% 内存，16G 机型为 **12 GiB UMA / 8 GiB 单 BO**）与 **`>= 2 GB` 显存上报保底**；AC 满血微基准 `128×1080p IOSurf+Clear 1.18 ms/帧`、`PSO 编译 93.4 ms` |
 | **VCN 4.0.2 全硬解/硬编** (`VideoToolbox`) | 系统级 **H.264 / HEVC（8&10-bit 4K）/ VP9（8&10-bit）/ AV1（8&10-bit 4K）** 全硬件编解码与 16-Slot IOSurface GPUVM 零拷贝；实测 7 档 PSNR 评分卡 **7/7 PASS**：`AV1 8b 1080p 175.0 fps`、`AV1 10b 1080p 158.1 fps`、`AV1 10b 4K 41.9 fps`、`HEVC 8b 1080p 85.9 fps`（`stuck=0`、`MMHUB fault=0x0`） |
-| **DCN 3.1.4 4 头显示** (`NinpiaDisplay`) | 原生 eDP `2880×1800@120Hz` + HDMI 2.0 + 双 USB-C DP Alt Mode（4 头 4K60）；VMID15 零拷贝（含 4 头 10-bit `'l10r'` 零拷贝，单帧 `~11 µs`）；硬件 ProMotion DRR v2.1（`48↔60/120 Hz` + 空闲 20 Hz `vbl_relax`）；零 FPU `MPCC_OGAM` 硬件 Gamma LUT v2 + `MPC_OUT0_CSC` 4 档硬件色彩矩阵；`WindowServer` 全程无闪烁单次揭幕唤醒 |
-| **真硬件 S0i3 与功耗调度** (`NinpiaS0ix` + `NinpiaKMD`) | 盒盖真硬件 S0i3 待机 **`< 0.5 W`**；0-WRMSR 空闲每核 CLPC + 内置原生 AMD CPPC MSR 引擎；软件定义虚拟 E-Core 簇（`6P+2E` / `7P+1E`）；电池静息 `vcn_boost=0` 零 SoC 抬升 + 剪辑/AC 自动 2400 MHz 升频；SMU 2 级轻负载轮询退避 + 10 ms 快速 GFXOFF + 惰性空页表保留（桌面 `PT_RECLAIM -99.7%`） |
-| **自动化验证门禁** | `make test` 全套 **ASan+UBSan 单元测试** + 本机 Tahoe KC **100% KPI 符号校验** + **静态契约/VRAM 数学不重叠证明**（`audit_contracts.py`）+ **Clean-Room 零污染审计**（`audit_cleanroom.py`）；实机 `verify_ninpia.sh` **32/32 PASS**、`test_ninpia_hil.sh` **25/25 PASS** |
+| **DCN 3.1.4 4 头显示** (`NinpiaDisplay`) | UEFI GOP/HUBP0 自动识别任意原生内屏分辨率与刷新率 + `DisplayProductID=0x717` + **通用纯整数 `DSCL0` 64 相位硬件 HiDPI 缩放**（16:10 / 16:9 / 3:2 全适配，如 WUJIE 14 原生 `1280×800 / 1440×900 / 1680×1050 / 1920×1200` HiDPI @ 120/60 Hz）+ 4 头外接 4K60；全部原生与缩放档位均为 **100% VMID15 零拷贝**（含 10-bit `'l10r'`，`~12 µs`）；硬件 ProMotion DRR v2.1（`48↔60/120 Hz` + `vbl_relax` + 抗抖动 OTG 相位锁）；零 FPU `MPCC_OGAM` Gamma LUT v2 + 4 档 `MPC_OUT0_CSC` 色彩矩阵 |
+| **真硬件 S0i3 与功耗调度** (`NinpiaS0ix` + `NinpiaKMD`) | 盒盖真硬件 S0i3 待机 **`< 0.5 W`**，冷启动自动抓取本机任意面板 eDP S0i3 方案（`ninpiadmub edpcapture` + 动态 1/2/4-lane 链路训练）；0-WRMSR 空闲每核 CLPC + 内置原生 AMD CPPC MSR 引擎；AC 全速模式解除 85 °C 过早压频（`EPP 0/16`，实测 Zen 4 AVX2 全核 **`1.044 TFLOP/s`**）；电池态软件定义虚拟 E-Core 簇（`6P+2E` / `7P+1E`）+ `15 W` 静音功耗墙 + `vcn_boost=0`（剪辑/重负载自动升频 2400 MHz / 28 W）；SMU 轮询退避 + 10 ms 快速 GFXOFF + 惰性空页表保留（`PT_HITS 98.6%`） |
+| **自动化验证门禁** | `make test` 全套 **ASan+UBSan 单元测试** + 本机 Tahoe KC **100% KPI 符号校验** + **静态契约/VRAM 数学不重叠证明**（`audit_contracts.py`）+ **Clean-Room 零污染审计**（`audit_cleanroom.py`）；实机 `verify_ninpia.sh` **35/35 PASS**、`test_ninpia_hil.sh` **25/25 PASS** |
 
 ---
 
@@ -34,7 +34,7 @@
 |---|---|---|---|---|
 | **Phoenix1** (Ryzen 7040) | `1002:15BF` | AMD Radeon 780M / 760M | 12 CU / 8 CU | 已实机全栈验证（780M） |
 | **Hawk Point** (Ryzen 8040) | `1002:15BF` (rev `0xD0+`) / `1002:1900` | AMD Radeon 780M / 760M | 12 CU / 8 CU | 自动识别架构兼容 |
-| **Phoenix2** (Ryzen 7540U / 8540U) | `1002:15C8` | AMD Radeon 740M | 4 CU | 自动识别架构兼容 |
+| **Phoenix2** (Ryzen 7540U / 8540U) | `1002:15C8` | AMD Radeon 740M | 4 CU | 自动识别并切换 `gc_11_0_4` / `psp_13_0_11` 固件集 |
 
 - **操作系统要求**：macOS Tahoe 26.x（`x86_64`），`Build` 编译目标 `mmacosx-version-min=15.0`。
 - **关键固件要求**：需从上游 `linux-firmware/amdgpu` 提供未修改的 AMD Phoenix 微码 `.bin` 文件及本机 ACPI `VFCT` VBIOS（不随本源代码仓库分发二进制固件）。
@@ -51,7 +51,7 @@
 | **原生 Metal 3.2** | `NinpiaMTLDriver.bundle` | `com.ninpia.NinpiaMTLDriver` | `NinpiaMTLDevice` 原生 Metal 3.2（`AIR → NIR → ACO GFX11.0.3`）、ARC 安全内联 16-BO 批量回收、Adaptive Burst CB Coalescing、16-Slot 流水线、512 MiB IOSurface 缓存、沙盒自适应 `.phxaco` 着色器缓存 |
 | **VCN 4.0.2 硬解/硬编** | `NinpiaVADriver.bundle`<br>`NinpiaAV1VideoDecoder.bundle`<br>`NinpiaAV1VideoEncoder.bundle` | `com.ninpia.*` | VideoToolbox H.264 / HEVC（8&10-bit 4K）/ VP9（8&10-bit）/ AV1（8&10-bit 4K）全硬件编解码、递归锁防重入、零拷贝直出码流、16-Slot IOSurface GPUVM LRU 缓存 |
 | **工具与零唤醒守护** | `ninpiactl`, `ninpiabringup`, `ninpiadmub`, `ninpias0ixd`, `ninpiappcd`, `ninpiahdmid`, `ninpiaboot.sh` | `/Users/Shared/ninpia/bin/` | 统一硬件 CLI、冷启动失败安全回退、DCN/DMUB 诊断、亮屏 0 唤醒 S0i3 守护、纯事件驱动 C++ 电源/CLPC/AWDL/VCN 自适应守护（`IOPS` + `kqueue`） |
-| **菜单栏控制中心** | `NinpiaBar.app` | `com.ninpia.NinpiaBar` | 实时功耗/温度/VCN/DRR/CSC HUD、可定制虚拟 E-Core 后台节能笼（`off/cloud/standard/custom` + 白/黑名单对话框）、电池 100% 遮挡应用自动隐藏、一键健康与陈旧映射检测 |
+| **菜单栏控制中心** | `NinpiaBar.app` | `com.ninpia.NinpiaBar` | 实时功耗/温度/显存 UMA/VCN/DRR/DSCL0/CSC HUD、可定制虚拟 E-Core 后台节能笼（`off/cloud/standard/custom` + 白/黑名单对话框）、电池 100% 遮挡应用自动隐藏、一键驱动自检修复与桌面诊断包导出 |
 
 ---
 
@@ -109,28 +109,31 @@ make test
 make preflight
 ```
 
-### 3. 安装、热更新、回滚与实机验收
+### 3. 安装、从旧版本升级、回滚与实机验收
 
-```bash
-# 首次全新安装与切换（自动探测 OpenCore ESP、校验微码齐全、自动提取 ACPI VFCT VBIOS 并完整备份；
-# 多 ESP 机器可传 OC_EFI_DEV=/dev/diskXsY）
-sudo bash scripts/install_ninpia.sh --cutover
-
-# 纯用户态热更新（Metal / VCN / 工具守护 / NinpiaBar，无需重建 AuxKC）
-sudo bash scripts/install_ninpia.sh --userspace
-
-# 完整更新（含 kext、AuxKC 与 OpenCore EFI 自动备份）
-sudo bash scripts/install_ninpia.sh --update
-
-# 一键回滚至首次安装前备份
-sudo bash scripts/rollback_ninpia.sh
-
-# 重启后全量验收（基础健康 + 25/25 硬件在环 HIL + 实时契约校验 + 性能/功耗基准）
-bash scripts/verify_ninpia.sh
-sudo bash scripts/test_ninpia_hil.sh
-make contracts
-bash scripts/bench_ninpia_suite.sh --all
-```
+- **全新安装 / 从老仓库（`mechrevo-wujie14-macos-tahoe` 旧版 `Phx*` 驱动）一键迁移**：
+  ```bash
+  # 自动探测 OpenCore ESP、校验微码齐全、自动提取 ACPI VFCT VBIOS、自动禁用旧版冲突 kext/守护进程并永久留存回滚备份
+  # （多 ESP 机器可显式指定 OC_EFI_DEV=/dev/diskXsY）
+  sudo bash scripts/install_ninpia.sh --cutover
+  ```
+- **从早期 `ninpia` 提交升级至 `v1.0.0`**（无需重跑 `make deps`，直接更新代码、编译并安装）：
+  ```bash
+  git pull --ff-only
+  make build && make test
+  sudo bash scripts/install_ninpia.sh --update   # 含 kext / AuxKC 更新，完成后重启
+  ```
+- **仅更新用户态（Metal / VCN / 工具守护 / NinpiaBar，无需重建 AuxKC）**：
+  ```bash
+  sudo bash scripts/install_ninpia.sh --userspace
+  ```
+- **一键回滚至首次安装前备份 & 重启后全量验收**：
+  ```bash
+  sudo bash scripts/rollback_ninpia.sh           # 一键回滚
+  bash scripts/verify_ninpia.sh                  # 基础健康检查（35/35）
+  sudo bash scripts/test_ninpia_hil.sh           # 25/25 硬件在环压测
+  make contracts && bash scripts/bench_ninpia_suite.sh --all
+  ```
 
 ---
 

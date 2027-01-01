@@ -10,10 +10,10 @@ This step-by-step guide covers deploying `ninpia` on a brand-new AMD Phoenix / H
 
 | Item | Requirement & Notes |
 |---|---|
-| **APU / iGPU** | AMD Phoenix1 (`1002:15BF`, Radeon 780M / 760M) and Hawk Point (`1002:15BF` rev `0xD0+` / `1002:1900`) work out of the box.<br>Phoenix2 (`1002:15C8`, Radeon 740M) is detected by `NinpiaBoardProfile`, and requires matching `gc_11_0_4_*` / `psp_13_0_11_*` firmware files. |
+| **APU / iGPU** | AMD Phoenix1 (`1002:15BF`, Radeon 780M / 760M), Hawk Point (`1002:15BF` rev `0xD0+` / `1002:1900`), and Phoenix2 (`1002:15C8`, Radeon 740M) are auto-detected: `setup_deps.sh`, `install_ninpia.sh`, and `ninpiabringup` automatically select the matching `gc_11_0_1 / psp_13_0_4` or `gc_11_0_4 / psp_13_0_11` microcode set. |
 | **Operating System** | macOS Tahoe 26.x (`x86_64`) with Xcode Command Line Tools (`xcode-select --install`) and `python3`. |
-| **BIOS Settings** | `UMA Frame Buffer Size >= 512 MB` (`512 MB` or `1 GB` recommended); `Above 4G Decoding = Enabled`; disable `Secure Boot` and `Fast Boot`. |
-| **Built-in Panel & S0i3 Note** | Boot scanout, Metal 3, VCN 4.0.2, ProMotion DRR, and external HDMI/USB-C DP dynamically adapt to **any panel resolution** via UEFI GOP + EDID.<br>Deep S0i3 cold eDP retrain (`display/plans/plan_edp_*.txt`) ships pre-captured timings for **2880×1800@120Hz**; if your laptop uses a different built-in panel (e.g., 1920×1200 or 2560×1600), set `echo dark > /Users/Shared/ninpia/ctl/sleep-mode` until capturing a matching panel plan. |
+| **BIOS Settings** | `UMA Frame Buffer Size >= 512 MB` (`512 MB` or `1 GB` recommended — `ninpia` dynamically allocates 75% of RAM for GPUVM UMA/GTT and reports a **`>= 2 GB` VRAM floor** to macOS without wasting BIOS carveout); `Above 4G Decoding = Enabled`; disable `Secure Boot` and `Fast Boot`. |
+| **Built-in Panel & S0i3 Note** | Boot scanout, Metal 3, VCN 4.0.2, ProMotion DRR, universal `DSCL0` hardware HiDPI scaling, and external HDMI/USB-C DP dynamically adapt to **any panel resolution** via UEFI GOP / HUBP0 / EDID (optional boot-args: `-ninpia_scale_off`, `ninpia_vram_mb=4096`).<br>On first cold boot, `ninpiaboot.sh` automatically runs `ninpiadmub edpcapture` to snapshot your panel's native Pipe 0 timings, 1/2/4-lane DPCD link rate, and PWM dividers for True S0i3 cold retrain. If an OEM panel still exhibits S0i3 quirks, run `echo dark > /Users/Shared/ninpia/ctl/sleep-mode`. |
 
 ---
 
@@ -90,8 +90,41 @@ sudo bash scripts/install_ninpia.sh --cutover
   - Saves `EFI/OC/config.plist.bak-YYYYMMDD-HHMMSS` on the ESP and pins the original pre-ninpia snapshot at `/Users/Shared/ninpia-backup-origin`.
 - Reboot to activate the full `ninpia` stack.
 
-### Incremental Updates
-- **Userspace hot-update (Metal 3 / VCN / tools / daemons / NinpiaBar)**:
+### Upgrading from Previous Versions
+
+#### Scenario A: Migrating from Legacy `mechrevo-wujie14-macos-tahoe` (`Phx*` Driver Stack) to `ninpia v1.0.0`
+1. **Clone & prepare build dependencies**:
+   ```bash
+   git clone https://github.com/lhdswl/ninpia.git
+   cd ninpia
+   make deps          # Or reuse an existing local microcode directory via NINPIA_FW_DIR=/path/to/fw
+   ```
+2. **Build & pass all test/audit gates**:
+   ```bash
+   make build && make test
+   ```
+3. **One-command atomic cutover (automatic migration & permanent backup)**:
+   ```bash
+   sudo bash scripts/install_ninpia.sh --cutover
+   ```
+   The installer automatically:
+   - Pins a permanent pre-migration backup at `/Users/Shared/ninpia-backup-origin` (original `config.plist`, original `AuxiliaryKernelExtensions.kc`, prior `/L/E` kext, and legacy LaunchDaemons);
+   - Disables legacy `Phx*` / `NootedRed` / `WhateverGreen` kexts in `EFI/OC/config.plist` and enables `NinpiaS0ix.kext` + `NinpiaKMD.kext` (preserving `-v`);
+   - Rebuilds a clean `AuxiliaryKernelExtensions.kc` for `NinpiaDisplay.kext` (+ `AppleHDA` if present), cleans up legacy LaunchDaemons & duplicate AV1 plugins, and switches the menu-bar agent to `NinpiaBar.app`.
+4. **Reboot** and run Section 6 verification (`35/35` & `25/25` PASS). If anything goes wrong, `sudo bash scripts/rollback_ninpia.sh` restores your exact pre-migration state.
+
+#### Scenario B: Upgrading from an Earlier `ninpia` Commit (`cac4a88` / `0109b10`) to `ninpia v1.0.0`
+Existing `third_party/MacKernelSDK`, `third_party/mesa-aco`, and `firmware/` remain 100% compatible — **no need to re-run `make deps`**:
+```bash
+cd ninpia
+git pull --ff-only
+make build && make test
+sudo bash scripts/install_ninpia.sh --update   # updates all 3 kexts, AuxKC, Metal/VCN bundles, daemons & NinpiaBar
+```
+> **Reboot after `--update`** so the updated `NinpiaS0ix` (full-speed AC CLPC), `NinpiaDisplay` (universal `DSCL0` hardware HiDPI scaling + `>= 2 GB` VRAM floor), and `NinpiaKMD` (dynamic 75% UMA + `Comp0` isolation) become active. On the first cold boot, `ninpiaboot.sh` automatically captures your panel's native eDP S0i3 plan.
+
+### Routine Incremental Updates
+- **Userspace hot-update (Metal 3 / VCN / tools / daemons / NinpiaBar — no AuxKC rebuild)**:
   ```bash
   make build && sudo bash scripts/install_ninpia.sh --userspace
   ```
@@ -129,3 +162,14 @@ make contracts
   - Add `-ninpiadisplayoff` to OpenCore `boot-args`, or run `sudo nvram ninpiafb-boot=0` / `sudo touch /Users/Shared/ninpia/boot-off`.
 - **Offline EFI recovery**:
   - Mount your OpenCore ESP from OpenCore Shell, macOS Recovery, or Linux and restore `EFI/OC/config.plist.bak-YYYYMMDD-HHMMSS` over `EFI/OC/config.plist`.
+
+---
+
+## 8. Troubleshooting & Peripherals FAQ
+
+- **Q: Are Wi-Fi, Bluetooth, Audio, or I2C Touchpad kexts included in `ninpia`?**
+  - No. `ninpia` focuses strictly on the AMD APU stack (Metal 3, 4-head DCN + DRR + `DSCL0` HiDPI, VCN 4.0.2 HW codecs, and S0i3 + CLPC + CPPC). Keep your machine's existing Wi-Fi/BT, audio (`AppleALC` / `SimpleHDA`), and I2C touchpad kexts in OpenCore EFI.
+- **Q: How do I configure HiDPI scaling or reported VRAM size?**
+  - Select any HiDPI scale or native 1x resolution directly in **System Settings → Displays** (all modes run 100% DCN VMID15 zero-copy). Add `-ninpia_scale_off` to `boot-args` to expose native panel modes only, or `ninpia_vram_mb=4096` to customize reported VRAM.
+- **Q: How do I attach a diagnostics bundle to a GitHub Issue?**
+  - Click `NinpiaBar` in the menu bar → **System Health → Export Diagnostics Report** (zero-sudo; writes a clean report to Desktop and reveals it in Finder), or run `bash /Users/Shared/ninpia/bin/ninpia_diag.sh`.

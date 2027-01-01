@@ -821,10 +821,35 @@ static int edp_postplane(const char *path) {
    return 0;
 }
 
+static void detect_edp_geom(uint32_t *out_w, uint32_t *out_h, uint32_t *out_pitch_px) {
+   uint32_t w = 2880u, h = 1800u, pitch = 2880u;
+   const uint32_t vp = rd(0x03aaau); /* HUBP0_DCSURF_PRI_VIEWPORT_DIMENSION */
+   if (vp != 0u && vp != 0xffffffffu) {
+      const uint32_t vw = vp & 0x3fffu;
+      const uint32_t vh = (vp >> 16) & 0x3fffu;
+      if (vw >= 640u && vw <= 8192u && vh >= 400u && vh <= 8192u) {
+         w = vw;
+         h = vh;
+         pitch = vw;
+         const uint32_t pr = rd(0x03ac7u);
+         if (pr != 0u && pr != 0xffffffffu) {
+            const uint32_t p = (pr & 0x3fffu) + 1u;
+            if (p >= vw && p <= vw * 2u)
+               pitch = p;
+         }
+      }
+   }
+   if (out_w) *out_w = w;
+   if (out_h) *out_h = h;
+   if (out_pitch_px) *out_pitch_px = pitch;
+}
+
 static int edp_black(void) {
    // Arm OPP0 hardware pure-black DPG0 curtain (DPG_MODE=3, RGB=0) and suppress BLON=0
    // so even if NinpiaAMDFramebuffer::setHardwareBrightness() races BLON=1 on mid-wake, the panel only scans pure black.
-   wr(0x04d16u, 0x0b400708u, "DPG0_DPG_DIMENSIONS");
+   uint32_t w = 2880u, h = 1800u;
+   detect_edp_geom(&w, &h, NULL);
+   wr(0x04d16u, (w << 16) | h, "DPG0_DPG_DIMENSIONS");
    wr(0x04d1au, 0x00000000u, "DPG0_DPG_OFFSET_SEGMENT");
    wr(0x04d17u, 0x00000000u, "DPG0_DPG_COLOUR_R_CR");
    wr(0x04d18u, 0x00000000u, "DPG0_DPG_COLOUR_G_Y");
@@ -834,11 +859,13 @@ static int edp_black(void) {
 }
 
 static int edp_clear(void) {
-   /* Zero Head 0 linear BAR0 VRAM [0 .. 2880*1800*4) via bulk 4 KiB op=2 writes (~12 ms)
+   /* Zero Head 0 linear BAR0 VRAM [0 .. pitch*h*4) via bulk 4 KiB op=2 writes (~12 ms)
     * while WindowServer is still paused so HUBP0 scans 100% pure black until the first
     * atomic VSYNC-locked VMID=15 zero-copy flip lands. */
    static const uint8_t zpage[4096] = {0};
-   const uint64_t total = (2880ull * 1800ull * 4ull + 4095ull) & ~4095ull;
+   uint32_t w = 2880u, h = 1800u, pitch = 2880u;
+   detect_edp_geom(&w, &h, &pitch);
+   const uint64_t total = ((uint64_t)pitch * (uint64_t)h * 4ull + 4095ull) & ~4095ull;
    for (uint64_t off = 0; off < total; off += 4096ull) {
       uint64_t in[3] = {2ull, off, 0ull};
       if (IOConnectCallMethod(conn, NINPIA_SEL_PRIV_VRAM_RW, in, 3,
@@ -847,13 +874,16 @@ static int edp_clear(void) {
          return 1;
       }
    }
-   say("edpclear: zeroed %llu B linear VRAM+0x0 cleanly", (unsigned long long)total);
+   say("edpclear: zeroed %llu B linear VRAM+0x0 (%ux%u pitch=%u) cleanly",
+       (unsigned long long)total, w, h, pitch);
    return 0;
 }
 
 static int edp_kick(void) {
    // Keep DPG0=0x31 pure-black curtain UP and BLON=0 while atomically latching HUBP0 onto VMID=0
    // under OTG0_OTG_MASTER_UPDATE_LOCK; lift DPG0=0 ONLY after EARLIEST_INUSE settles on VRAM +0x0.
+   uint32_t w = 2880u, h = 1800u, pitch_px = 2880u;
+   detect_edp_geom(&w, &h, &pitch_px);
    if (rd(0x63d4u) & 1u)
       wr(0x63d4u, 0x00030010u, "PANEL_PWRSEQ0_CNTL suppress early BLON");
    usleep(20000);
@@ -865,7 +895,7 @@ static int edp_kick(void) {
       usleep(10000);
    }
    // Arm pure-black SOLID_KICK (0x31, DPG_MODE=3) BEFORE latching HUBP0 — never BARS_KICK (0x01).
-   wr(0x04d16u, 0x0b400708u, "DPG0_DPG_DIMENSIONS");
+   wr(0x04d16u, (w << 16) | h, "DPG0_DPG_DIMENSIONS");
    wr(0x04d1au, 0x00000000u, "DPG0_DPG_OFFSET_SEGMENT");
    wr(0x04d17u, 0x00000000u, "DPG0_DPG_COLOUR_R_CR");
    wr(0x04d18u, 0x00000000u, "DPG0_DPG_COLOUR_G_Y");
@@ -873,7 +903,7 @@ static int edp_kick(void) {
    wr(0x04d14u, 0x00000031u, "DPG0_DPG_CONTROL=SOLID_KICK");
 
    // Atomically latch HUBP0 pitch/VMID=0/VRAM+0x0 under OTG0_MASTER_UPDATE_LOCK while curtained
-   uint32_t pitch = 0x00000b3fu, ahi = 0x00000080u, alo = 0x00000000u;
+   uint32_t pitch = pitch_px - 1u, ahi = 0x00000080u, alo = 0x00000000u;
    if ((rd(0x041bbu) & 1u) != 0 && rd(0x03acbu) == 0x80u) {
       pitch = rd(0x03ac7u);
       alo   = rd(0x03acau);
@@ -917,8 +947,10 @@ static int edp_vm0(void) {
    wr(0x03b03u, 0u, "HUBPREQ0_DCN_VM_MX_L1_TLB_CNTL=0");
    wr(0x03a8bu, 1u, "DCN_VM_FAULT_CNTL clear");
    wr(0x03a8bu, 0u, "DCN_VM_FAULT_CNTL arm");
+   uint32_t w = 2880u, h = 1800u, pitch_px = 2880u;
+   detect_edp_geom(&w, &h, &pitch_px);
    uint32_t pitch = rd(0x03ac7u), ahi = rd(0x03acbu), alo = rd(0x03acau);
-   if (ahi != 0x80u) { pitch = 0x00000b3fu; ahi = 0x00000080u; alo = 0x00000000u; }
+   if (ahi != 0x80u) { pitch = pitch_px - 1u; ahi = 0x00000080u; alo = 0x00000000u; }
    if (rd(0x03ab3u) & 5u) wr(0x03ab3u, 0x000f1002u, "HUBP0_DCHUBP_CNTL=UNBLANK");
    wr(0x0504au, 1u,          "OTG0_OTG_MASTER_UPDATE_LOCK=1");
    for (int i = 0; i < 10 && !(rd(0x0504au) & 0x100u); i++) usleep(10);
@@ -962,8 +994,10 @@ static int edp_diag(void) {
 static int bars(uint64_t off, int w, int h, int pitch);
 static int edp_bar(void) {
    edp_diag();
-   say("edpbar: step 1 -> DPG0 color bars (0x01) for 1.5s (tests OPP0->FMT0->OPTC0->DIG0->DP0->eDP link, bypasses VRAM/HUBP)");
-   wr(0x04d16u, 0x0b400708u, "DPG0_DPG_DIMENSIONS");
+   uint32_t w = 2880u, h = 1800u, pitch = 2880u;
+   detect_edp_geom(&w, &h, &pitch);
+   say("edpbar: step 1 -> DPG0 color bars (0x01) for 1.5s (%ux%u, bypasses VRAM/HUBP)", w, h);
+   wr(0x04d16u, (w << 16) | h, "DPG0_DPG_DIMENSIONS");
    wr(0x04d1au, 0x00000000u, "DPG0_DPG_OFFSET_SEGMENT");
    wr(0x04d17u, 0x00000000u, "DPG0_DPG_COLOUR_R_CR");
    wr(0x04d18u, 0x00000000u, "DPG0_DPG_COLOUR_G_Y");
@@ -980,10 +1014,10 @@ static int edp_bar(void) {
    wr(0x03ac9u, 0u, "HUBPREQ0_VMID_SETTINGS_0=0");
    wr(0x03acbu, 0x80u, "HUBPREQ0_SURFACE_ADDR_HI");
    wr(0x03acau, 0u, "HUBPREQ0_SURFACE_ADDR_LO");
-   wr(0x03ac7u, 0xb3fu, "HUBPREQ0_SURFACE_PITCH");
+   wr(0x03ac7u, pitch - 1u, "HUBPREQ0_SURFACE_PITCH");
    sleep(2);
-   say("edpbar: step 4 -> writing BAR0 RGB horizontal bands to VRAM +0x0 (2880x1800)");
-   bars(0, 2880, 1800, 2880);
+   say("edpbar: step 4 -> writing BAR0 RGB horizontal bands to VRAM +0x0 (%ux%u pitch=%u)", w, h, pitch);
+   bars(0, (int)w, (int)h, (int)pitch);
    say("edpbar: after BAR0 fill VRAM[0]=0x%08x VRAM[1M]=0x%08x EARLIEST=0x%x_%08x",
        vr(0x0ull), vr(0x100000ull), rd(0x03ae6u), rd(0x03ae5u));
    return 0;
@@ -992,8 +1026,10 @@ static int edp_bar(void) {
 static int dpg_test(int bars_ms, int green_ms) {
    if (bars_ms < 0) bars_ms = 1500;
    if (green_ms < 0) green_ms = 1500;
-   say("dpgtest: DPG0 color bars %dms -> solid green %dms -> OFF", bars_ms, green_ms);
-   wr(0x04d16u, 0x0b400708u, "DPG0_DPG_DIMENSIONS");
+   uint32_t w = 2880u, h = 1800u;
+   detect_edp_geom(&w, &h, NULL);
+   say("dpgtest: DPG0 color bars %dms -> solid green %dms -> OFF (%ux%u)", bars_ms, green_ms, w, h);
+   wr(0x04d16u, (w << 16) | h, "DPG0_DPG_DIMENSIONS");
    wr(0x04d1au, 0x00000000u, "DPG0_DPG_OFFSET_SEGMENT");
    wr(0x04d17u, 0x00000000u, "DPG0_DPG_COLOUR_R_CR");
    wr(0x04d18u, 0x00000000u, "DPG0_DPG_COLOUR_G_Y");
@@ -1478,15 +1514,352 @@ static int edp_panel_vdd_on(void) {
    return ((rd(GPIO_HPD_Y) & 1u) || (rd(HPD0_STS) & 2u)) ? 0 : 1;
 }
 
+typedef struct {
+   uint32_t w, h, pitch;
+   unsigned lanes;
+   unsigned sym_10khz;
+   uint8_t  bw_byte;
+   int      rate_idx;
+   uint32_t pwm_ref1, pwm_ref2, pwm_period;
+} EdpHostLinkCfg;
+
+static void load_edp_host_link_cfg(const char *path, EdpHostLinkCfg *cfg) {
+   cfg->w = 2880u; cfg->h = 1800u; cfg->pitch = 2880u;
+   cfg->lanes = 4u; cfg->sym_10khz = 54000u; cfg->bw_byte = 0x14u; cfg->rate_idx = -1;
+   cfg->pwm_ref1 = 0x00030f9fu; cfg->pwm_ref2 = 0x00001802u; cfg->pwm_period = 0x000c0fa0u;
+   if (!path) path = "/Users/Shared/ninpia/display/edp_link_host.txt";
+   FILE *f = fopen(path, "r");
+   if (!f) return;
+   char k[64]; unsigned v = 0;
+   while (fscanf(f, "%63s %x", k, &v) == 2) {
+      if (!strcmp(k, "w") && v >= 640u && v <= 8192u) cfg->w = v;
+      else if (!strcmp(k, "h") && v >= 400u && v <= 8192u) cfg->h = v;
+      else if (!strcmp(k, "pitch") && v >= 640u && v <= 16384u) cfg->pitch = v;
+      else if (!strcmp(k, "lanes") && (v == 1u || v == 2u || v == 4u)) cfg->lanes = v;
+      else if (!strcmp(k, "sym_10khz") && v >= 16200u && v <= 81000u) cfg->sym_10khz = v;
+      else if (!strcmp(k, "bw_byte")) cfg->bw_byte = (uint8_t)(v & 0xffu);
+      else if (!strcmp(k, "rate_idx")) cfg->rate_idx = (v < 8u) ? (int)v : -1;
+      else if (!strcmp(k, "pwm_ref1") && v) cfg->pwm_ref1 = v;
+      else if (!strcmp(k, "pwm_ref2") && v) cfg->pwm_ref2 = v;
+      else if (!strcmp(k, "pwm_period") && (v & 0xffffu)) cfg->pwm_period = v;
+   }
+   fclose(f);
+}
+
+static int atomic_write_finish(FILE *f, const char *tmp, const char *dst) {
+   fflush(f);
+   fsync(fileno(f));
+   fclose(f);
+   chmod(tmp, 0644);
+   if (rename(tmp, dst) != 0) {
+      perror("rename");
+      unlink(tmp);
+      return 1;
+   }
+   return 0;
+}
+
+/* Capture host-specific golden cold-boot eDP Pipe 0 register plans & link config so ANY
+ * Phoenix/Hawk Point panel (2560x1600, 1920x1200, 1920x1080, 3200x2000, 2880x1800) can
+ * perform True S0i3 cold retrain without hardcoded 2880x1800 register tables! */
+static int edp_capture_plans(const char *disp_dir) {
+   if (!disp_dir || !disp_dir[0]) disp_dir = "/Users/Shared/ninpia/display";
+   const uint32_t otg0   = rd(0x05001u);
+   const uint32_t vid0   = rd(0x055ccu);
+   const uint32_t sdpif  = rd(0x0392fu);
+   const uint32_t det0   = rd(0x0397bu);
+   const uint32_t vp0    = rd(0x03aaau);
+   const uint32_t recout = rd(0x041d2u);
+   const uint32_t scl    = rd(0x041bbu);
+   const int is_scaled   = ((scl & 1u) != 0u) && (vp0 != 0u) && (recout != 0u) && (vp0 != recout);
+   if ((otg0 & 1u) == 0u || otg0 == 0xffffffffu ||
+       (vid0 & 1u) == 0u || vid0 == 0xffffffffu ||
+       (sdpif & 7u) != 7u || (det0 & 0xffu) == 0u ||
+       is_scaled) {
+      say("edpcapture: skipped (Pipe 0 cold/scaled: OTG0=0x%08x VID0=0x%08x SDPIF0=0x%08x DET0=0x%08x VP=0x%08x RECOUT=0x%08x SCL=0x%08x)",
+          otg0, vid0, sdpif, det0, vp0, recout, scl);
+      return 1;
+   }
+
+   uint32_t w = 0u, h = 0u, pitch = 0u;
+   detect_edp_geom(&w, &h, &pitch);
+   const uint32_t vp_dim = (h << 16) | w;
+   const uint32_t dpg_dim = (w << 16) | h;
+   const uint32_t fb_base_reg = rd(0x03935u) & 0xffffffu;
+   const uint32_t fb_mc_hi = fb_base_reg ? (fb_base_reg >> 8) : 0x80u;
+
+   char gpath[512];
+   snprintf(gpath, sizeof gpath, "%s/edp_globals.txt", disp_dir);
+   (void)edp_save(gpath);
+
+   /* Probe live eDP DPCD lane count & link rate via AUX0 (non-destructive read-only) */
+   unsigned lanes = (rd(0x055cbu) & 3u) + 1u;
+   if (lanes != 1u && lanes != 2u && lanes != 4u) lanes = 4u;
+   unsigned sym_10khz = 54000u;
+   uint8_t bw_byte = 0x14u;
+   int rate_idx = -1;
+   aux0_init();
+   uint8_t caps[32] = {0}, cfg100[2] = {0}, r115 = 0;
+   if (dpcd0_rd(0x000, caps, 32) == 0 && dpcd0_rd(0x100, cfg100, 2) == 0) {
+      unsigned dl = cfg100[1] & 0x1fu;
+      if (dl == 1u || dl == 2u || dl == 4u) lanes = dl;
+      bw_byte = cfg100[0];
+      if (bw_byte == 0u && dpcd0_rd(0x115, &r115, 1) == 0 && r115 < 8u) {
+         uint16_t raw = (uint16_t)caps[16 + r115 * 2] | ((uint16_t)caps[16 + r115 * 2 + 1] << 8);
+         if (raw > 0u) {
+            rate_idx = (int)r115;
+            sym_10khz = (unsigned)raw * 2u; /* 200 kHz units * 2 = 10 kHz units (e.g. 27000 -> 54000) */
+         }
+      } else if (bw_byte >= 0x06u && bw_byte <= 0x1eu) {
+         sym_10khz = (unsigned)bw_byte * 2700u; /* 0x0a->27000, 0x14->54000, 0x1e->81000 */
+      }
+   }
+
+   /* 1. Write edp_link_host.txt */
+   char dst[512], tmp[528];
+   snprintf(dst, sizeof dst, "%s/edp_link_host.txt", disp_dir);
+   snprintf(tmp, sizeof tmp, "%s.tmp", dst);
+   FILE *f = fopen(tmp, "w");
+   if (!f) { perror(tmp); return 1; }
+   fprintf(f, "# Auto-captured host eDP link & PWM config (%ux%u pitch=%u)\n", w, h, pitch);
+   fprintf(f, "w %x\nh %x\npitch %x\nlanes %x\nsym_10khz %x\nbw_byte %x\nrate_idx %x\n",
+           w, h, pitch, lanes, sym_10khz, (unsigned)bw_byte, rate_idx >= 0 ? (unsigned)rate_idx : 0xffu);
+   fprintf(f, "pwm_ref1 %x\npwm_ref2 %x\npwm_period %x\n", rd(0x63d8u), rd(0x63ddu), rd(0x63dbu));
+   if (atomic_write_finish(f, tmp, dst)) return 1;
+
+   /* 2. Write plans/plan_edp_pre_host.txt */
+   char pdir[512];
+   snprintf(pdir, sizeof pdir, "%s/plans", disp_dir);
+   mkdir(pdir, 0755);
+   snprintf(dst, sizeof dst, "%s/plans/plan_edp_pre_host.txt", disp_dir);
+   snprintf(tmp, sizeof tmp, "%s.tmp", dst);
+   f = fopen(tmp, "w");
+   if (!f) { perror(tmp); return 1; }
+   const uint32_t vt_live = rd(0x4fefu);
+   const uint32_t vtg_live = rd(0x39edu);
+   const uint32_t otg_base = otg0 & ~0x00010001u;
+   fprintf(f, "# Auto-captured host eDP Pipe 0 pre-train plan (%ux%u, %u lanes @ %u0 kHz)\n", w, h, lanes, sym_10khz);
+   fprintf(f, "w 124 %x DENTIST_DISPCLK_CNTL\n", rd(0x124u));
+   fprintf(f, "w 176 %x DPPCLK_DTO_CTRL\n", rd(0x176u));
+   fprintf(f, "w 55d8 0 DP0_DP_DPHY_TRAINING_PATTERN_SEL\n");
+   fprintf(f, "w 55c8 0 DP0_DP_LINK_CNTL\n");
+   fprintf(f, "w 55cf %x DP0_DP_DPHY_INTERNAL_CTRL\n", rd(0x55cfu));
+   fprintf(f, "w 159 %x DPPCLK0_DTO_PARAM\n", rd(0x159u));
+   fprintf(f, "w 4f8f %x ODM0_OPTC_INPUT_CLOCK_CONTROL\n", rd(0x4f8fu));
+   fprintf(f, "w 5045 %x OTG0_OTG_CLOCK_CONTROL\n", rd(0x5045u));
+   fprintf(f, "w 141 %x DP_DTO0_PHASE\n", rd(0x141u));
+   fprintf(f, "w 142 %x DP_DTO0_MODULO\n", rd(0x142u));
+   fprintf(f, "w 140 %x OTG0_PIXEL_RATE_CNTL\n", rd(0x140u));
+   fprintf(f, "w 4fea %x OTG0_OTG_H_TOTAL\n", rd(0x4feau));
+   fprintf(f, "w 4fec %x OTG0_OTG_H_SYNC_A\n", rd(0x4fecu));
+   fprintf(f, "w 4feb %x OTG0_OTG_H_BLANK_START_END\n", rd(0x4febu));
+   fprintf(f, "w 4fed %x OTG0_OTG_H_SYNC_A_CNTL\n", rd(0x4fedu));
+   fprintf(f, "w 4fef %x OTG0_OTG_V_TOTAL\n", vt_live);
+   fprintf(f, "w 4ff1 %x OTG0_OTG_V_TOTAL_MAX\n", vt_live);
+   fprintf(f, "w 4ff0 %x OTG0_OTG_V_TOTAL_MIN\n", vt_live);
+   fprintf(f, "w 4ff7 %x OTG0_OTG_V_SYNC_A\n", rd(0x4ff7u));
+   fprintf(f, "w 4ff6 %x OTG0_OTG_V_BLANK_START_END\n", rd(0x4ff6u));
+   fprintf(f, "w 4ff8 %x OTG0_OTG_V_SYNC_A_CNTL\n", rd(0x4ff8u));
+   fprintf(f, "w 39ed %x VTG0_CONTROL\n", vtg_live & ~0x80000000u);
+   fprintf(f, "w 5001 %x OTG0_OTG_CONTROL\n", otg_base);
+   fprintf(f, "w 5046 %x OTG0_OTG_VSTARTUP_PARAM\n", rd(0x5046u));
+   fprintf(f, "w 5047 %x OTG0_OTG_VUPDATE_PARAM\n", rd(0x5047u));
+   fprintf(f, "w 5048 %x OTG0_OTG_VREADY_PARAM\n", rd(0x5048u));
+   fprintf(f, "w 39ed %x VTG0_CONTROL\n", vtg_live & ~0x80000000u);
+   fprintf(f, "w 4f8c %x ODM0_OPTC_DATA_FORMAT_CONTROL\n", rd(0x4f8cu));
+   fprintf(f, "w 4fee %x OTG0_OTG_H_TIMING_CNTL\n", rd(0x4feeu));
+   fprintf(f, "w 9580 400f MPC_OUT0_MUX\n");
+   fprintf(f, "w 4d4c %x OPP_PIPE0_OPP_PIPE_CONTROL\n", rd(0x4d4cu));
+   fprintf(f, "w 4d09 %x FMT0_FMT_422_CONTROL\n", rd(0x4d09u));
+   fprintf(f, "w 4d16 %x DPG0_DPG_DIMENSIONS\n", dpg_dim);
+   fprintf(f, "w 4d1a 0 DPG0_DPG_OFFSET_SEGMENT\n");
+   fprintf(f, "w 4d19 0 DPG0_DPG_COLOUR_B_CB\n");
+   fprintf(f, "w 4d18 0 DPG0_DPG_COLOUR_G_Y\n");
+   fprintf(f, "w 4d17 0 DPG0_DPG_COLOUR_R_CR\n");
+   fprintf(f, "w 4d14 30 DPG0_DPG_CONTROL\n");
+   fprintf(f, "w 4d16 %x DPG0_DPG_DIMENSIONS\n", dpg_dim);
+   fprintf(f, "w 4f8b %x ODM0_OPTC_DATA_SOURCE_SELECT\n", rd(0x4f8bu));
+   fprintf(f, "w 39ed %x VTG0_CONTROL\n", vtg_live | 0x80000000u);
+   fprintf(f, "w 5001 %x OTG0_OTG_CONTROL\n", otg_base | 1u);
+   fprintf(f, "w 4ff3 0 OTG0_OTG_V_TOTAL_CONTROL\n");
+   fprintf(f, "w 4ff1 0 OTG0_OTG_V_TOTAL_MAX\n");
+   fprintf(f, "w 4ff0 0 OTG0_OTG_V_TOTAL_MIN\n");
+   fprintf(f, "w 5041 %x OTG0_OTG_STATIC_SCREEN_CONTROL\n", rd(0x5041u));
+   fprintf(f, "w 5026 0 OTG0_OTG_VERTICAL_INTERRUPT2_POSITION\n");
+   fprintf(f, "w 554b %x DIG0_DIG_FE_CNTL\n", rd(0x554bu));
+   fprintf(f, "w 554e %x DIG0_DIG_CLOCK_PATTERN\n", rd(0x554eu));
+   fprintf(f, "w 5571 %x DIG0_DIG_BE_CNTL\n", rd(0x5571u));
+   fprintf(f, "w 5572 %x DIG0_DIG_BE_EN_CNTL\n", rd(0x5572u));
+   fprintf(f, "w 5001 %x OTG0_OTG_CONTROL\n", otg0);
+   fprintf(f, "w 554b %x DIG0_DIG_FE_CNTL\n", rd(0x554bu));
+   fprintf(f, "w 55c9 %x DP0_DP_PIXEL_FORMAT\n", rd(0x55c9u));
+   fprintf(f, "w 55ca %x DP0_DP_MSA_COLORIMETRY\n", rd(0x55cau));
+   fprintf(f, "w 55ce %x DP0_DP_MSA_MISC\n", rd(0x55ceu));
+   fprintf(f, "w 560c %x DP0_DP_MSA_TIMING_PARAM1\n", rd(0x560cu));
+   fprintf(f, "w 560d %x DP0_DP_MSA_TIMING_PARAM2\n", rd(0x560du));
+   fprintf(f, "w 560e %x DP0_DP_MSA_TIMING_PARAM3\n", rd(0x560eu));
+   fprintf(f, "w 560f %x DP0_DP_MSA_TIMING_PARAM4\n", rd(0x560fu));
+   fprintf(f, "w 55f0 %x DP0_DP_SEC_FRAMING4\n", rd(0x55f0u));
+   fprintf(f, "w 552d 0 VPG0_VPG_MEM_PWR\n");
+   fprintf(f, "w 55eb 0 DP0_DP_SEC_CNTL\n");
+   fprintf(f, "w 5571 %x DIG0_DIG_BE_CNTL\n", rd(0x5571u));
+   fprintf(f, "w 5551 1c DIG0_DIG_FIFO_CTRL0\n");
+   fprintf(f, "w 5551 1e DIG0_DIG_FIFO_CTRL0\n");
+   fprintf(f, "w 5551 1c DIG0_DIG_FIFO_CTRL0\n");
+   fprintf(f, "w 5551 1d DIG0_DIG_FIFO_CTRL0\n");
+   fprintf(f, "w 55cb %x DP0_DP_CONFIG\n", lanes - 1u);
+   fprintf(f, "w 55de %x DP0_DP_DPHY_SCRAM_CNTL\n", rd(0x55deu));
+   if (atomic_write_finish(f, tmp, dst)) return 1;
+
+   /* 3. Write plans/plan_edp_post_host.txt */
+   snprintf(dst, sizeof dst, "%s/plans/plan_edp_post_host.txt", disp_dir);
+   snprintf(tmp, sizeof tmp, "%s.tmp", dst);
+   f = fopen(tmp, "w");
+   if (!f) { perror(tmp); return 1; }
+   const uint32_t pixfmt = rd(0x55c9u);
+   const uint32_t vid_n = rd(0x55d1u);
+   const uint32_t vid_m = rd(0x55d2u);
+   fprintf(f, "# Auto-captured host eDP Pipe 0 post-train stream enable (%ux%u)\n", w, h);
+   fprintf(f, "w 5571 %x DIG0_DIG_BE_CNTL\n", rd(0x5571u));
+   fprintf(f, "w 5572 %x DIG0_DIG_BE_EN_CNTL\n", rd(0x5572u));
+   fprintf(f, "w 5551 1d DIG0_DIG_FIFO_CTRL0\n");
+   fprintf(f, "w 5551 1f DIG0_DIG_FIFO_CTRL0\n");
+   fprintf(f, "w 5551 10001d DIG0_DIG_FIFO_CTRL0\n");
+   fprintf(f, "w 5551 1d DIG0_DIG_FIFO_CTRL0\n");
+   fprintf(f, "w 55eb 0 DP0_DP_SEC_CNTL\n");
+   fprintf(f, "w 55c9 %x DP0_DP_PIXEL_FORMAT\n", pixfmt);
+   fprintf(f, "w 55d0 0 DP0_DP_VID_TIMING\n");
+   fprintf(f, "w 55d1 %x DP0_DP_VID_N\n", vid_n ? vid_n : 0x8000u);
+   fprintf(f, "w 55d2 %x DP0_DP_VID_M\n", vid_m);
+   fprintf(f, "w 55d0 100 DP0_DP_VID_TIMING\n");
+   fprintf(f, "w 55c9 %x DP0_DP_PIXEL_FORMAT\n", pixfmt);
+   fprintf(f, "w 55cc %x DP0_DP_VID_STREAM_CNTL\n", vid0 & ~1u);
+   fprintf(f, "w 55cd 3f000001 DP0_DP_STEER_FIFO\n");
+   fprintf(f, "w 55cd 3f000000 DP0_DP_STEER_FIFO\n");
+   fprintf(f, "w 55cc %x DP0_DP_VID_STREAM_CNTL\n", vid0 | 1u);
+   fprintf(f, "w 5551 1d DIG0_DIG_FIFO_CTRL0\n");
+   fprintf(f, "w 5551 1f DIG0_DIG_FIFO_CTRL0\n");
+   fprintf(f, "w 5551 10001d DIG0_DIG_FIFO_CTRL0\n");
+   fprintf(f, "w 5551 1d DIG0_DIG_FIFO_CTRL0\n");
+   if (atomic_write_finish(f, tmp, dst)) return 1;
+
+   /* 4. Write plans/plan_edp_plane_host.txt */
+   snprintf(dst, sizeof dst, "%s/plans/plan_edp_plane_host.txt", disp_dir);
+   snprintf(tmp, sizeof tmp, "%s.tmp", dst);
+   f = fopen(tmp, "w");
+   if (!f) { perror(tmp); return 1; }
+   fprintf(f, "# Auto-captured host eDP Pipe 0 plane setup (%ux%u pitch=%u, physical VRAM VMID=0)\n", w, h, pitch);
+   fprintf(f, "w 159 %x DPPCLK0_DTO_PARAM\ns 2\n", rd(0x159u));
+   fprintf(f, "w 5051 0 OTG0_OTG_GLOBAL_CONTROL2\n");
+   fprintf(f, "w 504a 1 OTG0_OTG_MASTER_UPDATE_LOCK\n");
+   fprintf(f, "w 4d16 %x DPG0_DPG_DIMENSIONS\n", dpg_dim);
+   fprintf(f, "w 4d1a 0 DPG0_DPG_OFFSET_SEGMENT\n");
+   fprintf(f, "w 4d14 31 DPG0_DPG_CONTROL\n");
+   fprintf(f, "w 4d17 0 DPG0_DPG_COLOUR_R_CR\n");
+   fprintf(f, "w 4d18 0 DPG0_DPG_COLOUR_G_Y\n");
+   fprintf(f, "w 4d19 0 DPG0_DPG_COLOUR_B_CB\n");
+   fprintf(f, "w 4d15 0 DPG0_DPG_RAMP_CONTROL\n");
+   fprintf(f, "w 5046 %x OTG0_OTG_VSTARTUP_PARAM\n", rd(0x5046u));
+   fprintf(f, "w 5047 %x OTG0_OTG_VUPDATE_PARAM\n", rd(0x5047u));
+   fprintf(f, "w 5048 %x OTG0_OTG_VREADY_PARAM\ns 5\n", rd(0x5048u));
+   fprintf(f, "w 39ed %x VTG0_CONTROL\n", vtg_live | 0x80000000u);
+   fprintf(f, "w 4f8b %x ODM0_OPTC_DATA_SOURCE_SELECT\n", rd(0x4f8bu));
+   fprintf(f, "w 4fee %x OTG0_OTG_H_TIMING_CNTL\n", rd(0x4feeu));
+   fprintf(f, "w 4f90 %x ODM0_OPTC_MEMORY_CONFIG\n", rd(0x4f90u));
+   fprintf(f, "w 3ab4 %x HUBP0_HUBP_CLK_CNTL\n", rd(0x3ab4u));
+   fprintf(f, "w 3ab7 %x HUBP0_HUBPREQ_DEBUG\n", rd(0x3ab7u));
+   fprintf(f, "w 3ab3 f1003 HUBP0_DCHUBP_CNTL\n");
+   fprintf(f, "w 4d4c %x OPP_PIPE0_OPP_PIPE_CONTROL\n", rd(0x4d4cu));
+   fprintf(f, "w 3af5 %x HUBPREQ0_DCN_VM_SYSTEM_APERTURE_LOW_ADDR\n", rd(0x3af5u));
+   fprintf(f, "w 3af6 %x HUBPREQ0_DCN_VM_SYSTEM_APERTURE_HIGH_ADDR\n", rd(0x3af6u));
+   fprintf(f, "w 3b03 0 HUBPREQ0_DCN_VM_MX_L1_TLB_CNTL\n");
+   fprintf(f, "w 397b %x DCHUBBUB_DET0_CTRL\n", det0 & 0xffu);
+   static const uint32_t kPlaneCopyRegs[] = {
+      0x4185u, 0x0159u, 0x3ab6u, 0x3b2cu, 0x3b2du, 0x3ae9u, 0x3ab1u, 0x3ab2u,
+      0x3b04u, 0x3b05u, 0x3b06u, 0x3b07u, 0x3b1du, 0x3b0bu, 0x3b12u, 0x3b13u,
+      0x3b16u, 0x3b17u, 0x3b1bu, 0x3b0cu, 0x3b14u, 0x3b15u, 0x3b18u, 0x3b19u,
+      0x3aeau, 0x3aecu, 0x3aeeu, 0x3af0u, 0x3b10u, 0x3af4u, 0x3b38u, 0x3b40u,
+      0x3b08u, 0x3b09u, 0x3b0au, 0x3b0fu, 0x3b0du, 0x3b0eu, 0x3b11u, 0x3b1au,
+      0x3aedu, 0x3aefu, 0x3af1u, 0x3af3u, 0x3aebu, 0x4190u, 0x418fu, 0x419eu,
+      0x41aeu, 0x41e1u, 0x9001u, 0x9003u, 0x9000u, 0x9002u, 0x9005u, 0x9580u,
+      0x9006u, 0x9007u, 0x9008u, 0x9009u, 0x900au, 0x900bu,
+   };
+   for (size_t i = 0; i < sizeof(kPlaneCopyRegs) / sizeof(kPlaneCopyRegs[0]); i++)
+      fprintf(f, "w %x %x REG_%04x\n", kPlaneCopyRegs[i], rd(kPlaneCopyRegs[i]), kPlaneCopyRegs[i]);
+   fprintf(f, "w 41d7 0 DSCL0_DSCL_MEM_PWR_CTRL\n");
+   fprintf(f, "w 41cc 0 DSCL0_DSCL_AUTOCAL\n");
+   fprintf(f, "w 41bd 0 DSCL0_DSCL_CONTROL\n");
+   fprintf(f, "w 41d1 0 DSCL0_RECOUT_START\n");
+   fprintf(f, "w 41d2 %x DSCL0_RECOUT_SIZE\n", vp_dim);
+   fprintf(f, "w 41d3 %x DSCL0_MPC_SIZE\n", vp_dim);
+   fprintf(f, "w 41bb 0 DSCL0_SCL_MODE\n");
+   fprintf(f, "w 41be %x DSCL0_DSCL_2TAP_CONTROL\n", rd(0x41beu));
+   fprintf(f, "w 41c0 1000000 DSCL0_SCL_HORZ_FILTER_SCALE_RATIO\n");
+   fprintf(f, "w 41c1 0 DSCL0_SCL_HORZ_FILTER_INIT\n");
+   fprintf(f, "w 41c4 1000000 DSCL0_SCL_VERT_FILTER_SCALE_RATIO\n");
+   fprintf(f, "w 41c5 0 DSCL0_SCL_VERT_FILTER_INIT\n");
+   fprintf(f, "w 41cf %x DSCL0_OTG_H_BLANK\n", rd(0x4febu));
+   fprintf(f, "w 41d0 %x DSCL0_OTG_V_BLANK\n", rd(0x4ff6u));
+   fprintf(f, "w 41d4 0 DSCL0_LB_DATA_FORMAT\n");
+   fprintf(f, "w 41d5 %x DSCL0_LB_MEMORY_CTRL\n", rd(0x41d5u));
+   fprintf(f, "w 3aaa %x HUBP0_DCSURF_PRI_VIEWPORT_DIMENSION\n", vp_dim);
+   fprintf(f, "w 3aa9 0 HUBP0_DCSURF_PRI_VIEWPORT_START\n");
+   fprintf(f, "w 3aae %x HUBP0_DCSURF_SEC_VIEWPORT_DIMENSION\n", vp_dim);
+   fprintf(f, "w 3aad 0 HUBP0_DCSURF_SEC_VIEWPORT_START\n");
+   fprintf(f, "w 3aac %x HUBP0_DCSURF_PRI_VIEWPORT_DIMENSION_C\n", vp_dim);
+   fprintf(f, "w 3aab 0 HUBP0_DCSURF_PRI_VIEWPORT_START_C\n");
+   fprintf(f, "w 3ab0 %x HUBP0_DCSURF_SEC_VIEWPORT_DIMENSION_C\n", vp_dim);
+   fprintf(f, "w 3aaf 0 HUBP0_DCSURF_SEC_VIEWPORT_START_C\n");
+   fprintf(f, "w 41ee 0 CM0_CM_GAMUT_REMAP_CONTROL\n");
+   fprintf(f, "w 914b 0 MPCC_OGAM0_MPCC_GAMUT_REMAP_MODE\n");
+   fprintf(f, "w 900c 110 MPCC0_MPCC_MEM_PWR_CTRL\n");
+   fprintf(f, "w 95a1 0 MPC_OUT0_CSC_MODE\n");
+   fprintf(f, "w 3ada 0 HUBPREQ0_DCSURF_SURFACE_CONTROL\n");
+   fprintf(f, "w 3aa6 0 HUBP0_DCSURF_ADDR_CONFIG\n");
+   fprintf(f, "w 3aa7 %x HUBP0_DCSURF_TILING_CONFIG\n", rd(0x3aa7u));
+   fprintf(f, "w 3ac7 %x HUBPREQ0_DCSURF_SURFACE_PITCH\n", pitch - 1u);
+   fprintf(f, "w 3aa5 8 HUBP0_DCSURF_SURFACE_CONFIG\n");
+   fprintf(f, "w 3adb 4100000 HUBPREQ0_DCSURF_FLIP_CONTROL\n");
+   fprintf(f, "w 3ac9 0 HUBPREQ0_VMID_SETTINGS_0\n");
+   fprintf(f, "w 3acb %x HUBPREQ0_DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH\n", fb_mc_hi);
+   fprintf(f, "w 3acf %x HUBPREQ0_DCSURF_SECONDARY_SURFACE_ADDRESS_HIGH\n", fb_mc_hi);
+   fprintf(f, "w 3aca 0 HUBPREQ0_DCSURF_PRIMARY_SURFACE_ADDRESS\n");
+   fprintf(f, "w 3ab3 f1002 HUBP0_DCHUBP_CNTL\n");
+   fprintf(f, "w 4291 1f000 CM0_CM_HDR_MULT_COEF\n");
+   fprintf(f, "w 41ad 0 CNVC_CFG0_PRE_DEGAM\n");
+   fprintf(f, "w 41e0 1 CM0_CM_CONTROL\n");
+   fprintf(f, "w 41fd 0 CM0_CM_GAMCOR_CONTROL\n");
+   fprintf(f, "w 4247 0 CM0_CM_BLNDGAM_CONTROL\n");
+   fprintf(f, "w 4297 0 CM0_CM_SHAPER_CONTROL\n");
+   fprintf(f, "w 42d0 0 CM0_CM_3DLUT_MODE\n");
+   fprintf(f, "w 9100 0 MPCC_OGAM0_MPCC_OGAM_CONTROL\n");
+   fprintf(f, "w 4cff %x FMT0_FMT_DYNAMIC_EXP_CNTL\n", rd(0x4cffu));
+   fprintf(f, "w 4d01 %x FMT0_FMT_BIT_DEPTH_CONTROL\n", rd(0x4d01u));
+   fprintf(f, "w 4d00 %x FMT0_FMT_CONTROL\n", rd(0x4d00u));
+   fprintf(f, "w 4d02 %x FMT0_FMT_DITHER_RAND_R_SEED\n", rd(0x4d02u));
+   fprintf(f, "w 4d03 %x FMT0_FMT_DITHER_RAND_G_SEED\n", rd(0x4d03u));
+   fprintf(f, "w 4d04 %x FMT0_FMT_DITHER_RAND_B_SEED\n", rd(0x4d04u));
+   fprintf(f, "w 4d05 %x FMT0_FMT_CLAMP_CNTL\n", rd(0x4d05u));
+   fprintf(f, "w 504a 0 OTG0_OTG_MASTER_UPDATE_LOCK\n");
+   if (atomic_write_finish(f, tmp, dst)) return 1;
+
+   say("edpcapture: captured host eDP plans in %s (%ux%u pitch=%u, %u lanes @ %u0 kHz, pwm_period=0x%08x)",
+       disp_dir, w, h, pitch, lanes, sym_10khz, rd(0x63dbu));
+   return 0;
+}
+
 static int edp_warmup(void) {
    // Cold-calibrate UNIPHY_A PHY PLL from VDD=0 (40-poll AtomBIOS init) so SYMCLKA is alive BEFORE DCCG + OTG0/DIG0 latch!
+   EdpHostLinkCfg cfg;
+   load_edp_host_link_cfg(NULL, &cfg);
    edp_tx_cmd(0, 0, 0, 0);
    usleep(10000);
-   wr(0x55cbu, 3u, "DP0_DP_CONFIG=4lanes");
+   wr(0x55cbu, cfg.lanes - 1u, "DP0_DP_CONFIG");
    wr(0x55deu, 0x0101ff10u, "DP0_DP_DPHY_SCRAM_CNTL");
-   edp_tx_cmd(1, 0, 4u, 54000u);
+   edp_tx_cmd(1, 0, cfg.lanes, cfg.sym_10khz);
    usleep(10000);
-   say("edpwarmup: UNIPHY_A cold calibration complete (SYMCLKA=0x%08x XBAR=0x%08x)", rd(0x00160u), rd(0x05d2eu));
+   say("edpwarmup: UNIPHY_A cold calibration complete (%u lanes @ %u0 kHz, SYMCLKA=0x%08x XBAR=0x%08x)",
+       cfg.lanes, cfg.sym_10khz, rd(0x00160u), rd(0x05d2eu));
    return 0;
 }
 
@@ -1499,18 +1872,33 @@ static int edp_train(void) {
       usleep(5000);
    }
    if (ok_caps) { say("edp: failed to read DPCD 0x000..0x01f"); return 1; }
-   const int lanes = 4;
+   EdpHostLinkCfg hcfg;
+   load_edp_host_link_cfg(NULL, &hcfg);
+   int max_lanes = caps[2] & 0x1f;
+   int lanes = (int)hcfg.lanes;
+   if (lanes != 1 && lanes != 2 && lanes != 4) lanes = (max_lanes >= 4) ? 4 : ((max_lanes >= 2) ? 2 : 1);
+   if (max_lanes > 0 && lanes > max_lanes) lanes = (max_lanes >= 2) ? 2 : 1;
    const int assr = caps[0x0d] & 1;
    const int tps3 = (caps[2] >> 6) & 1;
-   // Check eDP 1.4 SUPPORTED_LINK_RATES (0x010..0x01f, 200 Hz units; 27000 = 0x6978 = 5.40 Gbps)
+   // Prefer host-captured rate (or eDP 1.4 SUPPORTED_LINK_RATES matching sym_10khz)
    int rate_idx = -1;
-   unsigned sym_10khz = 54000;
-   for (int idx = 0; idx < 8; idx++) {
-      uint16_t val = (uint16_t)caps[16 + idx * 2] | ((uint16_t)caps[16 + idx * 2 + 1] << 8);
-      if (val == 27000) rate_idx = idx;
+   unsigned sym_10khz = hcfg.sym_10khz;
+   uint8_t bw_byte = hcfg.bw_byte;
+   if (hcfg.rate_idx >= 0 && hcfg.rate_idx < 8) {
+      uint16_t val = (uint16_t)caps[16 + hcfg.rate_idx * 2] | ((uint16_t)caps[16 + hcfg.rate_idx * 2 + 1] << 8);
+      if (val > 0u) {
+         rate_idx = hcfg.rate_idx;
+         sym_10khz = (unsigned)val * 2u;
+      }
+   } else {
+      const uint16_t want200 = (uint16_t)(sym_10khz / 2u);
+      for (int idx = 0; idx < 8; idx++) {
+         uint16_t val = (uint16_t)caps[16 + idx * 2] | ((uint16_t)caps[16 + idx * 2 + 1] << 8);
+         if (val == want200) { rate_idx = idx; break; }
+      }
    }
-   say("edp DPCD rev %x.%x, lanes=%d, assr=%d, tps3=%d, rate_idx=%d (sym=%u)",
-       caps[0] >> 4, caps[0] & 15, lanes, assr, tps3, rate_idx, sym_10khz);
+   say("edp DPCD rev %x.%x, lanes=%d, assr=%d, tps3=%d, rate_idx=%d (sym=%u, bw=0x%02x)",
+       caps[0] >> 4, caps[0] & 15, lanes, assr, tps3, rate_idx, sym_10khz, bw_byte);
 
    edp_tx_cmd(0, 0, 0, 0);
    usleep(15000);
@@ -1527,12 +1915,12 @@ static int edp_train(void) {
    if (assr) dpcd0_wr1(0x10a, 1); // EDP_CONFIGURATION_SET: ASSR enable!
    dpcd0_wr1(0x108, 1);
    dpcd0_wr1(0x107, 0x10);
-   dpcd0_wr1(0x101, 0x84);        // ENHANCED_FRAME_EN | 4 lanes
+   dpcd0_wr1(0x101, (uint8_t)(0x80u | (unsigned)lanes)); // ENHANCED_FRAME_EN | lanes
    if (rate_idx >= 0) {
       dpcd0_wr1(0x100, 0x00);     // eDP 1.4 intermediate rate mode
       dpcd0_wr1(0x115, (uint8_t)rate_idx);
    } else {
-      dpcd0_wr1(0x100, 0x14);     // HBR2 5.4 Gbps fallback
+      dpcd0_wr1(0x100, bw_byte ? bw_byte : 0x14u); // DP 1.2/1.4 standard rate fallback
    }
 
    int vs = 0, pe = 0, pass = 0;
@@ -1546,11 +1934,14 @@ static int edp_train(void) {
       const uint8_t ls = (uint8_t)(vs | (vs == 3 ? 4 : 0) | pe << 3 | (pe == 3 ? 0x20 : 0));
       for (int l = 0; l < lanes; l++) edp_tx_cmd(11, (unsigned)(vs | pe << 3), (unsigned)lanes, sym_10khz);
       uint8_t t[5] = { 0x21, ls, ls, ls, ls };
-      if (dpcd0_wr(0x102, t, 5)) return 1;
+      if (dpcd0_wr(0x102, t, 1 + lanes)) return 1;
       usleep(1000);
       if (dpcd0_rd(0x202, st, 6)) return 1;
       say("  eDP CR VS %d PE %d: status %02x %02x %02x, adjust %02x %02x", vs, pe, st[0], st[1], st[2], st[4], st[5]);
-      if ((st[0] & 0x11) == 0x11 && (st[1] & 0x11) == 0x11) { pass = 1; break; }
+      const int cr_ok = (lanes == 4) ? ((st[0] & 0x11) == 0x11 && (st[1] & 0x11) == 0x11)
+                      : (lanes == 2) ? ((st[0] & 0x11) == 0x11)
+                                     : ((st[0] & 0x01) == 0x01);
+      if (cr_ok) { pass = 1; break; }
       int nvs = 0, npe = 0;
       for (int l = 0; l < lanes; l++) {
          const int a = (st[4 + l / 2] >> (l % 2 * 4)) & 15;
@@ -1574,12 +1965,18 @@ static int edp_train(void) {
          const uint8_t ls = (uint8_t)(vs | (vs == 3 ? 4 : 0) | pe << 3 | (pe == 3 ? 0x20 : 0));
          for (int l = 0; l < lanes; l++) edp_tx_cmd(11, (unsigned)(vs | pe << 3), (unsigned)lanes, sym_10khz);
          uint8_t t[5] = { (uint8_t)(tps3 ? 0x23 : 0x22), ls, ls, ls, ls };
-         if (dpcd0_wr(0x102, t, 5)) return 1;
+         if (dpcd0_wr(0x102, t, 1 + lanes)) return 1;
          usleep(rd_us);
          if (dpcd0_rd(0x202, st, 6)) return 1;
          say("  eDP EQ VS %d PE %d: status %02x %02x %02x, adjust %02x %02x", vs, pe, st[0], st[1], st[2], st[4], st[5]);
-         if (st[0] == 0x77 && st[1] == 0x77 && (st[2] & 1)) { pass = 1; break; }
-         if ((st[0] & 0x11) != 0x11 || (st[1] & 0x11) != 0x11) break;
+         const int eq_ok = (lanes == 4) ? (st[0] == 0x77 && st[1] == 0x77 && (st[2] & 1))
+                         : (lanes == 2) ? (st[0] == 0x77 && (st[2] & 1))
+                                        : ((st[0] & 0x07) == 0x07 && (st[2] & 1));
+         const int cr_still = (lanes == 4) ? ((st[0] & 0x11) == 0x11 && (st[1] & 0x11) == 0x11)
+                            : (lanes == 2) ? ((st[0] & 0x11) == 0x11)
+                                           : ((st[0] & 0x01) == 0x01);
+         if (eq_ok) { pass = 1; break; }
+         if (!cr_still) break;
          int nvs = 0, npe = 0;
          for (int l = 0; l < lanes; l++) {
             const int a = (st[4 + l / 2] >> (l % 2 * 4)) & 15;
@@ -1599,7 +1996,7 @@ static int edp_train(void) {
       wr(0x55d7, 0, "DP0_DP_DPHY_CNTL");
       wr(0x55dd, 0x7fffff00u, "DP0_DP_DPHY_PRBS_CNTL");
       dpcd0_rd(0x200, st, 6);
-      say("eDP LINK UP: 4 lanes @ 5.40 Gbps (ASSR=%d), sink %02x %02x %02x %02x", assr, st[0], st[1], st[2], st[3]);
+      say("eDP LINK UP: %d lanes @ %u0 kHz (ASSR=%d), sink %02x %02x %02x %02x", lanes, sym_10khz, assr, st[0], st[1], st[2], st[3]);
       return 0;
    }
    say("eDP link training FAILED");
@@ -1608,17 +2005,19 @@ static int edp_train(void) {
 
 static int edp_pwm_init(uint32_t duty) {
    if (!duty) duty = 0xc0008ca0u;
+   EdpHostLinkCfg cfg;
+   load_edp_host_link_cfg(NULL, &cfg);
    // Restore Golden PWRSEQ0 ref dividers and program BL0/BL1 PWM while keeping BLON=0
    // so NinpiaAMDFramebuffer::setHardwareBrightness() never turns BLON=1 on with PWM disabled (100% flash).
-   wr(0x63d8, 0x00030f9fu, "PWRSEQ0_REF_DIV1");
-   wr(0x63dd, 0x00001802u, "PWRSEQ0_REF_DIV2");
+   wr(0x63d8, cfg.pwm_ref1, "PWRSEQ0_REF_DIV1");
+   wr(0x63dd, cfg.pwm_ref2, "PWRSEQ0_REF_DIV2");
    wr(0x63dc, 0x80000001u, "BL0_PWM_LOCK=1");
-   wr(0x63db, 0x000c0fa0u, "BL0_PWM_PERIOD");
+   wr(0x63db, cfg.pwm_period, "BL0_PWM_PERIOD");
    wr(0x63d9, duty,        "BL0_PWM_CNTL");
    wr(0x63dc, 0x80000000u, "BL0_PWM_LOCK=0");
    wr(0x6440, 0x00030000u, "PANEL_PWRSEQ1_CNTL");
    wr(0x6448, 0x80000001u, "BL1_PWM_LOCK=1");
-   wr(0x6447, 0x000c0fa0u, "BL1_PWM_PERIOD");
+   wr(0x6447, cfg.pwm_period, "BL1_PWM_PERIOD");
    wr(0x6445, duty,        "BL1_PWM_CNTL");
    wr(0x6448, 0x80000000u, "BL1_PWM_LOCK=0");
    usleep(15000);
@@ -1627,9 +2026,11 @@ static int edp_pwm_init(uint32_t duty) {
 
 static int edp_bl_on(uint32_t duty) {
    if (!duty) duty = 0xc0008ca0u;
+   EdpHostLinkCfg cfg;
+   load_edp_host_link_cfg(NULL, &cfg);
    const uint32_t per = rd(0x63db);
    const uint32_t cur = rd(0x63d9);
-   if (per != 0x000c0fa0u || !(cur & 0x80000000u) || (cur & 0xFFFFu) < 0x0100u) {
+   if (per != cfg.pwm_period || !(cur & 0x80000000u) || (cur & 0xFFFFu) < 0x0100u) {
       edp_pwm_init(duty);
    }
    if (rd(0x04d14u) & 1u) {
@@ -1687,6 +2088,7 @@ int main(int argc, char **argv) {
    if (!strcmp(argv[1], "edpclks")) return edp_clks();
    if (!strcmp(argv[1], "hdmipclk") && argc >= 3) return hdmi_pclk((uint32_t)strtoul(argv[2], NULL, 0));
    if (!strcmp(argv[1], "edpsave") && argc >= 3) return edp_save(argv[2]);
+   if (!strcmp(argv[1], "edpcapture")) return edp_capture_plans(argc > 2 ? argv[2] : "/Users/Shared/ninpia/display");
    if (!strcmp(argv[1], "edpglobals")) return edp_globals(argc > 2 ? argv[2] : "/Users/Shared/ninpia/display/edp_globals.txt");
    if (!strcmp(argv[1], "edpdccg")) return edp_dccg(argc > 2 ? argv[2] : "/Users/Shared/ninpia/display/edp_globals.txt");
    if (!strcmp(argv[1], "edppostplane")) return edp_postplane(argc > 2 ? argv[2] : "/Users/Shared/ninpia/display/edp_globals.txt");

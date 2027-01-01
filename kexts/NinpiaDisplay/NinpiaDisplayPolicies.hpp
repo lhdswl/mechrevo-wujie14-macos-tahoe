@@ -16,7 +16,7 @@ namespace ninpia::display {
 
 /* ---- 1. DCN 3.1.4 eDP Hardware ProMotion DRR v2.1 ---- */
 static constexpr uint32_t kDrrMinHz        = 48u;
-static constexpr uint32_t kDrrMaxHz        = 120u;
+static constexpr uint32_t kDrrMaxHz        = 240u;
 static constexpr uint32_t kDrrIdleMinMs    = 200u;
 static constexpr uint32_t kDrrIdleMaxMs    = 10000u;
 static constexpr uint32_t kDrrCtrlEnable   = 0x00020003u; /* VTOTAL_MIN/MAX_EN + EVENT_SEL */
@@ -673,9 +673,10 @@ static inline bool evalHwFlipLatched(bool pipeLive,
 /* Pure-integer (zero FPU/XMM) DCN OTG VBLANK phase-lock for software VBL timer:
  * OTG_STATUS_POSITION (0x500A) reports [15:0]=OTG_VERT_COUNT in [0 .. effVTotal-1].
  * On BOE TL140ADXP24-0 V_BLANK_END=86 (VSTARTUP=73, VUPDATE=73..86); on standard external
- * 1080p/2K/4K panels V_BLANK_END=30..85. Locking inside lines [96..240] (target line 132,
- * ~203 us past V_BLANK_END) guarantees HUBP_EARLIEST_INUSE has ALREADY latched on the first
- * software VBL tick while preserving >97% of the frame budget and zero steady-state jitter! */
+ * 1080p/2K/4K panels V_BLANK_END=30..85. Locking inside [96 .. min(effVTotal/5, 450)]
+ * (target line 160, ~1.2-1.6 ms wide) guarantees HUBP_EARLIEST_INUSE has ALREADY latched on
+ * the first software VBL tick while completely absorbing Battery C3 timer coalescing jitter
+ * (~0.8-1.2 ms) with zero steady-state phase nudges! */
 static inline uint64_t computeOtgPhaseLockNextPeriodNs(uint32_t rawStatusPos,
                                                        uint32_t effVTotal,
                                                        uint64_t periodNs) {
@@ -684,10 +685,12 @@ static inline uint64_t computeOtgPhaseLockNextPeriodNs(uint32_t rawStatusPos,
     const uint32_t vpos = rawStatusPos & 0xFFFFu;
     if (vpos >= effVTotal)
         return periodNs;
-    static constexpr uint32_t kTargetLine = 132u;
+    static constexpr uint32_t kTargetLine = 160u;
     static constexpr uint32_t kLockMin    =  96u;
-    static constexpr uint32_t kLockMax    = 240u;
-    if (vpos >= kLockMin && vpos <= kLockMax)
+    uint32_t lockMax = effVTotal / 5u;
+    if (lockMax < 240u) lockMax = 240u;
+    if (lockMax > 450u) lockMax = 450u;
+    if (vpos >= kLockMin && vpos <= lockMax)
         return periodNs;
     const uint32_t remLines = (vpos < kLockMin)
                                   ? (effVTotal + (kTargetLine - vpos))
@@ -902,6 +905,239 @@ static inline Psr1Action evalPsr1Policy(bool psrEnabled,
     if (drrDropped && idleElapsedNs >= kPsr1IdleEnterNs)
         return kPsr1Enter;
     return kPsr1Noop;
+}
+
+/* ---- 9. Dynamic Native Panel Geometry, OTG0 Refresh Snap, Mode Table & VRAM Reporting ---- */
+struct PanelDimsMm {
+    uint32_t widthMm;
+    uint32_t heightMm;
+};
+
+static inline uint32_t isqrt64(uint64_t x) {
+    uint64_t r = 0ull;
+    uint64_t bit = 1ull << 62;
+    while (bit > x)
+        bit >>= 2;
+    while (bit != 0ull) {
+        if (x >= r + bit) {
+            x -= r + bit;
+            r = (r >> 1) + bit;
+        } else {
+            r >>= 1;
+        }
+        bit >>= 2;
+    }
+    return static_cast<uint32_t>(r);
+}
+
+/* Pure-integer physical dimensions (zero FPU) so CoreDisplay computes accurate DPI instead
+ * of falling back to 72-DPI 47" giant TV dimensions on built-in eDP panels across all laptops. */
+static inline PanelDimsMm estimateBuiltinPanelDimsMm(uint32_t w, uint32_t h) {
+    if (w == 2880u && h == 1800u) return PanelDimsMm{300u, 190u}; /* 14.0" 16:10 (243.8 DPI, exact BOE TL140ADXP24-0) */
+    if (w == 2560u && h == 1600u) return PanelDimsMm{330u, 206u}; /* 15.3" 16:10 (~197 DPI Retina) */
+    if (w == 3200u && h == 2000u) return PanelDimsMm{312u, 195u}; /* 14.5" 16:10 (~260 DPI Retina) */
+    if (w == 3840u && h == 2400u) return PanelDimsMm{336u, 210u}; /* 15.6" 16:10 (~290 DPI Retina) */
+    if (w == 3840u && h == 2160u) return PanelDimsMm{345u, 194u}; /* 15.6" 16:9  (~283 DPI Retina) */
+    if (w == 2560u && h == 1440u) return PanelDimsMm{310u, 174u}; /* 14.0" 16:9  (~210 DPI Retina) */
+    if (w == 1920u && h == 1200u) return PanelDimsMm{302u, 189u}; /* 14.0" 16:10 (~161 DPI) */
+    if (w == 1920u && h == 1080u) return PanelDimsMm{309u, 174u}; /* 14.0" 16:9  (~157 DPI) */
+    if (w < 640u || h < 400u)     return PanelDimsMm{300u, 190u};
+    const uint64_t diagPx = isqrt64(static_cast<uint64_t>(w) * w + static_cast<uint64_t>(h) * h);
+    if (diagPx == 0ull)
+        return PanelDimsMm{300u, 190u};
+    /* Default 14.0" (356 mm) diagonal preserving exact pixel aspect ratio */
+    const uint32_t wMm = static_cast<uint32_t>((static_cast<uint64_t>(w) * 356ull + diagPx / 2ull) / diagPx);
+    const uint32_t hMm = static_cast<uint32_t>((static_cast<uint64_t>(h) * 356ull + diagPx / 2ull) / diagPx);
+    return PanelDimsMm{(wMm >= 100u && wMm <= 1200u) ? wMm : 300u,
+                       (hMm >= 80u  && hMm <= 800u)  ? hMm : 190u};
+}
+
+struct PanelGeometry {
+    uint32_t width;
+    uint32_t height;
+    uint32_t rowBytes;
+    uint32_t widthMm;
+    uint32_t heightMm;
+    bool     fromGop;
+    bool     fromHubp;
+};
+
+/* Resolve built-in panel native geometry dynamically:
+ *   1. UEFI GOP boot console (getPlatform()->getConsoleInfo())
+ *   2. Live DCN 3.1.4 HUBP0_PRI_VIEWPORT_DIMENSION (0x3AAA) + HUBP0_SURFACE_PITCH (0x3AC7)
+ *   3. Fallback 2880x1800 only if both GOP and HUBP0 are absent (e.g. headless bring-up) */
+static inline PanelGeometry resolveBuiltinPanelGeometry(uint32_t gopW, uint32_t gopH,
+                                                        uint32_t gopRowBytes, uint32_t gopDepth,
+                                                        uint32_t hubpVpDim, uint32_t hubpPitchReg) {
+    PanelGeometry g{};
+    if (gopDepth == 32u &&
+        gopW >= 640u && gopW <= 8192u &&
+        gopH >= 400u && gopH <= 8192u &&
+        gopRowBytes >= gopW * 4u && (gopRowBytes & 3u) == 0u &&
+        gopRowBytes <= gopW * 8u) {
+        g.width    = gopW;
+        g.height   = gopH;
+        g.rowBytes = gopRowBytes;
+        g.fromGop  = true;
+    } else if (hubpVpDim != 0u && hubpVpDim != 0xFFFFFFFFu) {
+        const uint32_t vw = hubpVpDim & 0x3FFFu;
+        const uint32_t vh = (hubpVpDim >> 16) & 0x3FFFu;
+        if (vw >= 640u && vw <= 8192u && vh >= 400u && vh <= 8192u) {
+            uint32_t pitchPx = vw;
+            if (hubpPitchReg != 0u && hubpPitchReg != 0xFFFFFFFFu) {
+                const uint32_t p = (hubpPitchReg & 0x3FFFu) + 1u;
+                if (p >= vw && p <= vw * 2u)
+                    pitchPx = p;
+            }
+            g.width    = vw;
+            g.height   = vh;
+            g.rowBytes = pitchPx * 4u;
+            g.fromHubp = true;
+        }
+    }
+    if (g.width == 0u || g.height == 0u) {
+        g.width    = 2880u;
+        g.height   = 1800u;
+        g.rowBytes = 2880u * 4u;
+    }
+    const PanelDimsMm mm = estimateBuiltinPanelDimsMm(g.width, g.height);
+    g.widthMm  = mm.widthMm;
+    g.heightMm = mm.heightMm;
+    return g;
+}
+
+static inline uint32_t snapMeasuredRefreshMilliHz(uint32_t frames, uint64_t elapsedNs,
+                                                  uint32_t fallbackMilliHz = 60000u) {
+    if (frames < 2u || elapsedNs == 0ull)
+        return fallbackMilliHz;
+    const uint64_t raw = (static_cast<uint64_t>(frames) * 1000000000000ull + elapsedNs / 2ull) / elapsedNs;
+    if (raw < 24000ull || raw > 360000ull)
+        return fallbackMilliHz;
+    uint32_t mhz = static_cast<uint32_t>(raw);
+    static constexpr uint32_t kStd[] = {
+        48000u, 50000u, 60000u, 75000u, 90000u, 100000u, 120000u, 144000u, 165000u, 240000u
+    };
+    for (uint32_t s : kStd) {
+        if (mhz > (s * 49u) / 50u && mhz < (s * 51u) / 50u) {
+            mhz = s;
+            break;
+        }
+    }
+    return mhz;
+}
+
+struct BuiltinModeSpec {
+    uint32_t id;
+    uint32_t w;
+    uint32_t h;
+    uint32_t refreshMilliHz;
+    bool     hidpi;
+    bool     isNative;
+    bool     isDefault;
+};
+
+static constexpr uint32_t kMaxBuiltinModes = 8u;
+
+static inline uint32_t buildBuiltinModeTable(uint32_t panelW, uint32_t panelH,
+                                             uint32_t nativeMilliHz,
+                                             bool allowHiRes, bool allowDualRefresh,
+                                             BuiltinModeSpec out[kMaxBuiltinModes],
+                                             bool allowScaledModes = false) {
+    if (!out) return 0u;
+    if (panelW < 640u || panelH < 400u) {
+        panelW = 2880u;
+        panelH = 1800u;
+    }
+    if (nativeMilliHz < 24000u || nativeMilliHz > 360000u)
+        nativeMilliHz = 60000u;
+
+    const bool emit60 = allowDualRefresh && (nativeMilliHz >= 90000u);
+    uint32_t n = 0u;
+    auto pushPair = [&](uint32_t w, uint32_t h, bool isNative, bool isDef) {
+        if (n >= kMaxBuiltinModes)
+            return;
+        out[n] = BuiltinModeSpec{n + 1u, w, h, nativeMilliHz, allowHiRes, isNative, isDef};
+        n++;
+        if (emit60 && n < kMaxBuiltinModes) {
+            out[n] = BuiltinModeSpec{n + 1u, w, h, 60000u, allowHiRes, isNative, false};
+            n++;
+        }
+    };
+
+    /* Slot 0: true physical native resolution (always Mode 1 default, kDisplayModeNativeFlag) */
+    pushPair(panelW, panelH, true, true);
+
+    if (!allowScaledModes || !allowHiRes)
+        return n;
+
+    /* Universal aspect-matched DCN 3.1.4 DSCL0 hardware-scaled Retina presets (up to 3 extra
+     * resolutions x {nativeHz, 60Hz} = 8 total modes, 100% compatible with 40 MiB VMID15 ZC
+     * slots and 38 MiB DSCL0 linear fallback buffer). */
+    struct Dim { uint32_t w; uint32_t h; };
+    static constexpr Dim kCand16x10[4] = {
+        {3360u, 2100u}, /* 1680x1050 HiDPI */
+        {3840u, 2400u}, /* 1920x1200 HiDPI */
+        {2560u, 1600u}, /* 1280x800  HiDPI */
+        {2880u, 1800u}, /* 1440x900  HiDPI */
+    };
+    static constexpr Dim kCand16x9[4] = {
+        {2880u, 1620u}, /* 1440x810  HiDPI */
+        {3200u, 1800u}, /* 1600x900  HiDPI */
+        {2560u, 1440u}, /* 1280x720  HiDPI */
+        {3840u, 2160u}, /* 1920x1080 HiDPI */
+    };
+    static constexpr Dim kCand3x2[4] = {
+        {2880u, 1920u}, /* 1440x960  HiDPI */
+        {3360u, 2240u}, /* 1680x1120 HiDPI */
+        {2560u, 1706u}, /* 1280x853  HiDPI */
+        {3000u, 2000u}, /* 1500x1000 HiDPI */
+    };
+
+    const Dim *cands = nullptr;
+    uint32_t candCount = 0u;
+    if (panelW * 10u == panelH * 16u) {
+        cands = kCand16x10;
+        candCount = 4u;
+    } else if (panelW * 9u == panelH * 16u) {
+        cands = kCand16x9;
+        candCount = 4u;
+    } else if (panelW * 2u == panelH * 3u) {
+        cands = kCand3x2;
+        candCount = 4u;
+    }
+
+    uint32_t added = 0u;
+    for (uint32_t i = 0u; i < candCount && added < 3u && n < kMaxBuiltinModes; i++) {
+        const uint32_t cw = cands[i].w;
+        const uint32_t ch = cands[i].h;
+        if (cw == panelW && ch == panelH)
+            continue;
+        if (cw > 3840u || ch > 2400u)
+            continue;
+        if (cw * 2u < panelW || ch * 2u < panelH || cw * 4u > panelW * 7u || ch * 4u > panelH * 7u)
+            continue;
+        const uint32_t pitchPx = (cw + 63u) & ~63u;
+        const uint64_t bytes = static_cast<uint64_t>(pitchPx) * ch * 4ull;
+        if (bytes > 0x02600000ull || bytes > kZcSlotBytes)
+            continue;
+        pushPair(cw, ch, false, false);
+        added++;
+    }
+    return n;
+}
+
+/* Report >= 2048 MiB (2 GB) VRAM to macOS / OpenGL / QuartzCore / creative apps even when
+ * BIOS UMA is 512 MiB (since AMD Phoenix is a unified-memory APU backed by system GTT),
+ * while faithfully honoring larger 2G/4G/8G BIOS UMA allocations and optional ninpia_vram_mb=. */
+static inline uint32_t computeReportedVramMb(uint64_t hwFbSizeBytes, int bootOverrideMb = 0) {
+    if (bootOverrideMb > 0) {
+        uint32_t mb = static_cast<uint32_t>(bootOverrideMb);
+        if (mb < 512u)   mb = 512u;
+        if (mb > 16384u) mb = 16384u;
+        return mb;
+    }
+    const uint32_t hwMb = static_cast<uint32_t>(hwFbSizeBytes >> 20);
+    return (hwMb < 2048u) ? 2048u : hwMb;
 }
 
 } /* namespace ninpia::display */

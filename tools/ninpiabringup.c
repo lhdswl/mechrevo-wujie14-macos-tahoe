@@ -243,6 +243,7 @@
 #define VRAM_MES_RSRC1_OFF              0x02228000ull
 
 #define VRAM_COMP_RING_OFF              0x02240000ull
+#define VRAM_COMP_RING_DW               4096u         /* 16 KiB ring (QUEUE_SIZE=11, 16x 256-dw MEC chunks) */
 #define VRAM_COMP_MQD_OFF               0x02244000ull
 #define VRAM_COMP_EOP_OFF               0x02246000ull
 #define VRAM_COMP_WB_OFF                0x02248000ull /* rptr@+0, wptr@+16, fence@+256 */
@@ -482,14 +483,70 @@ static int load_fw_slices(const BringupCtx *c, const char *fw_dir, const char *f
     return 0;
 }
 
+static uint16_t query_pci_device_id(void) {
+    uint16_t dev_id = 0x15BFu;
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(NINPIA_SERVICE_NAME));
+    if (!svc) return dev_id;
+    io_registry_entry_t parent = MACH_PORT_NULL;
+    if (IORegistryEntryGetParentEntry(svc, kIOServicePlane, &parent) == KERN_SUCCESS && parent) {
+        CFTypeRef pDid = IORegistryEntryCreateCFProperty(parent, CFSTR("device-id"), kCFAllocatorDefault, 0);
+        if (pDid && CFGetTypeID(pDid) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)pDid) >= 2) {
+            const uint8_t *b = CFDataGetBytePtr((CFDataRef)pDid);
+            dev_id = (uint16_t)b[0] | ((uint16_t)b[1] << 8);
+        }
+        if (pDid) CFRelease(pDid);
+        IOObjectRelease(parent);
+    }
+    IOObjectRelease(svc);
+    return dev_id;
+}
+
+typedef struct {
+    const char *label;
+    const char *psp_toc;
+    const char *gc_pfp;
+    const char *gc_me;
+    const char *gc_mec;
+    const char *sdma;
+    const char *gc_mes_2;
+    const char *gc_mes1;
+    const char *gc_imu;
+    const char *gc_rlc;
+    const char *vcn;
+} FwSet;
+
+static const FwSet *select_fw_set(uint16_t pci_dev_id) {
+    static const FwSet kPhoenix1 = {
+        "Phoenix1/HawkPoint (GC 11.0.1 / PSP 13.0.4)",
+        "psp_13_0_4_toc.bin",
+        "gc_11_0_1_pfp.bin", "gc_11_0_1_me.bin", "gc_11_0_1_mec.bin",
+        "sdma_6_0_1.bin",
+        "gc_11_0_1_mes_2.bin", "gc_11_0_1_mes1.bin",
+        "gc_11_0_1_imu.bin", "gc_11_0_1_rlc.bin",
+        "vcn_4_0_2.bin",
+    };
+    static const FwSet kPhoenix2 = {
+        "Phoenix2 740M (GC 11.0.4 / PSP 13.0.11)",
+        "psp_13_0_11_toc.bin",
+        "gc_11_0_4_pfp.bin", "gc_11_0_4_me.bin", "gc_11_0_4_mec.bin",
+        "sdma_6_0_1.bin",
+        "gc_11_0_4_mes_2.bin", "gc_11_0_4_mes1.bin",
+        "gc_11_0_4_imu.bin", "gc_11_0_4_rlc.bin",
+        "vcn_4_0_2.bin",
+    };
+    return (pci_dev_id == 0x15C8u) ? &kPhoenix2 : &kPhoenix1;
+}
+
 static int step_psp(BringupCtx *c, const char *fw_dir) {
-    printf("[1/4] PSP 13.0.4 firmware load & SMU EnableGfxImu...\n");
+    const uint16_t dev_id = query_pci_device_id();
+    const FwSet *fw = select_fw_set(dev_id);
+    printf("[1/4] PSP firmware load (%s, pci=1002:%04x) & SMU EnableGfxImu...\n", fw->label, dev_id);
     fflush(stdout);
 
     char path[512];
-    snprintf(path, sizeof(path), "%s/gc_11_0_1_mes_2.bin", fw_dir);
+    snprintf(path, sizeof(path), "%s/%s", fw_dir, fw->gc_mes_2);
     c->mes_start[0] = read_mes_start_addr(path);
-    snprintf(path, sizeof(path), "%s/gc_11_0_1_mes1.bin", fw_dir);
+    snprintf(path, sizeof(path), "%s/%s", fw_dir, fw->gc_mes1);
     c->mes_start[1] = read_mes_start_addr(path);
 
     /* SAFETY GUARD: Never re-run SETUP_TMR / AUTOLOAD_RLC / SMU EnableGfxImu when GC/MES
@@ -518,9 +575,9 @@ static int step_psp(BringupCtx *c, const char *fw_dir) {
     uint8_t hdr[256];
     size_t flen = 0, uoff = 0, usz = 0;
 
-    snprintf(path, sizeof(path), "%s/psp_13_0_4_toc.bin", fw_dir);
+    snprintf(path, sizeof(path), "%s/%s", fw_dir, fw->psp_toc);
     if (read_fw_header(path, hdr, &flen) != 0 || !ninpia_ucode_parse_common(hdr, sizeof(hdr), flen, &uoff, &usz)) {
-        fprintf(stderr, "ninpiabringup: invalid psp_13_0_4_toc.bin header\n");
+        fprintf(stderr, "ninpiabringup: invalid %s header\n", fw->psp_toc);
         return -1;
     }
     if (stage_fw_slice(c, path, uoff, usz, 0) != 0) return -1;
@@ -549,11 +606,11 @@ static int step_psp(BringupCtx *c, const char *fw_dir) {
         }
     }
 
-    /* Header-driven IP firmware loading (supports any upstream linux-firmware/amdgpu revision) */
-    static const struct { const char *f; uint32_t ty; uint64_t boff; } flat_fws[] = {
-        { "gc_11_0_1_pfp.bin", 2u, 0x000000ull },
-        { "gc_11_0_1_me.bin",  1u, 0x100000ull },
-        { "gc_11_0_1_mec.bin", 4u, 0x200000ull },
+    /* Header-driven IP firmware loading (supports Phoenix1/HawkPoint & Phoenix2 740M) */
+    const struct { const char *f; uint32_t ty; uint64_t boff; } flat_fws[] = {
+        { fw->gc_pfp, 2u, 0x000000ull },
+        { fw->gc_me,  1u, 0x100000ull },
+        { fw->gc_mec, 4u, 0x200000ull },
     };
     for (size_t i = 0; i < sizeof(flat_fws) / sizeof(flat_fws[0]); i++) {
         snprintf(path, sizeof(path), "%s/%s", fw_dir, flat_fws[i].f);
@@ -566,34 +623,34 @@ static int step_psp(BringupCtx *c, const char *fw_dir) {
     }
 
     ninpia_fw_slice_t pair[2];
-    snprintf(path, sizeof(path), "%s/sdma_6_0_1.bin", fw_dir);
+    snprintf(path, sizeof(path), "%s/%s", fw_dir, fw->sdma);
     if (read_fw_header(path, hdr, &flen) != 0 || !ninpia_ucode_parse_sdma(hdr, sizeof(hdr), flen, pair) ||
-        load_fw_slices(c, fw_dir, "sdma_6_0_1.bin", pair, 2) != 0) return -1;
+        load_fw_slices(c, fw_dir, fw->sdma, pair, 2) != 0) return -1;
 
-    snprintf(path, sizeof(path), "%s/gc_11_0_1_mes_2.bin", fw_dir);
+    snprintf(path, sizeof(path), "%s/%s", fw_dir, fw->gc_mes_2);
     if (read_fw_header(path, hdr, &flen) != 0 ||
         !ninpia_ucode_parse_mes(hdr, sizeof(hdr), flen, 33u, 0x400000ull, 34u, 0x440000ull, pair) ||
-        load_fw_slices(c, fw_dir, "gc_11_0_1_mes_2.bin", pair, 2) != 0) return -1;
+        load_fw_slices(c, fw_dir, fw->gc_mes_2, pair, 2) != 0) return -1;
 
-    snprintf(path, sizeof(path), "%s/gc_11_0_1_mes1.bin", fw_dir);
+    snprintf(path, sizeof(path), "%s/%s", fw_dir, fw->gc_mes1);
     if (read_fw_header(path, hdr, &flen) != 0 ||
         !ninpia_ucode_parse_mes(hdr, sizeof(hdr), flen, 81u, 0x480000ull, 82u, 0x4C0000ull, pair) ||
-        load_fw_slices(c, fw_dir, "gc_11_0_1_mes1.bin", pair, 2) != 0) return -1;
+        load_fw_slices(c, fw_dir, fw->gc_mes1, pair, 2) != 0) return -1;
 
-    snprintf(path, sizeof(path), "%s/gc_11_0_1_imu.bin", fw_dir);
+    snprintf(path, sizeof(path), "%s/%s", fw_dir, fw->gc_imu);
     if (read_fw_header(path, hdr, &flen) != 0 || !ninpia_ucode_parse_imu(hdr, sizeof(hdr), flen, pair) ||
-        load_fw_slices(c, fw_dir, "gc_11_0_1_imu.bin", pair, 2) != 0) return -1;
+        load_fw_slices(c, fw_dir, fw->gc_imu, pair, 2) != 0) return -1;
 
     ninpia_fw_slice_t rlc[6];
-    snprintf(path, sizeof(path), "%s/gc_11_0_1_rlc.bin", fw_dir);
+    snprintf(path, sizeof(path), "%s/%s", fw_dir, fw->gc_rlc);
     if (read_fw_header(path, hdr, &flen) != 0 || !ninpia_ucode_parse_rlc(hdr, sizeof(hdr), flen, rlc) ||
-        load_fw_slices(c, fw_dir, "gc_11_0_1_rlc.bin", rlc, 6) != 0) return -1;
+        load_fw_slices(c, fw_dir, fw->gc_rlc, rlc, 6) != 0) return -1;
 
     /* VCN 4.0.2 firmware load (GFX_FW_TYPE_VCN = 13 per psp_gfx_if.h) */
-    snprintf(path, sizeof(path), "%s/vcn_4_0_2.bin", fw_dir);
+    snprintf(path, sizeof(path), "%s/%s", fw_dir, fw->vcn);
     if (read_fw_header(path, hdr, &flen) == 0 && ninpia_ucode_parse_common(hdr, sizeof(hdr), flen, &uoff, &usz)) {
         c->vcn_fw_sz = (uint32_t)usz;
-        if (load_ip_fw(c, fw_dir, "vcn_4_0_2.bin", uoff, usz, 13u, 0x900000ull, &c->vcn_fw_mc) == 0) {
+        if (load_ip_fw(c, fw_dir, fw->vcn, uoff, usz, 13u, 0x900000ull, &c->vcn_fw_mc) == 0) {
             printf("  VCN 4.0.2 FW loaded to TMR mc=0x%llx (%u B)\n",
                    (unsigned long long)c->vcn_fw_mc, c->vcn_fw_sz);
         }
@@ -826,7 +883,7 @@ static void grbm_select(const BringupCtx *c, uint32_t me, uint32_t pipe, uint32_
 }
 
 static void init_compute_mqd(struct v11_compute_mqd *m, uint64_t mqd_mc, uint64_t ring_mc,
-                             uint64_t eop_mc, uint64_t wb_mc, uint32_t db_idx, bool is_mes) {
+                             uint32_t ring_dw, uint64_t eop_mc, uint64_t wb_mc, uint32_t db_idx, bool is_mes) {
     memset(m, 0, sizeof(*m));
     m->header = 0xC0310800u;
     m->compute_pipelinestat_enable = 1u;
@@ -848,9 +905,12 @@ static void init_compute_mqd(struct v11_compute_mqd *m, uint64_t mqd_mc, uint64_
     m->cp_hqd_pq_wptr_poll_addr_lo = (uint32_t)((wb_mc + 16ull) & 0xFFFFFFF8ull);
     m->cp_hqd_pq_wptr_poll_addr_hi = (uint32_t)(((wb_mc + 16ull) >> 32) & 0xFFFFu);
     /* Exact gc_11_0_0_sh_mask.h / gfx_v11_0_compute_mqd_init bits:
-     * QUEUE_SIZE(0)=9 (1024 dw), RPTR_BLOCK_SIZE(8)=9 (4 KiB), MIN_AVAIL_SIZE(20)=3,
+     * QUEUE_SIZE(0) = log2(ring_dw)-1 (9=1024 dw for KIQ/MES, 11=4096 dw for Comp0),
+     * RPTR_BLOCK_SIZE(8) = 9 for KIQ/MES, 8 (256 dw < ring_dw) for Comp0, MIN_AVAIL_SIZE(20)=3,
      * NO_UPDATE_RPTR(27) for MES/KIQ, UNORD_DISPATCH(28)=1, PRIV_STATE(30)=1, KMD_QUEUE(31)=1 */
-    m->cp_hqd_pq_control = 0x00300000u | 9u | (9u << 8) | (is_mes ? (1u << 27) : 0u) |
+    const uint32_t q_sz_enc = (ring_dw >= 4096u) ? 11u : ((ring_dw >= 2048u) ? 10u : 9u);
+    const uint32_t rptr_blk_enc = is_mes ? 9u : 8u;
+    m->cp_hqd_pq_control = 0x00300000u | q_sz_enc | (rptr_blk_enc << 8) | (is_mes ? (1u << 27) : 0u) |
                            (1u << 28) | (1u << 30) | (1u << 31);
     /* CP_HQD_PQ_DOORBELL_CONTROL: DOORBELL_OFFSET(2) | DOORBELL_EN(30) */
     m->cp_hqd_pq_doorbell_control = (db_idx << 2) | (1u << 30);
@@ -919,20 +979,21 @@ static int smoke_queue_fence(const BringupCtx *c, uint64_t ring_off, uint64_t wb
     const uint64_t fence_mc = c->fb_mc + fence_off;
     uint32_t z[2] = { 0, 0 };
     (void)vram_write_buf(c, fence_off, z, sizeof(z));
-    uint32_t pkt[8] = {
-        0xC0064900u, /* PACKET3_RELEASE_MEM */
-        0x06603514u, /* EOP + GL2_WB */
-        0x40000000u, /* 64-bit fence data write */
-        (uint32_t)fence_mc,
-        (uint32_t)(fence_mc >> 32),
-        0xCAFE0001u,
-        0u,
-        0u,
-    };
+    /* Pad Comp0 smoke submission to 256 dwords (align_mask=0xff) so KMD starts on an exact MEC chunk boundary. */
+    uint32_t pkt[256];
+    pkt[0] = 0xC0064900u; /* PACKET3_RELEASE_MEM */
+    pkt[1] = 0x06603514u; /* EOP + GL2_WB */
+    pkt[2] = 0x40000000u; /* 64-bit fence data write */
+    pkt[3] = (uint32_t)fence_mc;
+    pkt[4] = (uint32_t)(fence_mc >> 32);
+    pkt[5] = 0xCAFE0001u;
+    pkt[6] = 0u;
+    pkt[7] = 0u;
+    for (uint32_t i = 8u; i < 256u; i++) pkt[i] = 0xFFFF1000u;
     if (vram_write_buf(c, ring_off, pkt, sizeof(pkt)) != 0) return -1;
-    uint32_t wp[2] = { 8u, 0u };
+    uint32_t wp[2] = { 256u, 0u };
     (void)vram_write_buf(c, wb_off + 16ull, wp, sizeof(wp));
-    ring_db64(c, db_idx, 8ull);
+    ring_db64(c, db_idx, 256ull);
     for (int i = 0; i < 1000; i++) {
         if (vram_read64(c, fence_off) == 0xCAFE0001ull) return 0;
         usleep(500);
@@ -1022,9 +1083,9 @@ static int step_queues(BringupCtx *c) {
 
     /* Build KIQ (pipe 1) & MES scheduler (pipe 0) MQDs */
     struct v11_compute_mqd kiq_mqd, mes_mqd;
-    init_compute_mqd(&kiq_mqd, c->fb_mc + VRAM_KIQ_MQD_OFF, c->fb_mc + VRAM_KIQ_RING_OFF,
+    init_compute_mqd(&kiq_mqd, c->fb_mc + VRAM_KIQ_MQD_OFF, c->fb_mc + VRAM_KIQ_RING_OFF, 1024u,
                      c->fb_mc + VRAM_KIQ_EOP_OFF, c->fb_mc + VRAM_KIQ_WB_OFF, DB_IDX_MES_KIQ, true);
-    init_compute_mqd(&mes_mqd, c->fb_mc + VRAM_MES_MQD_OFF, c->fb_mc + VRAM_MES_RING_OFF,
+    init_compute_mqd(&mes_mqd, c->fb_mc + VRAM_MES_MQD_OFF, c->fb_mc + VRAM_MES_RING_OFF, 1024u,
                      c->fb_mc + VRAM_MES_EOP_OFF, c->fb_mc + VRAM_MES_WB_OFF, DB_IDX_MES_SCHED, true);
     if (vram_write_buf(c, VRAM_KIQ_MQD_OFF, &kiq_mqd, sizeof(kiq_mqd)) != 0) return -1;
     if (vram_write_buf(c, VRAM_MES_MQD_OFF, &mes_mqd, sizeof(mes_mqd)) != 0) return -1;
@@ -1167,7 +1228,7 @@ static int step_queues(BringupCtx *c) {
     /* Prepare Compute Queue 0 & GFX Queue 0 MQDs and map via MESAPI__ADD_QUEUE (map_legacy_kq=1) */
     struct v11_compute_mqd comp_mqd;
     struct v11_gfx_mqd gfx_mqd;
-    init_compute_mqd(&comp_mqd, c->fb_mc + VRAM_COMP_MQD_OFF, c->fb_mc + VRAM_COMP_RING_OFF,
+    init_compute_mqd(&comp_mqd, c->fb_mc + VRAM_COMP_MQD_OFF, c->fb_mc + VRAM_COMP_RING_OFF, VRAM_COMP_RING_DW,
                      c->fb_mc + VRAM_COMP_EOP_OFF, c->fb_mc + VRAM_COMP_WB_OFF, DB_IDX_COMP0, false);
     init_gfx_mqd(&gfx_mqd, c->fb_mc + VRAM_GFX_MQD_OFF, c->fb_mc + VRAM_GFX_RING_OFF,
                  c->fb_mc + VRAM_GFX_CSA_OFF, c->fb_mc + VRAM_GFX_WB_OFF, DB_IDX_GFX0);
@@ -1231,8 +1292,8 @@ static int step_queues(BringupCtx *c) {
         return -1;
     }
 
-    uint64_t a0[6] = { VRAM_COMP_RING_OFF, 1024ull, VRAM_COMP_WB_OFF, (uint64_t)DB_IDX_COMP0 * 4ull,
-                       8ull, (VRAM_COMP_WB_OFF + 256ull) | 0ull };
+    uint64_t a0[6] = { VRAM_COMP_RING_OFF, VRAM_COMP_RING_DW, VRAM_COMP_WB_OFF, (uint64_t)DB_IDX_COMP0 * 4ull,
+                       256ull, (VRAM_COMP_WB_OFF + 256ull) | 0ull };
     uint64_t a1[6] = { VRAM_GFX_RING_OFF,  VRAM_GFX_RING_DW, VRAM_GFX_WB_OFF, (uint64_t)DB_IDX_GFX0 * 4ull,
                        gfx_wptr, (VRAM_GFX_WB_OFF + 256ull) | 1ull };
     if (IOConnectCallScalarMethod(c->conn, NINPIA_SEL_PRIV_ADOPT_RING, a0, 6, NULL, NULL) != KERN_SUCCESS ||

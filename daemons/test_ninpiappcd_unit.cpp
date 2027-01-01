@@ -75,6 +75,14 @@ int main() {
     assert(cl_manual.manual_epp == 128 && cl_manual.clpc_val == 1 && cl_manual.idle_cstate == 0);
     assert(cl_manual.idle_epp_ac == -1 && cl_manual.idle_epp_dc == -1);
 
+    auto cl_ac_auto = evalClpcPlan(false, "auto", "auto", "auto", "auto", {2, 108}, false);
+    assert(cl_ac_auto.clpc_val == 2 && cl_ac_auto.ac == 1 && cl_ac_auto.epp_rt == 0 &&
+           cl_ac_auto.epp_fg == 0 && cl_ac_auto.epp_norm == 16 && cl_ac_auto.epp_util == 128);
+    auto cl_ac_sprint = evalClpcPlan(false, "sprint", "auto", "auto", "auto", {0, 0}, false);
+    assert(cl_ac_sprint.epp_fg == 0 && cl_ac_sprint.epp_norm == 0);
+    auto cl_perf = evalClpcPlan(false, "auto", "auto", "auto", "perf", {0, 0}, false);
+    assert(cl_perf.manual_epp == 0 && cl_perf.clpc_val == 1);
+
     // 5. True S0i3 sleep invariants
     auto sp_s0i3 = evalSleepPlan("s0i3", true);
     assert(sp_s0i3.effective_mode == "s0i3" && sp_s0i3.dcn_s0i3 == 127 && sp_s0i3.oshint == 1 && sp_s0i3.d3hot == 64 && sp_s0i3.trace_awake == 0);

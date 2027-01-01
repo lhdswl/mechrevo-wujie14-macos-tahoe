@@ -253,6 +253,7 @@ static void test_acquire_mem(void)
     pm4_init(&cb, storage, 8u);
 
     expect_eq_u32("GCR_CNTL_COMPUTE_ALL", GFX11_GCR_CNTL_COMPUTE_ALL, 0x0000C3B1u);
+    expect_eq_u32("GCR_CNTL_HOT_GL2_META", GFX11_GCR_CNTL_HOT_GL2_META, 0x000003B0u);
     expect_eq_i("acquire_mem", pm4_emit_acquire_mem_gfx11(&cb, GFX11_GCR_CNTL_COMPUTE_ALL), 0);
     expect_eq_u32("acq len", cb.len_dw, 8u);
     for (uint32_t i = 0; i < 8u; i++) {
@@ -260,6 +261,11 @@ static void test_acquire_mem(void)
         snprintf(lbl, sizeof(lbl), "acq[%u]", i);
         expect_eq_u32(lbl, storage[i], expected[i]);
     }
+
+    pm4_reset(&cb);
+    expect_eq_i("acquire_mem hot_gl2_meta",
+                pm4_emit_acquire_mem_gfx11(&cb, GFX11_GCR_CNTL_HOT_GL2_META), 0);
+    expect_eq_u32("acq hot_gl2_meta gcr", storage[7], 0x000003B0u);
 
     pm4_reset(&cb);
     expect_eq_i("acq bad gcr", pm4_emit_acquire_mem_gfx11(&cb, 0x00080000u), -EINVAL);
@@ -600,7 +606,7 @@ static void test_timestamp_emitters(void)
     expect_eq_u32("ts_eop evt", storage[1],
                   GFX11_REL_EVENT_TYPE(GFX11_REL_EVENT_BOP_TS) | GFX11_REL_EVENT_INDEX(5u));
     expect_eq_u32("ts_eop sel", storage[2],
-                  GFX11_REL_DST_SEL(0u) | GFX11_REL_INT_SEL(2u) |
+                  GFX11_REL_DST_SEL(0u) | GFX11_REL_INT_SEL(0u) |
                   GFX11_REL_DATA_SEL(GFX11_REL_DATA_SEL_TIMESTAMP));
     expect_eq_u32("ts_eop dst_lo", storage[3], 0x00300008u);
     expect_eq_u32("ts_eop dst_hi", storage[4], 0xFFFF8001u);

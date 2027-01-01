@@ -243,6 +243,7 @@ private:
     IOBufferMemoryDescriptor *fStampBuf{nullptr};
     NinpiaAGDC *fAgdc{nullptr};
     NinpiaDisplayMachine *fDisplayMachine{nullptr};
+    uint64_t fReportedVramBytes{2048ull << 20};
     bool fSysctlsRegistered{false};
 };
 

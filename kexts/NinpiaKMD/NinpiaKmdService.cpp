@@ -135,6 +135,7 @@ static int vmIntSysctl SYSCTL_HANDLER_ARGS {
     else if (arg2 == 2) ptr = &k->vm()->vmFragEnabled;
     else if (arg2 == 3) ptr = &k->vm()->boContigEnabled;
     else if (arg2 == 4) ptr = &k->vm()->boContigMaxKb;
+    else if (arg2 == 5) ptr = &k->vm()->umaBudgetMb;
     else return EINVAL;
     int v = *ptr;
     int err = sysctl_handle_int(oidp, &v, 0, req);
@@ -180,12 +181,26 @@ static int irqCtlSysctl SYSCTL_HANDLER_ARGS {
 static int irqStatSysctl SYSCTL_HANDLER_ARGS {
     (void)oidp; (void)arg1; (void)arg2;
     NinpiaKMD *k = NinpiaKMD::instance();
-    char buf[160];
-    int n = snprintf(buf, sizeof(buf), "active=%d irqs=%llu ovf=%llu fallback_us=%d",
+    char buf[192];
+    int n = snprintf(buf, sizeof(buf), "active=%d irqs=%llu ovf=%llu fallback_us=%d comp_irq=%d",
                      (k && k->rings() && k->rings()->irqFenceActive()) ? 1 : 0,
                      (k && k->rings()) ? static_cast<unsigned long long>(k->rings()->irqCount()) : 0ull,
                      (k && k->rings()) ? static_cast<unsigned long long>(k->rings()->irqOverflows()) : 0ull,
-                     (k && k->rings()) ? k->rings()->irqFallbackUs : 0);
+                     (k && k->rings()) ? k->rings()->irqFallbackUs : 0,
+                     (k && k->rings() && k->rings()->compIrqProven()) ? 1 : 0);
+    return SYSCTL_OUT(req, buf, static_cast<size_t>(n > 0 ? n : 0) + 1);
+}
+
+static int compStatSysctl SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    NinpiaKMD *k = NinpiaKMD::instance();
+    char buf[192];
+    int n = snprintf(buf, sizeof(buf), "ready=%d submits=%llu irq_proven=%d wptr=%llu done=%llu",
+                     (k && k->rings() && k->rings()->compReady()) ? 1 : 0,
+                     (k && k->rings()) ? static_cast<unsigned long long>(k->rings()->compSubmits()) : 0ull,
+                     (k && k->rings() && k->rings()->compIrqProven()) ? 1 : 0,
+                     (k && k->rings()) ? static_cast<unsigned long long>(k->rings()->compWptr()) : 0ull,
+                     (k && k->rings()) ? static_cast<unsigned long long>(k->rings()->compFenceDone()) : 0ull);
     return SYSCTL_OUT(req, buf, static_cast<size_t>(n > 0 ? n : 0) + 1);
 }
 
@@ -204,17 +219,21 @@ static int hangStatSysctl SYSCTL_HANDLER_ARGS {
 static int vmDiagSysctl SYSCTL_HANDLER_ARGS {
     (void)oidp; (void)arg1; (void)arg2;
     NinpiaKMD *k = NinpiaKMD::instance();
-    char buf[288];
+    char buf[352];
     if (!k || !k->vm()) {
         snprintf(buf, sizeof(buf), "vm=none");
     } else {
         auto *v = k->vm();
+        const auto pools = v->umaPools();
         snprintf(buf, sizeof(buf),
-                 "pt_used=%llu pt_reclaimed=%llu pt_hits=%llu wired_mb=%llu frag_en=%d frag_pages=%llu contig_en=%d contig_ok=%llu contig_fb=%llu flushes=%u defer=%u coal=%u vm_batch=%llu/%llu bo_nomem=%llu bo_nores=%llu",
+                 "pt_used=%llu pt_reclaimed=%llu pt_hits=%llu wired_mb=%llu uma_mb=%llu maxbo_mb=%llu wired_cap_hit=%llu frag_en=%d frag_pages=%llu contig_en=%d contig_ok=%llu contig_fb=%llu flushes=%u defer=%u coal=%u vm_batch=%llu/%llu bo_nomem=%llu bo_nores=%llu",
                  static_cast<unsigned long long>(v->ptUsedCount()),
                  static_cast<unsigned long long>(v->ptReclaimed()),
                  static_cast<unsigned long long>(v->ptCacheHits()),
                  static_cast<unsigned long long>(v->gttUsedBytes() >> 20),
+                 static_cast<unsigned long long>(pools.gttCap >> 20),
+                 static_cast<unsigned long long>(pools.gttMaxBo >> 20),
+                 static_cast<unsigned long long>(v->wiredCapHits()),
                  v->vmFragEnabled, static_cast<unsigned long long>(v->fragPagesStamped()),
                  v->boContigEnabled, static_cast<unsigned long long>(v->contigOk()),
                  static_cast<unsigned long long>(v->contigFallback()),
@@ -389,12 +408,14 @@ SYSCTL_PROC(_debug, OID_AUTO, ninpia_tlb_defer, CTLTYPE_INT | CTLFLAG_RW | CTLFL
 SYSCTL_PROC(_debug, OID_AUTO, ninpia_vm_frag, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 2, vmIntSysctl, "I", "GFX11 PTE_FRAG");
 SYSCTL_PROC(_debug, OID_AUTO, ninpia_bo_contig, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 3, vmIntSysctl, "I", "Contig BO alloc");
 SYSCTL_PROC(_debug, OID_AUTO, ninpia_bo_contig_max_kb, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 4, vmIntSysctl, "I", "Contig max KiB");
+SYSCTL_PROC(_debug, OID_AUTO, ninpia_uma_budget_mb, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 5, vmIntSysctl, "I", "Unified Memory GPU budget MiB (0 = auto 75% RAM)");
 
 SYSCTL_PROC(_debug, OID_AUTO, ninpia_vcn, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, vcnCtlSysctl, "I", "VCN 4.0.2 ring adopt");
 SYSCTL_PROC(_debug, OID_AUTO, ninpia_vcn_stat, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, vcnStatSysctl, "A", "VCN 4.0.2 telemetry");
 SYSCTL_PROC(_debug, OID_AUTO, ninpia_mmvm, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, mmvmCtlSysctl, "I", "MMHUB 3.0.1 VM enable");
 SYSCTL_PROC(_debug, OID_AUTO, ninpia_irq_fence, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, irqCtlSysctl, "I", "IH v6.0 MSI fence");
 SYSCTL_PROC(_debug, OID_AUTO, ninpia_irq_stat, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, irqStatSysctl, "A", "IH v6.0 MSI fence telemetry");
+SYSCTL_PROC(_debug, OID_AUTO, ninpia_comp_stat, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, compStatSysctl, "A", "Async Compute Comp0 telemetry");
 SYSCTL_PROC(_debug, OID_AUTO, ninpia_hang_stat, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, hangStatSysctl, "A", "Hang recovery stats");
 SYSCTL_PROC(_debug, OID_AUTO, ninpia_vm_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, vmDiagSysctl, "A", "GPUVM telemetry");
 SYSCTL_PROC(_debug, OID_AUTO, ninpia_gcfault_stat, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, gcFaultSysctl, "A", "GFXHUB fault status");
@@ -423,9 +444,9 @@ static struct sysctl_oid *const kKmdOids[] = {
     &sysctl__debug_ninpia_pm_cg_state, &sysctl__debug_ninpia_pm_cg_applies, &sysctl__debug_ninpia_pm_poll_cur_ms, &sysctl__debug_ninpia_pm_gfxoff_eff_ms,
     &sysctl__debug_ninpia_pm_vclk, &sysctl__debug_ninpia_pm_dclk, &sysctl__debug_ninpia_pm_vcn_busy,
     &sysctl__debug_ninpia_tlb_defer, &sysctl__debug_ninpia_vm_frag, &sysctl__debug_ninpia_bo_contig,
-    &sysctl__debug_ninpia_bo_contig_max_kb,
+    &sysctl__debug_ninpia_bo_contig_max_kb, &sysctl__debug_ninpia_uma_budget_mb,
     &sysctl__debug_ninpia_vcn, &sysctl__debug_ninpia_vcn_stat, &sysctl__debug_ninpia_mmvm, &sysctl__debug_ninpia_irq_fence,
-    &sysctl__debug_ninpia_irq_stat, &sysctl__debug_ninpia_hang_stat, &sysctl__debug_ninpia_vm_diag, &sysctl__debug_ninpia_gcfault_stat,
+    &sysctl__debug_ninpia_irq_stat, &sysctl__debug_ninpia_comp_stat, &sysctl__debug_ninpia_hang_stat, &sysctl__debug_ninpia_vm_diag, &sysctl__debug_ninpia_gcfault_stat,
 };
 
 } /* namespace */
@@ -543,6 +564,19 @@ bool NinpiaKMD::start(IOService *provider) {
     setProperty(NINPIA_PROP_FB_SIZE, fFbSize, 64);
     setProperty(NINPIA_PROP_FB_APER_PHYS, fFbAperPhys, 64);
     setProperty(NINPIA_PROP_FB_APER_LEN, fFbAperLen, 64);
+    {
+        int vramOverrideMb = 0;
+        (void)PE_parse_boot_argn("ninpia_vram_mb", &vramOverrideMb, sizeof(vramOverrideMb));
+        const uint32_t reportedMb = ninpia::kmd::computeReportedVramMb(fFbSize, vramOverrideMb);
+        const uint64_t reportedBytes = static_cast<uint64_t>(reportedMb) << 20;
+        fPci->setProperty("VRAM,totalMB", reportedMb, 32);
+        if (reportedMb < 4096u) {
+            const uint32_t b32 = static_cast<uint32_t>(reportedBytes);
+            fPci->setProperty("VRAM,totalsize", const_cast<uint32_t *>(&b32), sizeof(b32));
+        } else {
+            fPci->setProperty("VRAM,totalsize", const_cast<uint64_t *>(&reportedBytes), sizeof(reportedBytes));
+        }
+    }
     setProperty(NINPIA_PROP_PROXY_OPEN_CB,
                 reinterpret_cast<uint64_t>(&NinpiaKMD::openProxyUserClient), 64);
     if (fDoorbell)

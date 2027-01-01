@@ -1219,6 +1219,11 @@ static bool ninpia_mtl_is_denied_process(const char *prog)
         _computeScratchBo = nullptr;
         _computeScratchWaveBytes = 0u;
     }
+    if (_asyncComputeScratchBo) {
+        ninpia_bo_free(_dev, _asyncComputeScratchBo);
+        _asyncComputeScratchBo = nullptr;
+        _asyncComputeScratchWaveBytes = 0u;
+    }
     if (_sparseZeroBo) {
         ninpia_bo_free(_dev, _sparseZeroBo);
         _sparseZeroBo = nullptr;
@@ -2936,7 +2941,19 @@ static inline NSString *ninpia_iosurf_live_key(const NinpiaIOSurfKey &k)
 }
 - (NSUInteger)maxTextureLayers { return 2048u; }
 - (NSUInteger)maxComputeThreadgroupMemory { return 65536u; }
-- (NSUInteger)gpuCoreCount { return 12u; } /* Radeon 780M Phoenix: 12 RDNA3 CUs */
+- (NSUInteger)gpuCoreCount {
+    const struct phxn_info *info = _dev ? ninpia_dev_info(_dev) : nullptr;
+    if (info) {
+        if (info->pci_device_id == 0x15C8u) return 4u; /* Radeon 740M (Phoenix2, 4 CU) */
+        if (info->pci_device_id == 0x15BFu &&
+            (info->pci_revision_id == 0xC2u || info->pci_revision_id == 0xC6u ||
+             info->pci_revision_id == 0xC8u || info->pci_revision_id == 0xD2u ||
+             info->pci_revision_id == 0xD6u || info->pci_revision_id == 0xD8u)) {
+            return 8u; /* Radeon 760M (8 CU) */
+        }
+    }
+    return 12u; /* Radeon 780M (12 RDNA3 CUs) */
+}
 - (BOOL)supportsInt64 { return YES; }
 - (BOOL)isQuadDataSharingSupported { return YES; }
 - (uint64_t)getTimestampFrequency { return 1000000000ull; }
@@ -4632,13 +4649,24 @@ static bool ninpia_is_blocked_nn_library_path(NSString *path)
         return nil;
     }
     MTLStitchedLibraryDescriptor *sendDesc = desc;
-    if (desc && desc.functions.count > 0u) {
-        NSArray *afns = [self ninpiaSwapToAppleFunctions:desc.functions error:error];
-        if (!afns) {
-            return nil;
-        }
+    if (desc) {
         MTLStitchedLibraryDescriptor *copy = [desc copy];
-        copy.functions = afns;
+        if (desc.functions.count > 0u) {
+            NSArray *afns = [self ninpiaSwapToAppleFunctions:desc.functions error:error];
+            if (!afns) {
+                return nil;
+            }
+            copy.functions = afns;
+        }
+        /* Strip NinpiaMTLBinaryArchive objects & FailOnBinaryArchiveMiss before delegating to
+         * Apple's Metal framework superclass, which expects Apple's private binary archive class. */
+        if ([copy respondsToSelector:@selector(setBinaryArchives:)]) {
+            copy.binaryArchives = @[];
+        }
+        if ([copy respondsToSelector:@selector(options)] &&
+            [copy respondsToSelector:@selector(setOptions:)]) {
+            copy.options = (copy.options & ~MTLStitchedLibraryOptionFailOnBinaryArchiveMiss);
+        }
         sendDesc = copy;
     }
     struct objc_super sup = { self, base };

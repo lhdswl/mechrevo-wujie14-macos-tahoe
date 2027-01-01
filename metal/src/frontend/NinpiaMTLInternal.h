@@ -14,6 +14,7 @@
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 #import <dispatch/dispatch.h>
+#import <os/lock.h>
 
 #include <atomic>
 #include <deque>
@@ -29,6 +30,7 @@
 #include "ninpia_metal/ninpia_compiler.h"
 #include "ninpia_metal/ninpia_ds_layout.h"
 #include "ninpia_metal/ninpia_gfx_compiler.h"
+#include "ninpia_metal/ninpia_htile_policy.h"
 #include "ninpia_metal/ninpia_icb_abi.h"
 #include "ninpia_metal/ninpia_mem_policy.h"
 #include "ninpia_metal/ninpia_planner.h"
@@ -529,6 +531,9 @@ struct NinpiaReapItem {
     uint32_t _submitRingNext;
     ninpia_bo_t *_computeScratchBo;
     uint32_t _computeScratchWaveBytes;
+    ninpia_bo_t *_asyncComputeScratchBo;
+    uint32_t _asyncComputeScratchWaveBytes;
+    std::atomic<bool> _compQueueDisabled;
     ninpia_bo_t **_quarantinedBos;
     uint32_t _quarantinedBoCount;
     uint32_t _quarantinedBoCap;
@@ -590,6 +595,9 @@ struct NinpiaReapItem {
     id _resolveMsaaFloatPso, _resolveMsaaUintPso, _resolveMsaaSintPso;
     NSMutableDictionary<NSString *, id> *_extAuxPsos;
     bool _blitExtInitDone;
+    /* GFX11 HTILE depth decompress lazy embedded library & 1x/2x/4x/8x PSOs */
+    id _htileExpandLib;
+    id _htileDecompressPso[4];
     pthread_mutex_t _lock;
     bool _lockInit;
     pthread_mutex_t _gpuSubmitLock;
@@ -718,6 +726,7 @@ struct NinpiaReapItem {
     ninpia_slab_alloc_t _slabAlloc;
     NSString *_label;
     BOOL _zeroCopy;
+    os_unfair_lock _stateLock;
 }
 - (instancetype)initWithDevice:(NinpiaMTLDevice *)device
                             bo:(ninpia_bo_t *)bo
@@ -861,6 +870,11 @@ typedef struct NinpiaSparseTileEntry {
     ninpia_ds_layout_t _dsLayout;
     uint64_t _zGpuVA;
     uint64_t _sGpuVA;
+    BOOL _htileEnabled;
+    uint64_t _htileVA;
+    uint64_t _htileSize;
+    BOOL _htileInitialized;
+    float _lastClearDepth;
     ninpia_slab_alloc_t _srdAlloc;
     uint64_t _srdTimeoutGen;
     uint32_t _swizzleMode; /* 0 = SW_LINEAR, else GFX11 SW_MODE (e.g. 27 = SW_64KB_R_X) */
@@ -899,6 +913,8 @@ typedef struct NinpiaSparseTileEntry {
     std::atomic<uint64_t> _cachedWriteSrdVa;
     std::atomic<uint8_t> _cachedReadSrdState;  /* 0=empty, 1=building, 2=valid */
     std::atomic<uint8_t> _cachedWriteSrdState; /* 0=empty, 1=building, 2=valid */
+    std::atomic<uint64_t> _srdCachedVa;
+    os_unfair_lock _stateLock;
     NSString *_label;
 }
 - (instancetype)initSparseWithHeap:(NinpiaMTLHeap *)heap
@@ -971,6 +987,8 @@ NinpiaIOSurfaceBacking *ninpia_create_iosurface_backing(NinpiaMTLDevice *device,
     ninpia_slab_alloc_t _srdAlloc;
     uint64_t _srdTimeoutGen;
     int32_t _borderColorSlot;
+    std::atomic<uint64_t> _srdCachedVa;
+    os_unfair_lock _stateLock;
     NSString *_label;
 }
 - (instancetype)initWithDevice:(NinpiaMTLDevice *)device
@@ -1332,11 +1350,13 @@ typedef struct {
     MTLFunctionDescriptor *_functionDescriptor; /* preserves specializedName/options */
     NSData *_pluginReturnData;             /* OpenGL GLD plugin return metadata */
     BOOL _reflParsed;
+    std::atomic<bool> _reflParsedAtomic;
     NinpiaMTLType *_returnType;
     NSArray<NinpiaMTLVertexAttribute *> *_vertexAttributes;
     NSArray<NinpiaMTLArgument *> *_arguments;
     NSDictionary<NSString *, NinpiaMTLFunctionConstant *> *_funcConstantsDict;
     BOOL _bitCodeHashValid;
+    std::atomic<bool> _bitCodeHashAtomic;
     NinpiaMTLBitCodeHash _bitCodeHash;
     NSString *_label;
 }
@@ -1486,6 +1506,12 @@ id ninpia_build_render_reflection_with_fns(MTLRenderPipelineDescriptor *desc,
     NSArray<NinpiaMTLBinaryArchive *> *_binaryArchives;
     NSMutableDictionary<NSString *, id> *_objWgVariants;
     NSMutableDictionary<NSString *, id> *_meshWgVariants;
+    std::atomic<uint64_t> _objWgCacheKey[4];
+    const ninpia_compiled_shader_t *_objWgCacheSh[4];
+    uint64_t _objWgCacheVa[4];
+    std::atomic<uint64_t> _meshWgCacheKey[4];
+    const ninpia_compiled_vs_t *_meshWgCacheMs[4];
+    uint64_t _meshWgCacheVa[4];
     BOOL _supportIndirectCommandBuffers;
     uint64_t _gpuHandle;
     NSString *_label;
@@ -1565,6 +1591,7 @@ BOOL ninpia_archive_add_function(NinpiaMTLDevice *device,
     NSSet<id<MTLAllocation>> *_committedAllocations;
     uint64_t _committedAllocatedSize;
     BOOL _resident;
+    os_unfair_lock _lock;
 }
 - (instancetype)initWithDevice:(NinpiaMTLDevice *)device label:(NSString *)label;
 - (instancetype)initWithDevice:(NinpiaMTLDevice *)device
@@ -1684,11 +1711,18 @@ struct NinpiaRenderEncoderState;
     NSString *_label;
     id<MTLLogState> _logState;
     NSMutableSet<NinpiaMTLResidencySet *> *_residencySets;
+    os_unfair_lock _metaLock;
+    std::atomic<uint32_t> _residencySetCount;
+    std::atomic<bool> _hasCompletionQueue;
     pthread_mutex_t _poolLock;
     bool _poolLockInit;
     NSMutableArray *_renderBatchPool;
+    NSMutableArray *_computeBatchPool;
+    NSMutableArray *_blitBatchPool;
     NinpiaRenderEncoderState *_encStatePool[16];
     uint32_t _encStatePoolCount;
+    void *_stageBuilderPool[16];
+    uint32_t _stageBuilderPoolCount;
     /* v77+v80: Zero-latency + adaptive in-flight burst CB coalescing queue
      * backed by a C++ std::deque<NinpiaPendingCbItem> (zero ObjC alloc/dealloc per commit). */
     pthread_mutex_t _pendingLock;
@@ -1702,6 +1736,7 @@ struct NinpiaRenderEncoderState;
     bool _coalesceFlushReq;
     uint64_t _lastEnqNs;
     std::atomic<uint64_t> _lastGpuSubmitNs;
+    uint32_t _lastSubmittedIp;
 }
 - (instancetype)initWithDevice:(NinpiaMTLDevice *)device;
 - (void)ninpiaDrainWaitQueue;
@@ -1709,9 +1744,13 @@ struct NinpiaRenderEncoderState;
 - (dispatch_queue_t)ninpiaHandlerQueue;
 - (NSArray<NinpiaMTLResidencySet *> *)ninpiaResidencySetsSnapshot;
 - (id)ninpiaBorrowRenderBatch;
+- (id)ninpiaBorrowComputeBatch;
+- (id)ninpiaBorrowBlitBatch;
 - (void)ninpiaRecycleRenderBatches:(NSArray *)batches;
 - (NinpiaRenderEncoderState *)ninpiaBorrowEncoderState;
 - (void)ninpiaRecycleEncoderState:(NinpiaRenderEncoderState *)state;
+- (void *)ninpiaBorrowStageBuilder;
+- (void)ninpiaRecycleStageBuilder:(void *)sb;
 @end
 
 @interface NinpiaMTLCommandBuffer : NSObject <MTLCommandBuffer> {

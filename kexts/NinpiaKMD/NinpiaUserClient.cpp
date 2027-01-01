@@ -142,16 +142,18 @@ IOReturn NinpiaKmdUserClient::handleDeviceInfo(IOExternalMethodArguments *a) {
                 NINPIA_DEV_F_TLB_DEFER | NINPIA_DEV_F_PTE_FRAG | NINPIA_DEV_F_VM_BATCH;
     if (fKmd->rings() && fKmd->rings()->vcnReady()) inf.flags |= NINPIA_DEV_F_VCN_READY;
     if (fKmd->rings() && fKmd->rings()->irqFenceActive()) inf.flags |= NINPIA_DEV_F_IRQ_MSI;
+    if (fKmd->rings() && fKmd->rings()->compReady()) inf.flags |= NINPIA_DEV_F_COMP_READY;
     inf.vmid = 8u;
     inf.gb_addr_config = fKmd->cachedGbAddrConfig();
     inf.gc_version = 0x000B0001u; /* GC 11.0.1 */
     inf.ring_size_dw = 1024u;
     inf.max_ibs = NINPIA_MAX_IBS;
+    const auto pools = fKmd->vm()->umaPools();
     inf.vram_vis_total = fKmd->bar0Length();
     inf.vram_vis_free = (fKmd->bar0Length() > (64ull << 20)) ? (fKmd->bar0Length() - (64ull << 20)) : 0ull;
-    inf.gtt_cap = 12ull << 30;
+    inf.gtt_cap = pools.gttCap;
     inf.gtt_used = fKmd->vm()->gttUsedBytes();
-    inf.gtt_max_bo = 8ull << 30;
+    inf.gtt_max_bo = pools.gttMaxBo;
     inf.pt_cap = fKmd->vm()->ptCapCount();
     inf.pt_used = fKmd->vm()->ptUsedCount();
     inf.seq_emitted = fKmd->rings()->seqEmitted();

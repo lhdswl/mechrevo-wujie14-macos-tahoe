@@ -679,7 +679,7 @@ int pm4_emit_timestamp_eop(pm4_cmdbuf_t *cb, uint64_t dst_va)
     pm4_put_unchecked(cb, GFX11_REL_EVENT_TYPE(GFX11_REL_EVENT_BOP_TS) |
                           GFX11_REL_EVENT_INDEX(5u));
     pm4_put_unchecked(cb, GFX11_REL_DST_SEL(0u) |
-                          GFX11_REL_INT_SEL(2u) |
+                          GFX11_REL_INT_SEL(0u) |
                           GFX11_REL_DATA_SEL(GFX11_REL_DATA_SEL_TIMESTAMP));
     pm4_put_unchecked(cb, (uint32_t)cva);
     pm4_put_unchecked(cb, (uint32_t)(cva >> 32));

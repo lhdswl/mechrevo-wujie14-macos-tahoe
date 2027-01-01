@@ -84,7 +84,7 @@ extern void ninpia_nir_run_gfx11_post_args_opts(nir_shader *nir);
 
 namespace {
 
-constexpr const char *kGfxCompilerRev = "phx-aco-gfx-mesa-85fda3b3-gfx1103-v46";
+constexpr const char *kGfxCompilerRev = "phx-aco-gfx-mesa-85fda3b3-gfx1103-v47";
 
 /* M14C runtime A/B toggles (included in VS/MS/PS cache keys):
  *   NINPIA_NO_NGG_OPT=1     : disable NGG Passthrough No-Msg, LATE_ALLOC_GS=63/GE_PC_ALLOC,
@@ -244,11 +244,21 @@ void run_nir_opt_loop(nir_shader *nir) {
     bool huge_shader = (init_instrs >= 49152ull);
     int max_iters = huge_shader ? 3 : 16;
     uint64_t prev_instrs = init_instrs;
+    const nir_opt_peephole_select_options peephole_opts = {
+        .limit = 8u,
+        .indirect_load_ok = true,
+        .expensive_alu_ok = true,
+        .discard_ok = true,
+    };
+    const nir_opt_uub_options uub_opts = {
+        .opt_imul = false,
+    };
     for (int iter = 0; iter < max_iters; ++iter) {
         bool progress = false;
         NIR_PASS(progress, nir, nir_opt_copy_prop);
         NIR_PASS(progress, nir, nir_opt_dce);
         NIR_PASS(progress, nir, nir_opt_dead_cf);
+        NIR_PASS(progress, nir, nir_opt_dead_write_vars);
         if (!huge_shader) {
             NIR_PASS(progress, nir, nir_opt_loop);
             if (nir_opt_loop_unroll(nir)) {
@@ -264,8 +274,13 @@ void run_nir_opt_loop(nir_shader *nir) {
             NIR_PASS(progress, nir, nir_opt_loop);
         }
         NIR_PASS(progress, nir, nir_opt_if, nir_opt_if_optimize_phi_true_false);
+        NIR_PASS(progress, nir, nir_opt_peephole_select, &peephole_opts);
+        NIR_PASS(progress, nir, nir_opt_phi_to_bool);
         NIR_PASS(progress, nir, nir_opt_cse);
+        NIR_PASS(progress, nir, nir_opt_intrinsics);
         NIR_PASS(progress, nir, nir_opt_algebraic);
+        NIR_PASS(progress, nir, nir_opt_fp_math_ctrl);
+        NIR_PASS(progress, nir, nir_opt_uub, &uub_opts);
         NIR_PASS(progress, nir, nir_opt_constant_folding);
         NIR_PASS(progress, nir, nir_opt_undef);
         NIR_PASS(progress, nir, nir_opt_remove_phis);
@@ -278,6 +293,12 @@ void run_nir_opt_loop(nir_shader *nir) {
             }
             prev_instrs = cur_instrs;
         }
+    }
+    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+        if (nir->info.fs.uses_discard) {
+            NIR_PASS(_, nir, nir_opt_move_discards_to_top);
+        }
+        NIR_PASS(_, nir, nir_opt_move_to_top, nir_move_to_top_input_loads_simple);
     }
 }
 

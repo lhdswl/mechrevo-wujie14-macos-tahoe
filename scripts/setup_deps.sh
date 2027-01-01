@@ -194,22 +194,55 @@ MKEOF
     echo "  [OK] Built static Mesa 26.2 ACO/NIR/Addrlib and wrote ${mk}"
 }
 
+detect_gpu_family() {
+    if [[ -n "${NINPIA_GPU_FAMILY:-}" ]]; then
+        printf '%s\n' "${NINPIA_GPU_FAMILY}"
+        return 0
+    fi
+    local has_p2
+    has_p2="$(ioreg -l -w 0 -r -c IOPCIDevice 2>/dev/null | grep -E '"device-id" = <c8150000>' | head -n 1 || true)"
+    if [[ -n "${has_p2}" ]]; then
+        printf 'phoenix2\n'
+    else
+        printf 'phoenix1\n'
+    fi
+}
+
 setup_firmware() {
-    echo "=== [deps] AMD Phoenix microcode (.bin from linux-firmware/amdgpu) -> ${FW_DIR} ==="
+    local fam
+    fam="$(detect_gpu_family)"
+    echo "=== [deps] AMD Phoenix microcode (${fam}, .bin from linux-firmware/amdgpu) -> ${FW_DIR} ==="
     mkdir -p "${FW_DIR}"
-    local files=(
-        psp_13_0_4_toc.bin
-        gc_11_0_1_pfp.bin
-        gc_11_0_1_me.bin
-        gc_11_0_1_mec.bin
-        sdma_6_0_1.bin
-        gc_11_0_1_mes_2.bin
-        gc_11_0_1_mes1.bin
-        gc_11_0_1_imu.bin
-        gc_11_0_1_rlc.bin
-        vcn_4_0_2.bin
-        dcn_3_1_4_dmcub.bin
-    )
+    local files=()
+    if [[ "${fam}" == "phoenix2" ]]; then
+        files=(
+            psp_13_0_11_toc.bin
+            gc_11_0_4_pfp.bin
+            gc_11_0_4_me.bin
+            gc_11_0_4_mec.bin
+            sdma_6_0_1.bin
+            gc_11_0_4_mes_2.bin
+            gc_11_0_4_mes1.bin
+            gc_11_0_4_imu.bin
+            gc_11_0_4_rlc.bin
+            vcn_4_0_2.bin
+            dcn_3_1_4_dmcub.bin
+        )
+    else
+        files=(
+            psp_13_0_4_toc.bin
+            gc_11_0_1_pfp.bin
+            gc_11_0_1_me.bin
+            gc_11_0_1_mec.bin
+            sdma_6_0_1.bin
+            gc_11_0_1_mes_2.bin
+            gc_11_0_1_mes1.bin
+            gc_11_0_1_imu.bin
+            gc_11_0_1_rlc.bin
+            vcn_4_0_2.bin
+            dcn_3_1_4_dmcub.bin
+        )
+    fi
     for f in "${files[@]}"; do
         local dst="${FW_DIR}/${f}"
         if [[ -s "${dst}" ]]; then
@@ -221,16 +254,12 @@ setup_firmware() {
         mv -f "${dst}.tmp" "${dst}"
     done
 
-    python3 - "${FW_DIR}" <<'PY'
+    python3 - "${FW_DIR}" "${files[@]}" <<'PY'
 import struct, sys
 from pathlib import Path
 
 fw_dir = Path(sys.argv[1])
-req = [
-    "psp_13_0_4_toc.bin", "gc_11_0_1_pfp.bin", "gc_11_0_1_me.bin", "gc_11_0_1_mec.bin",
-    "sdma_6_0_1.bin", "gc_11_0_1_mes_2.bin", "gc_11_0_1_mes1.bin",
-    "gc_11_0_1_imu.bin", "gc_11_0_1_rlc.bin", "vcn_4_0_2.bin", "dcn_3_1_4_dmcub.bin",
-]
+req = sys.argv[2:]
 for fn in req:
     b = (fw_dir / fn).read_bytes()
     if len(b) < 256:

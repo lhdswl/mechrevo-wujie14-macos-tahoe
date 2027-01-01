@@ -47,6 +47,7 @@ extern "C" {
 #include <i386/pmCPU.h>
 void mp_rendezvous_no_intrs(void (*action)(void *), void *arg);
 int cpu_number(void);
+int proc_selfpid(void);
 }
 
 // Compile-time ABI guard against Tahoe 26.7.3 (25G342) XNU disassembly of
@@ -227,6 +228,9 @@ static int            gClpcBgUpHoldUs = 500;  // v22.10: non-RT/non-FG (BG<->UTI
 static volatile int   gClpcAc        = 1;   // 1=AC profile, 0=Battery profile (synced from ERAX & ninpiappcd)
 alignas(64) static volatile int      gClpcRtActive = 0; // isolated cache line: read in amdPmMachineIdle
 alignas(64) static volatile uint64_t gClpcRtCalls  = 0; // isolated cache line: written in amdPmActiveRTThreads
+alignas(64) static int               gUiFastPids[NINPIA_UI_FAST_PIDS_MAX] = {};
+static volatile uint32_t             gUiFastPidCount  = 0u;
+static volatile uint64_t             gUiFastBoostHits = 0ull;
 static uint64_t       gTscPerUs      = 3800ull;         // precomputed in lateInit() to avoid IF=0 divq
 static uint64_t       gTscUsRecip32  = (1ull << 32) / 3800ull;
 
@@ -718,6 +722,17 @@ static void amdPmThreadTellUrgency(int urgency, uint64_t rt_period, uint64_t rt_
                                : 0u;
     const bool isEcore = ninpia_clpc_is_ecore(static_cast<int>(lcpu->cpu_num), eMask);
     NinpiaClpcDecision dec = ninpia_clpc_decide_ex(&sl.caps, &gClpcProf, isAc, isEcore, urgency, rt_period, rt_deadline);
+    if ((dec.tier == NINPIA_CLPC_TIER_BG || dec.tier == NINPIA_CLPC_TIER_UTIL)) {
+        const uint32_t fastCnt = __atomic_load_n(&gUiFastPidCount, __ATOMIC_ACQUIRE);
+        if (fastCnt > 0u) {
+            const int curPid = proc_selfpid();
+            if (ninpia_clpc_is_fast_pid(curPid, gUiFastPids, fastCnt)) {
+                dec = ninpia_clpc_decide_ex(&sl.caps, &gClpcProf, isAc, false,
+                                            NINPIA_URG_NORMAL, NINPIA_QOS_TIER_0, NINPIA_QOS_TIER_0);
+                __atomic_fetch_add(&gUiFastBoostHits, 1ull, __ATOMIC_RELAXED);
+            }
+        }
+    }
     if (gClpcThermEn != 0 && dec.should_write) {
         const uint64_t preReq = dec.req_msr;
         const int thermC = __atomic_load_n(&gClpcThermTempC, __ATOMIC_ACQUIRE);
@@ -1262,6 +1277,7 @@ static int clpcModeSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_re
 static int clpcAcSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req);
 static int chooseModeSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req);
 static int ecoreCntSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req);
+static int uiFastPidsSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req);
 static int clpcStatSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req);
 
 static int cstateSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
@@ -1443,6 +1459,9 @@ SYSCTL_INT(_debug, OID_AUTO, ninpia_s0ix_choose_bg_smt, CTLFLAG_RW | CTLFLAG_LOC
 SYSCTL_PROC(_debug, OID_AUTO, ninpia_s0ix_ecore_cnt, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, ecoreCntSysctl, "I",
             "NinpiaCLPC v22.7 Battery Virtual E-Core cluster physical core count (0=off, 1=7P+1E, 2=6P+2E, max half phys cores)");
+SYSCTL_PROC(_debug, OID_AUTO, ninpia_s0ix_ui_fast_pids, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, uiFastPidsSysctl, "A",
+            "NinpiaCLPC lock-free UI-fast PID list (comma-separated, max 8; promotes BG/UTIL icon & QuickLook daemons to FG)");
 SYSCTL_INT(_debug, OID_AUTO, ninpia_s0ix_ecore_max_perf, CTLFLAG_RW | CTLFLAG_LOCKED, &gClpcProf.ecore_max_perf, 0,
            "NinpiaCLPC v22.7 Battery Virtual E-Core BG/UTIL max_perf ceiling (0=use nominal/bg_cap, >0 clamped to [lnl,nominal])");
 SYSCTL_INT(_debug, OID_AUTO, ninpia_s0ix_clpc_down_hold_us, CTLFLAG_RW | CTLFLAG_LOCKED, &gClpcDownHoldUs, 0,
@@ -1520,7 +1539,7 @@ static struct sysctl_oid *const kOids[] = {
     &sysctl__debug_ninpia_s0ix_clpc, &sysctl__debug_ninpia_s0ix_clpc_ac,
     &sysctl__debug_ninpia_s0ix_choose_cpu, &sysctl__debug_ninpia_s0ix_choose_margin,
     &sysctl__debug_ninpia_s0ix_choose_pack, &sysctl__debug_ninpia_s0ix_choose_bg_smt,
-    &sysctl__debug_ninpia_s0ix_ecore_cnt, &sysctl__debug_ninpia_s0ix_ecore_max_perf, &sysctl__debug_ninpia_s0ix_clpc_down_hold_us, &sysctl__debug_ninpia_s0ix_clpc_bg_up_hold_us,
+    &sysctl__debug_ninpia_s0ix_ecore_cnt, &sysctl__debug_ninpia_s0ix_ui_fast_pids, &sysctl__debug_ninpia_s0ix_ecore_max_perf, &sysctl__debug_ninpia_s0ix_clpc_down_hold_us, &sysctl__debug_ninpia_s0ix_clpc_bg_up_hold_us,
     &sysctl__debug_ninpia_s0ix_clpc_rt_cstate, &sysctl__debug_ninpia_s0ix_clpc_bg_cap, &sysctl__debug_ninpia_s0ix_clpc_use_task_qos,
     &sysctl__debug_ninpia_s0ix_clpc_epp_rt_ac, &sysctl__debug_ninpia_s0ix_clpc_epp_fg_ac, &sysctl__debug_ninpia_s0ix_clpc_epp_norm_ac,
     &sysctl__debug_ninpia_s0ix_clpc_epp_util_ac, &sysctl__debug_ninpia_s0ix_clpc_epp_bg_ac,
@@ -4141,6 +4160,41 @@ static int ecoreCntSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_re
         return EINVAL;
     __atomic_store_n(&gEcoreCnt, v, __ATOMIC_RELEASE);
     clpcUpdateEcoreMask();
+    return 0;
+}
+
+static int uiFastPidsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    char out[160];
+    const uint32_t curCnt = __atomic_load_n(&gUiFastPidCount, __ATOMIC_ACQUIRE);
+    size_t pos = 0;
+    for (uint32_t i = 0u; i < curCnt && i < NINPIA_UI_FAST_PIDS_MAX; i++) {
+        const int w = snprintf(out + pos, sizeof(out) - pos, "%s%d", (i ? "," : ""), gUiFastPids[i]);
+        if (w > 0 && static_cast<size_t>(w) < sizeof(out) - pos) pos += static_cast<size_t>(w);
+    }
+    const int w2 = snprintf(out + pos, sizeof(out) - pos, "%shits=%llu", (pos ? " " : ""),
+                            static_cast<unsigned long long>(__atomic_load_n(&gUiFastBoostHits, __ATOMIC_RELAXED)));
+    if (w2 > 0 && static_cast<size_t>(w2) < sizeof(out) - pos) pos += static_cast<size_t>(w2);
+    out[pos < sizeof(out) ? pos : sizeof(out) - 1] = '\0';
+
+    int err = SYSCTL_OUT(req, out, strlen(out) + 1);
+    if (err || !req->newptr)
+        return err;
+
+    char in[128];
+    const size_t nlen = (req->newlen < sizeof(in) - 1) ? req->newlen : (sizeof(in) - 1);
+    err = SYSCTL_IN(req, in, nlen);
+    if (err)
+        return err;
+    in[nlen] = '\0';
+
+    int parsed[NINPIA_UI_FAST_PIDS_MAX] = {};
+    const uint32_t n = ninpia_clpc_parse_fast_pids(in, parsed, NINPIA_UI_FAST_PIDS_MAX);
+    // Publish with count=0 barrier so lock-free IF=0 readers never observe half-written PIDs.
+    __atomic_store_n(&gUiFastPidCount, 0u, __ATOMIC_RELEASE);
+    for (uint32_t i = 0u; i < NINPIA_UI_FAST_PIDS_MAX; i++) {
+        gUiFastPids[i] = (i < n) ? parsed[i] : 0;
+    }
+    __atomic_store_n(&gUiFastPidCount, n, __ATOMIC_RELEASE);
     return 0;
 }
 
