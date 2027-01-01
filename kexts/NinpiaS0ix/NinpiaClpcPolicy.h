@@ -1017,6 +1017,24 @@ static inline uint32_t ninpia_clpc_parse_fast_pids(const char *s, int *out_pids,
     return n;
 }
 
+// Clamshell S0i3 entry-boundary lid-reopen guard:
+// Prevents gEcDrain / gGpeClear in amdPmCPUHalt() from swallowing a lid-open event that
+// arrived during macOS's 12-15s darkwakelinger -> Entering Sleep commit window and trapping
+// the machine in True S0i3 with the clamshell already wide open.
+// EC RAM 0x7F bit 0 is 0=closed (0x00/0x80), 1=open (0x01/0x81); 0xFF indicates absent/invalid EC.
+static inline bool ninpia_s0ix_is_ec_lid_closed(uint8_t ec_lids_byte) {
+    return (ec_lids_byte != 0xFFu) && ((ec_lids_byte & 1u) == 0u);
+}
+
+static inline bool ninpia_s0ix_is_ec_lid_open(uint8_t ec_lids_byte) {
+    return (ec_lids_byte != 0xFFu) && ((ec_lids_byte & 1u) != 0u);
+}
+
+static inline bool ninpia_s0ix_should_abort_halt_for_lid(bool lid_closed_at_sleep,
+                                                         uint8_t ec_lids_now) {
+    return lid_closed_at_sleep && ninpia_s0ix_is_ec_lid_open(ec_lids_now);
+}
+
 #ifdef __cplusplus
 }
 #endif

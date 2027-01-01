@@ -148,19 +148,33 @@ for _ in $(seq 1 50); do
     sleep 0.2
 done
 
-# Wait for the first live WindowServer frame BEFORE switching HUBP0 to VMID15 Zero-Copy
-# (prevents cold-boot white-screen race while SSE linear scanout is still initializing).
+# Wait for WindowServer to render live frames AND finish any boot-time HiDPI mode-switch
+# (stable scl= geometry across 2 ticks + >=12 frames) BEFORE arming VMID15 Zero-Copy
+# (prevents cold-boot mode-switch vs VMID15 race causing FAULT_ADDR=0x0_08000000 on 2560x1600 panels).
 if [[ "${M2}" -eq 1 ]]; then
+    PREV_SCL=""
+    STABLE_TICKS=0
     for _ in $(seq 1 30); do
-        if [[ "$(sysctl -n debug.ninpia_disp_iop_ok 2>/dev/null || echo 0)" -gt 0 ]]; then
-            break
+        IOP_NOW="$(sysctl -n debug.ninpia_disp_iop_ok 2>/dev/null || echo 0)"
+        CUR_SCL="$(sysctl -n debug.ninpia_fb_drr_stat 2>/dev/null | sed -n 's/.*\(scl=[^ ]*\).*/\1/p' || true)"
+        if [[ "${IOP_NOW}" -ge 12 ]]; then
+            if [[ -n "${CUR_SCL}" && "${CUR_SCL}" == "${PREV_SCL}" ]]; then
+                STABLE_TICKS=$(( STABLE_TICKS + 1 ))
+                if [[ "${STABLE_TICKS}" -ge 2 ]]; then
+                    break
+                fi
+            else
+                STABLE_TICKS=0
+            fi
         fi
+        PREV_SCL="${CUR_SCL}"
         sleep 0.5
     done
+    sleep 0.5
 fi
 
 if [[ ! -e "${BASE}/zerocopy-off" ]]; then
-    sysctl -w debug.ninpia_fb_zerocopy=1 >/dev/null 2>&1 || true
+    sysctl -w debug.ninpia_fb_zc_faults=0 debug.ninpia_fb_zerocopy=1 >/dev/null 2>&1 || true
 fi
 
 if [[ ! -e "${BASE}/gfxoff-off" ]]; then

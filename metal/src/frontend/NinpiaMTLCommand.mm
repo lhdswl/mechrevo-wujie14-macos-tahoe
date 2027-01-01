@@ -412,6 +412,12 @@ static const NinpiaDebugCfg &ninpia_debug_cfg(void) {
     int expected = 0;
     if (s_init.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
         NinpiaDebugCfg c{};
+        /* Always emit full GL2 writeback/invalidate for WindowServer desktop compositing
+         * (prevents dirty GL2 lines on 2560x1440/10-bit linear IOSurfaces scanned by DCN/CPU).
+         * Apps/games/compute keep intra-IB Hot-GL2; explicit cfg/env still overrides for A/B. */
+        if (ninpia_is_windowserver()) {
+            c.hot_gl2 = 0;
+        }
         /* Optional runtime hot-bisect config file (read once per process, zero per-frame I/O). */
         if (FILE *fp = fopen("/Users/Shared/ninpia/metal-debug.cfg", "r")) {
             char line[256];
@@ -5013,7 +5019,7 @@ static int ninpia_emit_blit_compute_dispatch_ex(NinpiaExecCtx &ctx,
     if (erc == 0) erc = pm4_emit_cs_partial_flush(cb);
     if (erc == 0) erc = pm4_emit_acquire_mem_gfx11(cb, acquireGcrCntl);
     if (erc == 0 && bst) {
-        bst->compute_dirty_l2 = (acquireGcrCntl == GFX11_GCR_CNTL_COMPUTE_L1_ONLY);
+        bst->compute_dirty_l2 = ((acquireGcrCntl & GFX11_GCR_GL2_WB) == 0u);
     }
     return (erc == 0) ? 0 : -erc;
 }
@@ -5158,7 +5164,7 @@ static int ninpia_try_compute_fill_u32(NinpiaExecCtx &ctx,
     if (erc == 0) erc = pm4_emit_cs_partial_flush(cb);
     if (erc == 0) erc = pm4_emit_acquire_mem_gfx11(cb, acquireGcrCntl);
     if (erc == 0 && bst) {
-        bst->compute_dirty_l2 = (acquireGcrCntl == GFX11_GCR_CNTL_COMPUTE_L1_ONLY);
+        bst->compute_dirty_l2 = ((acquireGcrCntl & GFX11_GCR_GL2_WB) == 0u);
     }
     return (erc == 0) ? 0 : -erc;
 }
@@ -5488,7 +5494,7 @@ static int ninpia_emit_blit_compute_dispatch(NinpiaExecCtx &ctx,
     if (erc == 0) erc = pm4_emit_cs_partial_flush(cb);
     if (erc == 0) erc = pm4_emit_acquire_mem_gfx11(cb, acquireGcrCntl);
     if (erc == 0 && bst) {
-        bst->compute_dirty_l2 = (acquireGcrCntl == GFX11_GCR_CNTL_COMPUTE_L1_ONLY);
+        bst->compute_dirty_l2 = ((acquireGcrCntl & GFX11_GCR_GL2_WB) == 0u);
     }
     return (erc == 0) ? 0 : -erc;
 }
@@ -7922,11 +7928,9 @@ static bool ninpia_batches_can_use_comp0(NinpiaMTLDevice *dev,
             if (cb.err == 0) {
                 int erc = pm4_emit_cs_partial_flush(&cb);
                 if (erc == 0) {
-                    const uint32_t tailGcr =
-                        (!sync && ninpia_hot_gl2_enabled())
-                            ? GFX11_GCR_CNTL_COMPUTE_L1_ONLY
-                            : GFX11_GCR_CNTL_COMPUTE_ALL;
-                    erc = pm4_emit_acquire_mem_gfx11(&cb, tailGcr);
+                    /* Always flush GL2 on compute IB close so CPU, DCN scanout, and
+                     * cross-queue consumers see coherent DRAM; intra-IB dispatches stay hot. */
+                    erc = pm4_emit_acquire_mem_gfx11(&cb, GFX11_GCR_CNTL_COMPUTE_ALL);
                 }
                 if (erc != 0) {
                     frc = -erc;
@@ -8729,8 +8733,10 @@ static bool ninpia_batches_can_use_comp0(NinpiaMTLDevice *dev,
                     const uint32_t barGcr =
                         cmd.isIndirect
                             ? GFX11_GCR_CNTL_COMPUTE_ALL
-                            : ((cmd.barrierBeforeDispatch && !ninpia_hot_gl2_enabled())
-                                   ? GFX11_GCR_CNTL_COMPUTE_ALL
+                            : (cmd.barrierBeforeDispatch
+                                   ? (ninpia_hot_gl2_enabled()
+                                          ? GFX11_GCR_CNTL_HOT_GL2_META
+                                          : GFX11_GCR_CNTL_COMPUTE_ALL)
                                    : GFX11_GCR_CNTL_COMPUTE_L1_ONLY);
                     erc = pm4_emit_acquire_mem_gfx11(&cb, barGcr);
                 }
@@ -10139,8 +10145,16 @@ struct NinpiaRenderIbState {
                 NinpiaBlitIbState shadowBst{};
                 NSMutableArray<NinpiaMTLTexture *> *preSyncedPending = [NSMutableArray array];
                 for (NinpiaMTLTexture *t in gpuShadowIns) {
-                    if (!sib_open || (scb.cap_dw - scb.len_dw) < 160u || sib_cnt >= 64u) {
+                    if (!sib_open || (scb.cap_dw - scb.len_dw) < 168u || sib_cnt >= 64u) {
                         if (sib_open) {
+                            if (shadowBst.compute_dirty_l2) {
+                                int aerc = pm4_emit_acquire_mem_gfx11(&scb, GFX11_GCR_CNTL_COMPUTE_ALL);
+                                if (aerc != 0) {
+                                    ctx.abandon_ib_slot(sib_va);
+                                    return -aerc;
+                                }
+                                shadowBst.compute_dirty_l2 = false;
+                            }
                             snprintf(ctx.cur_ib_tag, sizeof(ctx.cur_ib_tag), "shadow_up cnt=%u", sib_cnt);
                             int src = ctx.submit_async(NINPIA_AMDGPU_HW_IP_GFX, sib_va, &scb, nullptr);
                             if (src != 0) return src;
@@ -10171,6 +10185,14 @@ struct NinpiaRenderIbState {
                         sib_cnt++;
                     } else {
                         if (sib_open && sib_cnt > 0u) {
+                            if (shadowBst.compute_dirty_l2) {
+                                int aerc = pm4_emit_acquire_mem_gfx11(&scb, GFX11_GCR_CNTL_COMPUTE_ALL);
+                                if (aerc != 0) {
+                                    ctx.abandon_ib_slot(sib_va);
+                                    return -aerc;
+                                }
+                                shadowBst.compute_dirty_l2 = false;
+                            }
                             int src = ctx.submit_and_wait(NINPIA_AMDGPU_HW_IP_GFX, sib_va, &scb);
                             if (src != 0) return src;
                             for (NinpiaMTLTexture *pt in preSyncedPending) {
@@ -10188,6 +10210,14 @@ struct NinpiaRenderIbState {
                     }
                 }
                 if (sib_open && sib_cnt > 0u) {
+                    if (shadowBst.compute_dirty_l2) {
+                        int aerc = pm4_emit_acquire_mem_gfx11(&scb, GFX11_GCR_CNTL_COMPUTE_ALL);
+                        if (aerc != 0) {
+                            ctx.abandon_ib_slot(sib_va);
+                            return -aerc;
+                        }
+                        shadowBst.compute_dirty_l2 = false;
+                    }
                     snprintf(ctx.cur_ib_tag, sizeof(ctx.cur_ib_tag), "shadow_up cnt=%u", sib_cnt);
                     int src = ctx.submit_async(NINPIA_AMDGPU_HW_IP_GFX, sib_va, &scb, nullptr);
                     if (src != 0) return src;
@@ -10245,6 +10275,9 @@ struct NinpiaRenderIbState {
                 _device->_blitClearPso[2] != nil;
 
             if (rt->_dccEnabled) {
+                /* Emit only bit-universal GFX11 DCC fast-clear codes (0000 = all bits 0,
+                 * 1111_UNORM = all bits 1) so raw R32_UINT blitT2B/blitT2T and reinterpreted
+                 * texture views can never misdecode channel-dependent clear codes. */
                 const bool is8888 =
                     (rt->_pixelFormat == MTLPixelFormatBGRA8Unorm ||
                      rt->_pixelFormat == MTLPixelFormatRGBA8Unorm ||
@@ -10258,14 +10291,6 @@ struct NinpiaRenderIbState {
                     dccCode = GFX11_DCC_CLEAR_0000;
                 } else if ((is8888 || is1010102) && packed == 0xFFFFFFFFu) {
                     dccCode = GFX11_DCC_CLEAR_1111_UNORM;
-                } else if (is8888 && packed == 0xFF000000u) {
-                    dccCode = GFX11_DCC_CLEAR_0001_UNORM;
-                } else if (is8888 && packed == 0x00FFFFFFu) {
-                    dccCode = GFX11_DCC_CLEAR_1110_UNORM;
-                } else if (rt->_pixelFormat == MTLPixelFormatRG16Float && packed == 0x3C003C00u) {
-                    dccCode = GFX11_DCC_CLEAR_1111_FP16;
-                } else if (rt->_pixelFormat == MTLPixelFormatR32Float && packed == 0x3F800000u) {
-                    dccCode = GFX11_DCC_CLEAR_1111_FP32;
                 }
                 if (dccCode != GFX11_DCC_UNCOMPRESSED) {
                     rc = emit_fast_fill(rt->_dccMetaVA, dccCode,
@@ -10339,10 +10364,8 @@ struct NinpiaRenderIbState {
             const uint32_t hi32 =
                 static_cast<uint32_t>(px16[2]) | (static_cast<uint32_t>(px16[3]) << 16);
             if (lo32 == hi32) {
-                if (rt->_dccEnabled && (lo32 == 0u || lo32 == 0x3C003C00u)) {
-                    const uint32_t dccCode =
-                        (lo32 == 0u) ? GFX11_DCC_CLEAR_0000 : GFX11_DCC_CLEAR_1111_FP16;
-                    rc = emit_fast_fill(rt->_dccMetaVA, dccCode,
+                if (rt->_dccEnabled && lo32 == 0u) {
+                    rc = emit_fast_fill(rt->_dccMetaVA, GFX11_DCC_CLEAR_0000,
                                         rt->_dccMetaSize, /*emit_acquire=*/true);
                 } else {
                     rc = emit_fast_fill(rt_va, lo32, clear_bytes,
@@ -10454,23 +10477,9 @@ struct NinpiaRenderIbState {
                 uint32_t dccCode = GFX11_DCC_UNCOMPRESSED;
                 if (uni32 && fill32 == 0u) {
                     dccCode = GFX11_DCC_CLEAR_0000;
-                } else if (rt->_pixelFormat == MTLPixelFormatRGBA16Unorm) {
-                    if (clr4[0] == 0xFFFFFFFFu && clr4[1] == 0xFFFFFFFFu) {
-                        dccCode = GFX11_DCC_CLEAR_1111_UNORM;
-                    } else if (clr4[0] == 0x00000000u && clr4[1] == 0xFFFF0000u) {
-                        dccCode = GFX11_DCC_CLEAR_0001_UNORM;
-                    } else if (clr4[0] == 0xFFFFFFFFu && clr4[1] == 0x0000FFFFu) {
-                        dccCode = GFX11_DCC_CLEAR_1110_UNORM;
-                    }
-                } else if (rt->_pixelFormat == MTLPixelFormatRG32Float) {
-                    if (clr4[0] == 0x3F800000u && clr4[1] == 0x3F800000u) {
-                        dccCode = GFX11_DCC_CLEAR_1111_FP32;
-                    }
-                } else if (rt->_pixelFormat == MTLPixelFormatRGBA32Float) {
-                    if (clr4[0] == 0x3F800000u && clr4[1] == 0x3F800000u &&
-                        clr4[2] == 0x3F800000u && clr4[3] == 0x3F800000u) {
-                        dccCode = GFX11_DCC_CLEAR_1111_FP32;
-                    }
+                } else if (rt->_pixelFormat == MTLPixelFormatRGBA16Unorm &&
+                           clr4[0] == 0xFFFFFFFFu && clr4[1] == 0xFFFFFFFFu) {
+                    dccCode = GFX11_DCC_CLEAR_1111_UNORM;
                 }
                 if (dccCode != GFX11_DCC_UNCOMPRESSED) {
                     rc = emit_fast_fill(rt->_dccMetaVA, dccCode,
@@ -12599,11 +12608,9 @@ struct NinpiaBlitIbGuard {
             return rc;
         }
         if (cb.err == 0) {
-            const uint32_t tailGcr =
-                (!sync && !bg.bst.dma_dirty && ninpia_hot_gl2_enabled())
-                    ? GFX11_GCR_CNTL_COMPUTE_L1_ONLY
-                    : GFX11_GCR_CNTL_COMPUTE_ALL;
-            int erc = pm4_emit_acquire_mem_gfx11(&cb, tailGcr);
+            /* Always flush GL2 on blit IB close so CPU, DCN scanout, and cross-IB consumers
+             * observe coherent DRAM; intra-IB blit ops stay hot via COMPUTE_L1_ONLY. */
+            int erc = pm4_emit_acquire_mem_gfx11(&cb, GFX11_GCR_CNTL_COMPUTE_ALL);
             if (erc != 0) {
                 return -erc;
             }
@@ -15247,6 +15254,9 @@ static int ninpia_bvh_build_tree_gpu(NinpiaMTLDevice *dev,
                 break;
             }
             if (cbOpen && cb.len_dw > 0u) {
+                int erc = pm4_emit_cs_partial_flush(&cb);
+                if (erc == 0) erc = pm4_emit_acquire_mem_gfx11(&cb, GFX11_GCR_CNTL_COMPUTE_ALL);
+                if (erc != 0) { rc = -erc; break; }
                 rc = ctx.submit_async(NINPIA_AMDGPU_HW_IP_GFX, ibVa, &cb, nullptr);
                 cbOpen = false;
                 if (rc != 0) break;
@@ -16382,8 +16392,19 @@ static void ninpia_collect_written_iosurfaces(NSArray *batchesToRun,
                                 uint32_t sib_cnt = 0u;
                                 NinpiaBlitIbState shadowBst{};
                                 for (NinpiaMTLTexture *st in gpuShadowPending) {
-                                    if (!sib_open || (scb.cap_dw - scb.len_dw) < 160u || sib_cnt >= 64u) {
+                                    if (!sib_open || (scb.cap_dw - scb.len_dw) < 168u || sib_cnt >= 64u) {
                                         if (sib_open && sib_cnt > 0u) {
+                                            if (shadowBst.compute_dirty_l2) {
+                                                int aerc = pm4_emit_acquire_mem_gfx11(&scb, GFX11_GCR_CNTL_COMPUTE_ALL);
+                                                if (aerc != 0) {
+                                                    ctx.abandon_ib_slot(sib_va);
+                                                    rc = -aerc;
+                                                    errMsg = [NSString stringWithFormat:@"shadow t2b GL2 WB failed (%d)", rc];
+                                                    sib_open = false;
+                                                    break;
+                                                }
+                                                shadowBst.compute_dirty_l2 = false;
+                                            }
                                             snprintf(ctx.cur_ib_tag, sizeof(ctx.cur_ib_tag), "shadow_rb cnt=%u", sib_cnt);
                                             int src = ctx.submit_async(NINPIA_AMDGPU_HW_IP_GFX, sib_va, &scb, nullptr);
                                             if (src != 0) {
@@ -16424,6 +16445,19 @@ static void ninpia_collect_written_iosurfaces(NSArray *batchesToRun,
                                     } else {
                                         if (!cpuShadowOuts) cpuShadowOuts = [NSMutableArray array];
                                         [cpuShadowOuts addObject:st];
+                                    }
+                                }
+                                if (rc == 0 && sib_open && sib_cnt > 0u) {
+                                    if (shadowBst.compute_dirty_l2) {
+                                        int aerc = pm4_emit_acquire_mem_gfx11(&scb, GFX11_GCR_CNTL_COMPUTE_ALL);
+                                        if (aerc != 0) {
+                                            ctx.abandon_ib_slot(sib_va);
+                                            rc = -aerc;
+                                            errMsg = [NSString stringWithFormat:@"shadow t2b GL2 WB failed (%d)", rc];
+                                            sib_open = false;
+                                        } else {
+                                            shadowBst.compute_dirty_l2 = false;
+                                        }
                                     }
                                 }
                                 if (rc == 0 && sib_open && sib_cnt > 0u) {
@@ -17091,8 +17125,19 @@ struct NinpiaCoalescedRunState {
                     uint32_t sib_cnt = 0u;
                     NinpiaBlitIbState shadowBst{};
                     for (NinpiaMTLTexture *st in gpuShadowPending) {
-                        if (!sib_open || (scb.cap_dw - scb.len_dw) < 160u || sib_cnt >= 64u) {
+                        if (!sib_open || (scb.cap_dw - scb.len_dw) < 168u || sib_cnt >= 64u) {
                             if (sib_open && sib_cnt > 0u) {
+                                if (shadowBst.compute_dirty_l2) {
+                                    int aerc = pm4_emit_acquire_mem_gfx11(&scb, GFX11_GCR_CNTL_COMPUTE_ALL);
+                                    if (aerc != 0) {
+                                        ctx.abandon_ib_slot(sib_va);
+                                        rc = -aerc;
+                                        errMsg = [NSString stringWithFormat:@"shadow t2b GL2 WB failed (%d)", rc];
+                                        sib_open = false;
+                                        break;
+                                    }
+                                    shadowBst.compute_dirty_l2 = false;
+                                }
                                 snprintf(ctx.cur_ib_tag, sizeof(ctx.cur_ib_tag), "shadow_rb cnt=%u", sib_cnt);
                                 int src = ctx.submit_async(NINPIA_AMDGPU_HW_IP_GFX, sib_va, &scb, nullptr);
                                 if (src != 0) {
@@ -17133,6 +17178,19 @@ struct NinpiaCoalescedRunState {
                         } else {
                             if (!cpuShadowOuts) cpuShadowOuts = [NSMutableArray array];
                             [cpuShadowOuts addObject:st];
+                        }
+                    }
+                    if (rc == 0 && sib_open && sib_cnt > 0u) {
+                        if (shadowBst.compute_dirty_l2) {
+                            int aerc = pm4_emit_acquire_mem_gfx11(&scb, GFX11_GCR_CNTL_COMPUTE_ALL);
+                            if (aerc != 0) {
+                                ctx.abandon_ib_slot(sib_va);
+                                rc = -aerc;
+                                errMsg = [NSString stringWithFormat:@"shadow t2b GL2 WB failed (%d)", rc];
+                                sib_open = false;
+                            } else {
+                                shadowBst.compute_dirty_l2 = false;
+                            }
                         }
                     }
                     if (rc == 0 && sib_open && sib_cnt > 0u) {

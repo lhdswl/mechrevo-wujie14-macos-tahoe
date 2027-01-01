@@ -16,6 +16,7 @@
 
 #define NINPIA_PROP_GPU_READY      "ninpia-gpu-ready"
 #define NINPIA_PROP_KMD_BUILD      "ninpia-kmd-build"
+#define NINPIA_PROP_CU_ACTIVE      "ninpia-cu-active"
 #define NINPIA_PROP_FB_MC_BASE     "ninpia-fb-mc-base"
 #define NINPIA_PROP_FB_PHYS        "ninpia-fb-phys"
 #define NINPIA_PROP_FB_SIZE        "ninpia-fb-size"

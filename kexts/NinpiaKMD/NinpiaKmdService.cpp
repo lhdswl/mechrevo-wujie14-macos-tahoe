@@ -9,6 +9,7 @@
 #include "NinpiaSmuPm.hpp"
 #include "NinpiaRings.hpp"
 #include "NinpiaFwBoot.hpp"
+#include "ninpia/NinpiaBoardProfile.hpp"
 
 #include <IOKit/IOLib.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
@@ -544,6 +545,7 @@ bool NinpiaKMD::start(IOService *provider) {
         fFbAperLen  = fFbAper->getLength();
     }
     readFbLayout();
+    fGpuTopo = ninpia::kmd::defaultPhoenixCuTopology(fPciDevId, fPciRevId);
 
     fVm    = kmdAlloc<ninpia::kmd::GpuVmManager>(this);
     fPm    = kmdAlloc<ninpia::kmd::SmuPmEngine>(this);
@@ -556,9 +558,14 @@ bool NinpiaKMD::start(IOService *provider) {
     }
 
     gKmd = this;
+    probeGpuTopology();
     registerSysctls();
 
     setProperty(NINPIA_PROP_KMD_BUILD, kNinpiaKmdBuild, 32);
+    if (fGpuTopo.fromHw && fGpuTopo.activeCu > 0u) {
+        setProperty(NINPIA_PROP_CU_ACTIVE, fGpuTopo.activeCu, 32);
+        fPci->setProperty(NINPIA_PROP_CU_ACTIVE, fGpuTopo.activeCu, 32);
+    }
     setProperty(NINPIA_PROP_FB_MC_BASE, fFbMcBase, 64);
     setProperty(NINPIA_PROP_FB_PHYS, fFbPhys, 64);
     setProperty(NINPIA_PROP_FB_SIZE, fFbSize, 64);
@@ -587,11 +594,45 @@ bool NinpiaKMD::start(IOService *provider) {
     registerPowerDriver(this, kPowerStates, 2);
 
     registerService();
-    IOLog("NinpiaKMD: started (PCI 1002:%04x rev 0x%02x, FB=0x%llx %llu MiB, BAR0=%llu MiB)\n",
-          fPciDevId, fPciRevId, static_cast<unsigned long long>(fFbMcBase),
+    IOLog("NinpiaKMD: started (PCI 1002:%04x rev 0x%02x, CU=%u[%s], FB=0x%llx %llu MiB, BAR0=%llu MiB)\n",
+          fPciDevId, fPciRevId, fGpuTopo.activeCu, fGpuTopo.fromHw ? "hw" : "fallback",
+          static_cast<unsigned long long>(fFbMcBase),
           static_cast<unsigned long long>(fFbSize >> 20),
           static_cast<unsigned long long>(fFbAperLen >> 20));
     return true;
+}
+
+void NinpiaKMD::probeGpuTopology() {
+    if (!hasMmio() || fGpuTopo.fromHw) return;
+    /* Strict lock order matching NinpiaSmuPm.cpp: fQueueLock -> ScopedGfxAwake (fGfxLock). */
+    if (fRings) fRings->lockGcQueues();
+    uint32_t saDis = 0xFFFFFFFFu;
+    uint32_t saCfg[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
+    {
+        ninpia::kmd::ScopedGfxAwake awake(fPm);
+        saDis = rreg(ninpia::regs::kGcCcSaUnitDisable) |
+                rreg(ninpia::regs::kGcUserSaUnitDisable);
+        if (saDis != 0xFFFFFFFFu) {
+            for (uint32_t sa = 0u; sa < 2u; sa++) {
+                wreg(ninpia::regs::kGcGrbmGfxIndex, ninpia::kmd::makeGrbmGfxIndexSeSa(0u, sa));
+                (void)rreg(ninpia::regs::kGcGrbmGfxIndex);
+                saCfg[sa] = rreg(ninpia::regs::kGcCcShaderArrayConfig) |
+                            rreg(ninpia::regs::kGcUserShaderArrayConfig);
+            }
+            wreg(ninpia::regs::kGcGrbmGfxIndex, ninpia::regs::kGcGrbmGfxIndexBroadcast);
+            (void)rreg(ninpia::regs::kGcGrbmGfxIndex);
+        }
+    }
+    if (fRings) fRings->unlockGcQueues();
+
+    const ninpia::kmd::GpuCuTopology decoded =
+        ninpia::kmd::decodeGfx11PhoenixCuTopology(fPciDevId, saDis, saCfg);
+    if (decoded.fromHw) {
+        fGpuTopo = decoded;
+        IOLog("NinpiaKMD: HW CU topology probed (PCI 1002:%04x rev 0x%02x, activeCU=%u, bitmap=[0x%x,0x%x], saDis=0x%x)\n",
+              fPciDevId, fPciRevId, fGpuTopo.activeCu,
+              fGpuTopo.cuBitmap[0], fGpuTopo.cuBitmap[1], saDis);
+    }
 }
 
 void NinpiaKMD::stop(IOService *provider) {
@@ -630,6 +671,17 @@ void NinpiaKMD::unregisterSysctls() {
 
 void NinpiaKMD::publishGpuReady(bool ready) {
     if (!fPci) return;
+    if (ready) {
+        probeGpuTopology();
+        if (fGpuTopo.fromHw && fGpuTopo.activeCu > 0u) {
+            setProperty(NINPIA_PROP_CU_ACTIVE, fGpuTopo.activeCu, 32);
+            fPci->setProperty(NINPIA_PROP_CU_ACTIVE, fGpuTopo.activeCu, 32);
+        }
+        const ninpia::AmdGpuProfile prof =
+            ninpia::detectAmdGpuProfile(fPciDevId, fPciRevId, fGpuTopo.fromHw ? fGpuTopo.activeCu : 0u);
+        fPci->setProperty("model", const_cast<char *>(prof.modelName),
+                          static_cast<unsigned int>(strlen(prof.modelName) + 1u));
+    }
     fPci->setProperty(NINPIA_PROP_GPU_READY, ready ? kOSBooleanTrue : kOSBooleanFalse);
     if (ready)
         fPci->registerService();

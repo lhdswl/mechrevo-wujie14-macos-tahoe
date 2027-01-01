@@ -20,7 +20,7 @@
 #include "ninpia/NinpiaDisplayLink.h"
 #include "NinpiaKmdPolicies.hpp"
 
-static constexpr uint32_t kNinpiaKmdBuild = 111u;
+static constexpr uint32_t kNinpiaKmdBuild = 112u;
 
 namespace ninpia::kmd {
 class GpuVmManager;
@@ -68,6 +68,7 @@ public:
     void publishGpuReady(bool ready);
     int  notifySurfaceMark(uint32_t surfaceId, uint32_t pending);
     uint32_t cachedGbAddrConfig();
+    const ninpia::kmd::GpuCuTopology &gpuTopology() const { return fGpuTopo; }
     bool isSleeping() const { return __atomic_load_n(&fSleeping, __ATOMIC_ACQUIRE); }
     bool isSuspended() const { return __atomic_load_n(&fSuspended, __ATOMIC_ACQUIRE); }
     void setSuspended(bool s) { __atomic_store_n(&fSuspended, s, __ATOMIC_RELEASE); }
@@ -77,6 +78,7 @@ public:
 
 private:
     void readFbLayout();
+    void probeGpuTopology();
     void registerSysctls();
     void unregisterSysctls();
 
@@ -92,6 +94,7 @@ private:
     uint64_t fFbAperLen{0};
     uint32_t fHdpFlushDword{0};
     uint32_t fGbAddrConfigCache{0};
+    ninpia::kmd::GpuCuTopology fGpuTopo{1u, 2u, 6u, 4u, 0xFu, 12u, {0x3Fu, 0x3Fu}, false};
     volatile NinpiaSurfMarkFn fSurfMarkFn{nullptr};
     uint16_t fPciDevId{0};
     uint8_t  fPciRevId{0};

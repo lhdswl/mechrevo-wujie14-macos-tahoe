@@ -870,6 +870,83 @@ static inline uint32_t computeReportedVramMb(uint64_t hwFbSizeBytes, int bootOve
     return (hwMb < 2048u) ? 2048u : hwMb;
 }
 
+/* ---- 16. GFX11.0.3 (Phoenix1 / Phoenix2 / Hawk Point) Hardware WGP/CU Fuse Decoding ---- */
+struct GpuCuTopology {
+    uint32_t numShaderEngines;
+    uint32_t numShaderArraysPerSe;
+    uint32_t numCuPerSh;
+    uint32_t numRbPipes;
+    uint32_t enabledRbMask;
+    uint32_t activeCu;
+    uint32_t cuBitmap[2];
+    bool     fromHw;
+};
+
+static inline uint32_t makeGrbmGfxIndexSeSa(uint32_t se, uint32_t sa) {
+    /* INSTANCE_BROADCAST_WRITES (bit 30) | SE_INDEX[23:16] | SA_INDEX[15:8] */
+    return 0x40000000u | ((se & 0xFFu) << 16) | ((sa & 0xFFu) << 8);
+}
+
+/* Decode active WGP/CU topology from GFX11.0.3 hardware fuse registers
+ * (CC_GC_SA_UNIT_DISABLE | GC_USER_SA_UNIT_DISABLE and per-SA
+ *  CC_GC_SHADER_ARRAY_CONFIG | GC_USER_SHADER_ARRAY_CONFIG), matching Linux
+ * gfx_v11_0_get_wgp_active_bitmap_per_sh() / gfx_v11_0_get_cu_active_bitmap_per_sh().
+ * Returns fromHw=false if any register reads 0xFFFFFFFF (power-gated) or yields 0 active CUs. */
+static inline GpuCuTopology decodeGfx11PhoenixCuTopology(uint16_t pciDevId,
+                                                         uint32_t saUnitDisable,
+                                                         const uint32_t saShaderCfg[2]) {
+    const bool isPhoenix2 = (pciDevId == 0x15C8u);
+    const uint32_t maxSa = 2u;
+    const uint32_t maxWgpPerSa = isPhoenix2 ? 2u : 3u;
+    const uint32_t numCuPerSh = maxWgpPerSa * 2u;
+    const uint32_t numRb = isPhoenix2 ? 2u : 4u;
+    const uint32_t rbMask = isPhoenix2 ? 0x3u : 0xFu;
+
+    GpuCuTopology t{1u, maxSa, numCuPerSh, numRb, rbMask, 0u, {0u, 0u}, false};
+    if (saUnitDisable == 0xFFFFFFFFu)
+        return t;
+
+    const uint32_t saDisabledBits = (saUnitDisable >> 8) & 0xFFFFu;
+    const uint32_t wgpMask = (1u << maxWgpPerSa) - 1u;
+    uint32_t totalCu = 0u;
+    for (uint32_t sa = 0u; sa < maxSa; sa++) {
+        if (((saDisabledBits >> sa) & 1u) != 0u) {
+            t.cuBitmap[sa] = 0u;
+            continue;
+        }
+        if (saShaderCfg[sa] == 0xFFFFFFFFu)
+            return GpuCuTopology{1u, maxSa, numCuPerSh, numRb, rbMask, 0u, {0u, 0u}, false};
+        const uint32_t inactiveWgps = (saShaderCfg[sa] >> 16) & 0xFFFFu;
+        const uint32_t activeWgps = (~inactiveWgps) & wgpMask;
+        uint32_t cuBits = 0u;
+        for (uint32_t w = 0u; w < maxWgpPerSa; w++) {
+            if (((activeWgps >> w) & 1u) != 0u) {
+                cuBits |= (3u << (2u * w));
+                totalCu += 2u;
+            }
+        }
+        t.cuBitmap[sa] = cuBits;
+    }
+    if (totalCu < 2u || totalCu > maxSa * numCuPerSh)
+        return GpuCuTopology{1u, maxSa, numCuPerSh, numRb, rbMask, 0u, {0u, 0u}, false};
+    t.activeCu = totalCu;
+    t.fromHw = true;
+    return t;
+}
+
+static inline GpuCuTopology defaultPhoenixCuTopology(uint16_t pciDevId, uint8_t pciRevId) {
+    if (pciDevId == 0x15C8u) {
+        return GpuCuTopology{1u, 2u, 4u, 2u, 0x3u, 4u, {0x3u, 0x3u}, false};
+    }
+    const bool rev760 = (pciDevId == 0x15BFu) &&
+                        (pciRevId == 0xC2u || pciRevId == 0xC6u || pciRevId == 0xC8u ||
+                         pciRevId == 0xD2u || pciRevId == 0xD6u || pciRevId == 0xD8u);
+    if (rev760) {
+        return GpuCuTopology{1u, 2u, 6u, 4u, 0xFu, 8u, {0xFu, 0xFu}, false};
+    }
+    return GpuCuTopology{1u, 2u, 6u, 4u, 0xFu, 12u, {0x3Fu, 0x3Fu}, false};
+}
+
 } /* namespace ninpia::kmd */
 
 #endif /* NINPIA_KMD_POLICIES_HPP */

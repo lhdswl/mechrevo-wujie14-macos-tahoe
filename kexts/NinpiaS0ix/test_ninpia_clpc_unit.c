@@ -712,6 +712,39 @@ static void test_ui_fast_pid_promotion(void) {
     assert(ninpia_clpc_parse_fast_pids("clear", pids, NINPIA_UI_FAST_PIDS_MAX) == 0u);
 }
 
+static void test_s0ix_clamshell_lid_reopen_guard(void) {
+    /* Closed EC LIDS bytes: 0x00 (normal) and 0x80 (MODS=0x81) */
+    assert(ninpia_s0ix_is_ec_lid_closed(0x00u));
+    assert(ninpia_s0ix_is_ec_lid_closed(0x80u));
+    assert(!ninpia_s0ix_is_ec_lid_open(0x00u));
+    assert(!ninpia_s0ix_is_ec_lid_open(0x80u));
+
+    /* Open EC LIDS bytes: 0x01 (normal) and 0x81 (MODS=0x81) */
+    assert(!ninpia_s0ix_is_ec_lid_closed(0x01u));
+    assert(!ninpia_s0ix_is_ec_lid_closed(0x81u));
+    assert(ninpia_s0ix_is_ec_lid_open(0x01u));
+    assert(ninpia_s0ix_is_ec_lid_open(0x81u));
+
+    /* Invalid / absent EC RAM (0xFF on non-WUJIE14) must NEVER falsely trigger */
+    assert(!ninpia_s0ix_is_ec_lid_closed(0xFFu));
+    assert(!ninpia_s0ix_is_ec_lid_open(0xFFu));
+    assert(!ninpia_s0ix_should_abort_halt_for_lid(true, 0xFFu));
+    assert(!ninpia_s0ix_should_abort_halt_for_lid(false, 0xFFu));
+
+    /* Clamshell sleep (lid closed at willSleep) + lid reopened before inb(0x415) -> ABORT halt! */
+    assert(ninpia_s0ix_should_abort_halt_for_lid(true, 0x01u));
+    assert(ninpia_s0ix_should_abort_halt_for_lid(true, 0x81u));
+
+    /* Clamshell sleep + lid still closed -> proceed cleanly into True S0i3 */
+    assert(!ninpia_s0ix_should_abort_halt_for_lid(true, 0x00u));
+    assert(!ninpia_s0ix_should_abort_halt_for_lid(true, 0x80u));
+
+    /* Apple Menu / Idle Sleep with lid open the entire time -> MUST NOT abort S0i3 */
+    assert(!ninpia_s0ix_should_abort_halt_for_lid(false, 0x01u));
+    assert(!ninpia_s0ix_should_abort_halt_for_lid(false, 0x81u));
+    assert(!ninpia_s0ix_should_abort_halt_for_lid(false, 0x00u));
+}
+
 int main(void) {
     test_ryzen_7840hs_all_cores();
     test_qos_modes_and_caps_edge_cases();
@@ -725,6 +758,7 @@ int main(void) {
     test_v22_6_white_mac_race_to_idle();
     test_v22_7_virtual_ecore_cluster();
     test_ui_fast_pid_promotion();
-    printf("PASS: test_ninpia_clpc_unit (Software-Defined Virtual E-Core Cluster + Race-to-Idle, UI-fast PID promotion, all 8 Phoenix preferred cores, QoS modes, RT C-state guard, pmChooseCPU SMT steering, adaptive CC6, thermal closed-loop, WRMSR hysteresis, CC6/BG-SMT/E-Core packing, V/f caps, exhaustive matrix)\n");
+    test_s0ix_clamshell_lid_reopen_guard();
+    printf("PASS: test_ninpia_clpc_unit (Software-Defined Virtual E-Core Cluster + Race-to-Idle, UI-fast PID promotion, S0i3 lid-reopen abort guard, all 8 Phoenix preferred cores, QoS modes, RT C-state guard, pmChooseCPU SMT steering, adaptive CC6, thermal closed-loop, WRMSR hysteresis, CC6/BG-SMT/E-Core packing, V/f caps, exhaustive matrix)\n");
     return 0;
 }

@@ -124,7 +124,12 @@ static inline NinpiaS0ixAction ninpia_s0ix_fsm_on_poll_tick(NinpiaS0ixFsm *f,
         f->prev_sleeps = cur_sleeps;
         f->lid_reopen_ticks = 0;
         f->wrangler_awake_ticks = 0;
-        const int user_wake = ((w0 & 1ul) != 0ul) ||
+        /* If this sleep started with clamshell closed (saw_lid_closed) and the lid is now open
+         * on wake, promote DarkWake -> FullWake even when w0/pm1_sts/gpe0_sts are 0 (e.g. BSP
+         * S0i3 halt aborted immediately because lid reopened during sleep-commit window). */
+        const int lid_opened = f->saw_lid_closed && ((lids & 1ul) != 0ul);
+        const int user_wake = lid_opened ||
+                              ((w0 & 1ul) != 0ul) ||
                               ((pm1_sts & 0x100ul) != 0ul) ||
                               ((gpe0_sts & 0x808ul) != 0ul);
         if (user_wake && (lids & 1ul) != 0ul) {

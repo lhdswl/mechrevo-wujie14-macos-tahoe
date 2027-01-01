@@ -174,6 +174,20 @@ int main() {
         assert(ninpia_s0ix_fsm_on_powered_on(&f) == 0);
     }
 
-    std::printf("PASS: test_ninpias0ixd_sim (12/12 S0i3, darkwakelinger abort, lid-bounce, Wrangler-wake & DarkWake-stay scenarios)\n");
+    /* S13: Sleep-commit lid-reopen abort (lid closed at willSleep, reopened at 15-17s commit ->
+     * kernel aborted BSP S0i3 halt immediately with w0=0, pm1=0, gpe0=0, sleeps 0->1, lids=0x81)
+     * MUST immediately promote DarkWake -> FullWake on first poll tick! */
+    {
+        NinpiaS0ixFsm f;
+        ninpia_s0ix_fsm_init(&f);
+        ninpia_s0ix_fsm_enter_sleep(&f, 0, 0x80ul, 1000ull);
+        assert(f.saw_lid_closed == 1);
+        assert(ninpia_s0ix_fsm_on_poll_tick(&f, 1, 0x81ul, 0, 0, 0, 0x0ul, 0x0ul, 0x0ul, 18000ull)
+               == NINPIA_S0IX_ACT_PROMOTE_DARKWAKE);
+        assert(f.promote_active == 1);
+        assert(ninpia_s0ix_fsm_on_powered_on(&f) == 1);
+    }
+
+    std::printf("PASS: test_ninpias0ixd_sim (13/13 S0i3, darkwakelinger abort, sleep-commit lid-reopen abort, lid-bounce, Wrangler-wake & DarkWake-stay scenarios)\n");
     return 0;
 }

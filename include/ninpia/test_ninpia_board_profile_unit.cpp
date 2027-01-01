@@ -32,6 +32,14 @@ int main(void) {
     assert(strcmp(p760Rev.modelName, "AMD Radeon 760M") == 0);
     assert(p760Rev.defaultCuCount == 8u);
 
+    /* Hardware-probed 12-CU 780M MUST override ambiguous revIds (0xC2/C6/C8/D2/D6/D8) */
+    const uint8_t ambigRevs[] = {0xC2u, 0xC6u, 0xC8u, 0xD2u, 0xD6u, 0xD8u};
+    for (uint8_t rev : ambigRevs) {
+        auto p780Hw = ninpia::detectAmdGpuProfile(0x15BFu, rev, 12u);
+        assert(strcmp(p780Hw.modelName, "AMD Radeon 780M") == 0);
+        assert(p780Hw.defaultCuCount == 12u);
+    }
+
     auto p760Cu = ninpia::detectAmdGpuProfile(0x15BFu, 0xC7u, 8u);
     assert(strcmp(p760Cu.modelName, "AMD Radeon 760M") == 0);
 

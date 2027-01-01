@@ -441,7 +441,8 @@ void NinpiaDisplayPipe::runAsyncFlip() {
         const uint32_t sid = surf->getSurfaceID();
         const bool gpuReady = (sid != 0u) ? waitSurfaceGpuReady(sid) : true;
         NinpiaAMDFramebuffer *fb = NinpiaAMDFramebuffer::head(fHeadIndex);
-        if (fb && !fb->isDarkPower() && !(fHeadIndex == 0u && NinpiaAMDFramebuffer::isWakeCurtainActive()) &&
+        if (fb && !fb->isDarkPower() && !fb->isModeSwitching() &&
+            !(fHeadIndex == 0u && NinpiaAMDFramebuffer::isWakeCurtainActive()) &&
             !shouldSkipPresentAfterWait(fHeadIndex, fb, gpuReady)) {
             preFc = fb->readOtgFrameCount();
             presentSurfaceSync(fb, surf);
@@ -501,7 +502,8 @@ IOReturn NinpiaDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *t
             surf = tx->getPlaneIOSurface(0u, 1u);
         NinpiaAMDFramebuffer *fb = NinpiaAMDFramebuffer::head(fHeadIndex);
         if (surf && fb) {
-            if (fb->isDarkPower() || (fHeadIndex == 0u && NinpiaAMDFramebuffer::isWakeCurtainActive())) {
+            if (fb->isDarkPower() || fb->isModeSwitching() ||
+                (fHeadIndex == 0u && NinpiaAMDFramebuffer::isWakeCurtainActive())) {
                 __atomic_store_n(&fFlipCheckHw, false, __ATOMIC_RELEASE);
                 __atomic_store_n(&fFlipVblSeq, 0ull, __ATOMIC_RELEASE);
                 return kIOReturnSuccess;
@@ -1076,15 +1078,21 @@ bool NinpiaAccelerator::start(IOService *provider) {
         gHevcBoardId = 0;
     (void)applyRootHevcBoardId(gHevcBoardId != 0);
 
-    /* Auto-detect AMD Phoenix / Hawk Point GPU model from PCI DeviceID + RevID via
-     * NinpiaBoardProfile.hpp and publish unified-APU VRAM (>= 2048 MB floor, honoring
-     * real 2/4/8 GB BIOS UMA) so OpenGL, QuartzCore, FCP/Resolve/games & About This Mac
-     * never throttle on a 512 MB BIOS carve-out. */
+    /* Auto-detect AMD Phoenix / Hawk Point GPU model from PCI DeviceID + RevID + real
+     * hardware-probed active CU count (published by NinpiaKMD via NINPIA_PROP_CU_ACTIVE
+     * before ninpia-gpu-ready) so 12-CU 780M laptops with rev 0xC2/C6/C8/D2/D6/D8 are
+     * never misidentified as 760M, while real 8-CU 760M / 4-CU 740M still report accurately. */
     const uint16_t pciDevId = fPci->configRead16(kIOPCIConfigDeviceID);
     const uint8_t  pciRevId = fPci->configRead8(kIOPCIConfigRevisionID);
-    const ninpia::AmdGpuProfile gpuProf = ninpia::detectAmdGpuProfile(pciDevId, pciRevId, 0u);
+    uint32_t hwActiveCu = 0u;
+    if (OSNumber *cuNum = OSDynamicCast(OSNumber, fPci->getProperty(NINPIA_PROP_CU_ACTIVE))) {
+        hwActiveCu = cuNum->unsigned32BitValue();
+    }
+    const ninpia::AmdGpuProfile gpuProf = ninpia::detectAmdGpuProfile(pciDevId, pciRevId, hwActiveCu);
     const char *gpuModel = gpuProf.modelName;
     const size_t gpuModelLen = strlen(gpuModel) + 1u;
+    IOLog("NinpiaAccelerator: GPU profile %s (PCI 1002:%04x rev 0x%02x, activeCU=%u)\n",
+          gpuModel, pciDevId, pciRevId, hwActiveCu);
     setProperty("model", const_cast<char *>(gpuModel), static_cast<unsigned int>(gpuModelLen));
     setProperty("VRAM,totalMB", reportedVramMb, 32);
     fPci->setProperty("model", const_cast<char *>(gpuModel), static_cast<unsigned int>(gpuModelLen));

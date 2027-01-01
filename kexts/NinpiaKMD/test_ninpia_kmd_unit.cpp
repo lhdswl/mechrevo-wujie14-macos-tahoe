@@ -499,6 +499,56 @@ int main() {
         assert(computeReportedVramMb(512ull << 20, 4096) == 4096u);
     }
 
-    std::printf("PASS: test_ninpia_kmd_unit (SMU DPM+Race+IdleBackoff+VcnWatchdog, Adaptive GFXOFF, Batch VM sel14, LazyPT, Comp0 Isolation/VMID/MSI/Wake/WrapAlign/Quarantine, PTE_FRAG+Split, Contig Backoff, IH v6.0, VMID Evict, VCN4 DPG/Isolation, GFX11 SQ_CMD/ENG1/S0i3-VMID/CanonVA/IB, CP_DEBUG/MSI/FaultDecode, Dynamic UMA/GTT + >=2GB VRAM)\n");
+    /* 20. GFX11.0.3 Hardware WGP/CU Fuse Topology Decoding (780M 12-CU / 760M 8-CU / 740M 4-CU) */
+    {
+        assert(makeGrbmGfxIndexSeSa(0u, 0u) == 0x40000000u);
+        assert(makeGrbmGfxIndexSeSa(0u, 1u) == 0x40000100u);
+
+        /* Full Phoenix1 Radeon 780M: 1 SE, 2 SA active, 0 inactive WGPs -> 12 CU, bitmap [0x3F, 0x3F] */
+        const uint32_t cfg780[2] = {0x00000000u, 0x00000000u};
+        const auto t780 = decodeGfx11PhoenixCuTopology(0x15BFu, 0x00000000u, cfg780);
+        assert(t780.fromHw && t780.activeCu == 12u);
+        assert(t780.cuBitmap[0] == 0x3Fu && t780.cuBitmap[1] == 0x3Fu);
+        assert(t780.numCuPerSh == 6u && t780.numRbPipes == 4u && t780.enabledRbMask == 0xFu);
+
+        /* Harvested Phoenix1 Radeon 760M: WGP2 disabled on each SA (inactive=0x4 << 16) -> 8 CU, [0x0F, 0x0F] */
+        const uint32_t cfg760[2] = {0x00040000u, 0x00040000u};
+        const auto t760 = decodeGfx11PhoenixCuTopology(0x15BFu, 0x00000000u, cfg760);
+        assert(t760.fromHw && t760.activeCu == 8u);
+        assert(t760.cuBitmap[0] == 0x0Fu && t760.cuBitmap[1] == 0x0Fu);
+
+        /* Asymmetric harvested 760M: WGP1 disabled on SA0 (0x2), WGP0 disabled on SA1 (0x1) -> 8 CU, [0x33, 0x3C] */
+        const uint32_t cfg760Asym[2] = {0x00020000u, 0x00010000u};
+        const auto t760Asym = decodeGfx11PhoenixCuTopology(0x1900u, 0x00000000u, cfg760Asym);
+        assert(t760Asym.fromHw && t760Asym.activeCu == 8u);
+        assert(t760Asym.cuBitmap[0] == 0x33u && t760Asym.cuBitmap[1] == 0x3Cu);
+
+        /* Phoenix2 Radeon 740M (0x15C8): 2 WGPs/SA max, WGP1 disabled on each SA -> 4 CU, [0x3, 0x3], 2 RB */
+        const uint32_t cfg740[2] = {0x00020000u, 0x00020000u};
+        const auto t740 = decodeGfx11PhoenixCuTopology(0x15C8u, 0x00000000u, cfg740);
+        assert(t740.fromHw && t740.activeCu == 4u);
+        assert(t740.cuBitmap[0] == 0x3u && t740.cuBitmap[1] == 0x3u);
+        assert(t740.numCuPerSh == 4u && t740.numRbPipes == 2u && t740.enabledRbMask == 0x3u);
+
+        /* Phoenix2 740M with SA1 fused off (SA_DISABLE bit 1 = 0x200) and SA0 full (2 WGPs = 4 CU) */
+        const uint32_t cfg740Sa1Off[2] = {0x00000000u, 0xFFFFFFFFu};
+        const auto t740Sa = decodeGfx11PhoenixCuTopology(0x15C8u, 0x00000200u, cfg740Sa1Off);
+        assert(t740Sa.fromHw && t740Sa.activeCu == 4u);
+        assert(t740Sa.cuBitmap[0] == 0xFu && t740Sa.cuBitmap[1] == 0x0u);
+
+        /* Power-gated / invalid MMIO (0xFFFFFFFF) MUST fail cleanly with fromHw=false */
+        const uint32_t cfgDead[2] = {0xFFFFFFFFu, 0x00000000u};
+        assert(!decodeGfx11PhoenixCuTopology(0x15BFu, 0xFFFFFFFFu, cfg780).fromHw);
+        assert(!decodeGfx11PhoenixCuTopology(0x15BFu, 0x00000000u, cfgDead).fromHw);
+        const uint32_t cfgAllOff[2] = {0xFFFF0000u, 0xFFFF0000u};
+        assert(!decodeGfx11PhoenixCuTopology(0x15BFu, 0x00000000u, cfgAllOff).fromHw);
+
+        /* Cold fallback matches expected SKU defaults */
+        assert(defaultPhoenixCuTopology(0x15BFu, 0xC7u).activeCu == 12u);
+        assert(defaultPhoenixCuTopology(0x15BFu, 0xC6u).activeCu == 8u);
+        assert(defaultPhoenixCuTopology(0x15C8u, 0xC1u).activeCu == 4u);
+    }
+
+    std::printf("PASS: test_ninpia_kmd_unit (SMU DPM+Race+IdleBackoff+VcnWatchdog, Adaptive GFXOFF, Batch VM sel14, LazyPT, Comp0 Isolation/VMID/MSI/Wake/WrapAlign/Quarantine, PTE_FRAG+Split, Contig Backoff, IH v6.0, VMID Evict, VCN4 DPG/Isolation, GFX11 SQ_CMD/ENG1/S0i3-VMID/CanonVA/IB, CP_DEBUG/MSI/FaultDecode, Dynamic UMA/GTT + >=2GB VRAM + HW CU Fuse Topology)\n");
     return 0;
 }

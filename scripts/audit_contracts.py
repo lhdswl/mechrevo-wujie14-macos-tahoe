@@ -343,6 +343,13 @@ def check_safety_and_invariants() -> None:
         err("ISSUE-8 GUARD: NinpiaFramebuffer.cpp must use per-head lazy ZC init (needsHeadZcInit + gZcVmGen)")
     if "ensureVsyncFlipCtrlLocked(" not in fb_txt or "needsDsclReprogram(" not in fb_txt:
         err("MULTI-PANEL GUARD: NinpiaFramebuffer.cpp must enforce VSYNC flip-ctrl sanitize and full DSCL0 register drift recovery")
+    if "shouldDirtyZcOnWake(" not in fb_txt or "isHubpOnVmid15Locked(" not in fb_txt:
+        err("WAKE-FLASH GUARD: NinpiaFramebuffer.cpp must keep setDarkPower(false) idempotent (shouldDirtyZcOnWake) and exit VMID15 before PT wipe (isHubpOnVmid15Locked)")
+    if "canCommitZcAfterPrepare(" not in fb_txt or "waitHwFlipSettledLocked(" not in fb_txt or "waitFlipPendingClearLocked(" not in fb_txt:
+        err("MODE-SWITCH ZC GUARD: NinpiaFramebuffer.cpp must gate mode-switch ZC commits (canCommitZcAfterPrepare + waitHwFlipSettledLocked + waitFlipPendingClearLocked)")
+    boot_sh = (ROOT / "daemons/ninpiaboot.sh").read_text()
+    if "STABLE_TICKS" not in boot_sh:
+        err("BOOT-ZC GUARD: daemons/ninpiaboot.sh must wait for stable WindowServer mode geometry (STABLE_TICKS) before arming debug.ninpia_fb_zerocopy=1")
     if "SYSCTL_PROC(_debug, OID_AUTO, ninpia_fb_zc_faults" not in fb_txt:
         err("ISSUE-8 GUARD: debug.ninpia_fb_zc_faults must be writable SYSCTL_PROC for online recovery")
     if "debug.ninpia_fb_zc_faults=0" not in ppcd:
@@ -395,9 +402,27 @@ def check_safety_and_invariants() -> None:
     acc_txt = (ROOT / "kexts/NinpiaDisplay/NinpiaAccelerator.cpp").read_text()
     if "NINPIA_SEL_PROXY_BO_ALLOC" not in acc_txt or "NINPIA_SEL_PROXY_BO_IMPORT" not in acc_txt:
         err("PROXY-SILENT GUARD: NinpiaAccelerator.cpp must map proxy selectors 15/16 -> 3/9 to silence WebKit.GPU Seatbelt audit logs")
+    if "isModeSwitching()" not in acc_txt:
+        err("MODE-SWITCH ZC GUARD: NinpiaAccelerator.cpp must gate performTransaction/runAsyncFlip on fb->isModeSwitching()")
+    if "NINPIA_PROP_CU_ACTIVE" not in acc_txt or "NINPIA_PROP_CU_ACTIVE" not in kmd_txt:
+        err("HW-CU-DETECT GUARD: NinpiaKMD must probe/publish NINPIA_PROP_CU_ACTIVE and NinpiaAccelerator must pass it to detectAmdGpuProfile()")
+    if "decodeGfx11PhoenixCuTopology(" not in kmd_txt or "kGcGrbmGfxIndexBroadcast" not in kmd_txt:
+        err("HW-CU-DETECT GUARD: NinpiaKmdService.cpp must decode hardware CU fuses and restore GRBM_GFX_INDEX broadcast (0xE0000000)")
+    mtl_cmd_txt = (ROOT / "metal/src/frontend/NinpiaMTLCommand.mm").read_text()
+    if "if (ninpia_is_windowserver())" not in mtl_cmd_txt or "c.hot_gl2 = 0;" not in mtl_cmd_txt:
+        err("METAL-GL2-WS GUARD: NinpiaMTLCommand.mm must disable hot_gl2 by default for WindowServer desktop compositing")
+    if "((acquireGcrCntl & GFX11_GCR_GL2_WB) == 0u)" not in mtl_cmd_txt:
+        err("METAL-GL2-DIRTY GUARD: compute_dirty_l2 must track ANY GCR mask omitting GFX11_GCR_GL2_WB (including HOT_GL2_META)")
+    if "GFX11_DCC_CLEAR_0001_UNORM" in mtl_cmd_txt or "GFX11_DCC_CLEAR_1110_UNORM" in mtl_cmd_txt:
+        err("METAL-DCC-BITUNIV GUARD: NinpiaMTLCommand.mm must only emit bit-universal GFX11 DCC fast-clear codes (0000 / 1111_UNORM)")
     s0ix_txt = (ROOT / "kexts/NinpiaS0ix/NinpiaS0ix.cpp").read_text()
     if '"dc15"' not in s0ix_txt or '"dc-15w"' not in s0ix_txt:
         err("S0IX-ECO GUARD: NinpiaS0ix.cpp must support dc15 (15W battery eco RSMU profile with AC guard)")
+    if "ninpia_s0ix_should_abort_halt_for_lid(" not in s0ix_txt or "gLidClosedAtSleep" not in s0ix_txt:
+        err("S0IX-LID-ABORT GUARD: NinpiaS0ix.cpp must guard amdPmCPUHalt() against clamshell lid reopen during sleep commit")
+    s0ix_fsm_txt = (ROOT / "daemons/ninpia_s0ix_fsm.h").read_text()
+    if "const int lid_opened = f->saw_lid_closed && ((lids & 1ul) != 0ul);" not in s0ix_fsm_txt:
+        err("S0IX-FSM-LID GUARD: daemons/ninpia_s0ix_fsm.h must promote DarkWake -> FullWake when saw_lid_closed && lid is now open")
     if "lowpowermode" not in ppcd or "auto-boost" not in ppcd:
         err("LPM/BOOST GUARD: daemons/ninpiappcd.sh must support ctl/lpm and ctl/auto-boost (VCN/heavy-GPU battery boost)")
     obj_dir = ROOT / "build/obj/NinpiaMTLDriver"

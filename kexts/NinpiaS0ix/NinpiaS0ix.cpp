@@ -345,6 +345,7 @@ static struct {
     int d3HotCount;
     int vgaRestored;
     int rtcBlocked;
+    int lidReopenAborts;
 } gSt;
 
 static uint64_t gLastHaltTsc = 0;
@@ -598,6 +599,7 @@ static inline void traceByte(int back, uint8_t val) {
 
 static volatile bool gQuiesced = false;
 static volatile bool gIdleSleepHold = false;
+static volatile int  gLidClosedAtSleep = 0;
 static uint32_t gIdleHoldTrips = 0;
 
 enum : uint8_t {
@@ -1020,6 +1022,22 @@ static void amdPmCPUHalt(void) {
             pioOutw(gPortPm1Sts, kPm1RtcBit); // write-1-clear any pending RTC_STS after masking RTC_EN
             gSt.rtcBlocked++;
         }
+        // Clamshell sleep-commit race guard: if this sleep started with the lid closed and the
+        // user already reopened the lid during darkwakelinger -> Entering Sleep commit, abort
+        // BEFORE gEcDrain/gGpeClear swallow the lid-open SCI/GPE and trap us in S0i3 with lid open!
+        const bool lidClosedAtSleep = (__atomic_load_n(&gLidClosedAtSleep, __ATOMIC_ACQUIRE) != 0);
+        const uint8_t lidNowPre = (gEcRamReg != nullptr) ? gEcRamReg[0x7Fu] : 0xFFu;
+        if (ninpia_s0ix_should_abort_halt_for_lid(lidClosedAtSleep, lidNowPre)) {
+            gSt.lidReopenAborts++;
+            __atomic_store_n(&gWake[0].flag, kWakeRunning, __ATOMIC_RELEASE);
+            lcpu->state   = LCPU_RUN;
+            lcpu->stopped = FALSE;
+            traceMarkSync(kTrBspHaltOut);
+            gSt.bspHalts++;
+            gSt.lastHaltMs = 0;
+            gSt.lastHaltLoops = 0;
+            return;
+        }
         gIrq7Quiesce   = ioapicRead(0x1Eu);
         gIrq7HiQuiesce = ioapicRead(0x1Fu);
         gIrq9Quiesce   = ioapicRead(0x22u);
@@ -1096,6 +1114,11 @@ static void amdPmCPUHalt(void) {
                 break;
             if (__atomic_load_n(&gWake[0].flag, __ATOMIC_ACQUIRE) != kWakeWaiting)
                 break;
+            if (lidClosedAtSleep && gEcRamReg != nullptr &&
+                ninpia_s0ix_should_abort_halt_for_lid(true, gEcRamReg[0x7Fu])) {
+                gSt.lidReopenAborts++;
+                break;
+            }
             if (maxTicks && (readTsc() - t0) >= maxTicks)
                 break;
             loops++;
@@ -1411,6 +1434,7 @@ S0IX_RO(ninpia_s0ix_hpet_fixes,       hpetFixCount,     "HPET standing comparato
 S0IX_RO(ninpia_s0ix_d3hot_count,      d3HotCount,       "PCIe devices placed in D3hot");
 S0IX_RO(ninpia_s0ix_vga_restored,     vgaRestored,      "Count of S0i3 wakes where 3:0.0/0:8.1 PCI config was reset and restored");
 S0IX_RO(ninpia_s0ix_rtc_blocked,      rtcBlocked,       "Count of BSP Deep Idle halts with RTC wake blocked");
+S0IX_RO(ninpia_s0ix_lid_reopen_aborts,lidReopenAborts,  "Count of BSP S0i3 halts aborted because clamshell lid reopened during sleep commit");
 
 SYSCTL_PROC(_debug, OID_AUTO, ninpia_s0ix_stat, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
             gLastSummary, 0, statSysctl, "A", "Last sleep/wake summary");
@@ -1528,7 +1552,7 @@ static struct sysctl_oid *const kOids[] = {
     &sysctl__debug_ninpia_s0ix_s0i3_status, &sysctl__debug_ninpia_s0ix_s0i3_hints,
     &sysctl__debug_ninpia_s0ix_s0i3_last_us, &sysctl__debug_ninpia_s0ix_s0i3_last_ms, &sysctl__debug_ninpia_s0ix_s0i3_total_us, &sysctl__debug_ninpia_s0ix_fch_s0i3_us,
     &sysctl__debug_ninpia_s0ix_swdrips_last_us, &sysctl__debug_ninpia_s0ix_hpet_fixes, &sysctl__debug_ninpia_s0ix_d3hot_count,
-    &sysctl__debug_ninpia_s0ix_vga_restored, &sysctl__debug_ninpia_s0ix_rtc_blocked,
+    &sysctl__debug_ninpia_s0ix_vga_restored, &sysctl__debug_ninpia_s0ix_rtc_blocked, &sysctl__debug_ninpia_s0ix_lid_reopen_aborts,
     &sysctl__debug_ninpia_s0ix_stat, &sysctl__debug_ninpia_s0ix_blockers, &sysctl__debug_ninpia_s0ix_pci_d0,
     &sysctl__debug_ninpia_s0ix_raw_metrics, &sysctl__debug_ninpia_s0ix_pmc_live, &sysctl__debug_ninpia_s0ix_pcie_aspm,
     &sysctl__debug_ninpia_s0ix_acpi_rc, &sysctl__debug_ninpia_s0ix_ps3_pulse,
@@ -2069,6 +2093,8 @@ IOReturn NinpiaS0ix::setPowerState(unsigned long ordinal, IOService *whichDevice
             ecRestoreNeedOsfg = false;
             ecRestoredEarly = false;
             sawDeepIdleSleep = true;
+            if (gEcRamReg != nullptr && ninpia_s0ix_is_ec_lid_closed(gEcRamReg[0x7Fu]))
+                __atomic_store_n(&gLidClosedAtSleep, 1, __ATOMIC_RELEASE);
             __atomic_store_n(&gIdleSleepHold, true, __ATOMIC_RELEASE);
             gIdleHoldTrips++;
             // Quiesce per-core CPPC writes and restore neutral wake-ready MSR_CPPC_REQ across all
@@ -2390,13 +2416,20 @@ IOReturn NinpiaS0ix::onPmInterest(void *target, void *, UInt32 messageType,
                                IOService *, void *messageArgument, vm_size_t argSize) {
     (void)target;
     switch (messageType) {
-        case kIOMessageSystemWillSleep:
+        case kIOMessageSystemWillSleep: {
+            const uint8_t lidByte = (gEcRamReg != nullptr) ? gEcRamReg[0x7Fu] : 0xFFu;
+            __atomic_store_n(&gLidClosedAtSleep, ninpia_s0ix_is_ec_lid_closed(lidByte) ? 1 : 0, __ATOMIC_RELEASE);
             pmrdReset(0x01u, true);
+            break;
+        }
+        case kIOMessageSystemWillNotSleep:
+            __atomic_store_n(&gLidClosedAtSleep, 0, __ATOMIC_RELEASE);
             break;
         case kIOMessageSystemWillPowerOn:
             pmrdMarkBit(0x20u);
             break;
         case kIOMessageSystemHasPoweredOn:
+            __atomic_store_n(&gLidClosedAtSleep, 0, __ATOMIC_RELEASE);
             pmrdMarkBit(0x40u);
             break;
         case kIOMessageSystemCapabilityChange:
@@ -3689,6 +3722,7 @@ void NinpiaS0ix::onWake() {
         }
     }
     inDeepIdle = false;
+    __atomic_store_n(&gLidClosedAtSleep, 0, __ATOMIC_RELEASE);
     for (uint32_t i = 0; i < kMaxCpus; i++) {
         gWake[i].lastIdleUs = 0u;
         gWake[i].quietStreak = 0u;

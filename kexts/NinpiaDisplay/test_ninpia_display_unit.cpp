@@ -607,6 +607,36 @@ int main() {
         assert(d3072.widthMm == 302u && d3072.heightMm == 189u);
     }
 
-    std::printf("PASS: test_ninpia_display_unit (DRR v2.1 + VBL relax, MPCC OGAM v2 + MPC_OUT0_CSC, ZC VMID15, HW-Latched VSYNC + OTG Phase-Lock, BLON gate, PSR1 gate, Zero-Flash Wake/SurfSkip, AppleBacklightDisplay, WSAA/Sync, DSCL0 64p Universal HiDPI Scaler, Dynamic Native Panel + >=2GB VRAM)\n");
+    /* 18. Wake Idempotency (Anti +1.5s Clamshell Flash) & Mode-Switch VMID15 Fault 0x0_08000000 Guards */
+    {
+        /* Redundant setDarkPower(false) when already awake & live on VMID15 MUST NOT dirty PT */
+        assert(!shouldDirtyZcOnWake(false, true, true));
+        /* Actual dark->awake transition or inactive/unready ZC MUST dirty/re-arm cleanly */
+        assert(shouldDirtyZcOnWake(true,  true,  true));
+        assert(shouldDirtyZcOnWake(true,  false, false));
+        assert(shouldDirtyZcOnWake(false, false, true));
+        assert(shouldDirtyZcOnWake(false, true,  false));
+        assert(shouldDirtyZcOnWake(false, false, false));
+
+        /* Post-wake zero-brightness grace window >= 500 ms */
+        assert(kBlWakeZeroGraceNs >= 500000000ull);
+
+        /* Hardware VSYNC flip settlement check (SURFACE_FLIP_PENDING==0 AND OTG_FC advanced) */
+        assert(!isHubpFlipSettled(0x04100100u, 100u, 100u)); /* pending & same FC */
+        assert(!isHubpFlipSettled(0x04100100u, 100u, 101u)); /* pending despite FC advance */
+        assert(!isHubpFlipSettled(0x04100000u, 100u, 100u)); /* same FC (not yet crossed VBLANK) */
+        assert(isHubpFlipSettled(0x04100000u,  100u, 101u)); /* cleanly settled */
+        assert(isHubpFlipSettled(0xFFFFFFFFu,  100u, 100u)); /* dead PCIe escape */
+        assert(isHubpFlipSettled(0x04100100u,  100u, 0xFFFFFFFFu));
+
+        /* Post-prepare ZC commit guard: blocks modeSwitching, epoch skew, or live geometry mismatch */
+        const uint64_t bytes2560 = (2560ull * 1600ull * 4ull + 4095ull) & ~4095ull;
+        assert(canCommitZcAfterPrepare(false, 3u, 3u, 2560u, 1600u, 2560u * 4u, bytes2560, 2560u, 1600u));
+        assert(!canCommitZcAfterPrepare(true,  3u, 3u, 2560u, 1600u, 2560u * 4u, bytes2560, 2560u, 1600u));
+        assert(!canCommitZcAfterPrepare(false, 3u, 4u, 2560u, 1600u, 2560u * 4u, bytes2560, 2560u, 1600u));
+        assert(!canCommitZcAfterPrepare(false, 3u, 3u, 2560u, 1600u, 2560u * 4u, bytes2560, 3360u, 2100u));
+    }
+
+    std::printf("PASS: test_ninpia_display_unit (DRR v2.1 + VBL relax, MPCC OGAM v2 + MPC_OUT0_CSC, ZC VMID15, HW-Latched VSYNC + OTG Phase-Lock, BLON gate, PSR1 gate, Zero-Flash Wake/SurfSkip, AppleBacklightDisplay, WSAA/Sync, DSCL0 64p Universal HiDPI Scaler, Dynamic Native Panel + >=2GB VRAM, Wake Idempotency + Mode-Switch VMID15 Sync)\n");
     return 0;
 }

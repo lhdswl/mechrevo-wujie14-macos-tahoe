@@ -129,7 +129,16 @@ static inline bool shouldArmDeflashReveal(int wakeCurtainMode) {
 
 /* Suppress DRR idle drop to 48 Hz while wake curtain is active OR during the 3.0 s post-wake
  * settle grace so OTG0 latches straight to active refresh (60/120 Hz) with zero post-BLON jumps. */
-static constexpr uint64_t kDrrWakeGraceNs = 3000000000ull; /* 3.0 s post-wake DRR settle grace */
+static constexpr uint64_t kDrrWakeGraceNs    = 3000000000ull; /* 3.0 s post-wake DRR settle grace */
+static constexpr uint64_t kBlWakeZeroGraceNs =  500000000ull; /* 500 ms post-wake zero-brightness clobber grace */
+
+/* Only dirty per-head VMID15 / DSCL / color cache on an actual dark -> awake transition or when
+ * the head is not already scanning live on VMID15. Redundant post-wake setPowerState(1) calls
+ * (e.g. delayed ACPI Clamshell opened ~1.5s after S0i3 unveil) MUST be idempotent so they never
+ * hot-wipe an actively scanned VMID15 page table into a 1-frame black flash! */
+static inline bool shouldDirtyZcOnWake(bool wasDark, bool zcActive, bool zcVmReady) {
+    return wasDark || !zcActive || !zcVmReady;
+}
 
 static inline bool shouldSuppressDrrAutoDrop(int wakeCurtainMode,
                                              uint64_t nowNs = 0ull,
@@ -681,6 +690,28 @@ static inline bool needsDsclReprogram(uint32_t liveVp, uint32_t expVp,
 
 /* ---- 4. Hardware-Verified VSYNC-Paced Async Zero-Copy DisplayPipe Completion Policy ---- */
 static constexpr uint32_t kHubpFlipPendingMask = 0x00000100u; /* DCSURF_FLIP_CONTROL.SURFACE_FLIP_PENDING (bit 8) */
+
+/* Check whether a hardware VSYNC flip (e.g. DSCL0/viewport/VMID=0 latch) has completed cleanly
+ * on a real VBLANK boundary (SURFACE_FLIP_PENDING cleared AND OTG frame count advanced). */
+static inline bool isHubpFlipSettled(uint32_t flipCtrl, uint32_t preFc, uint32_t liveFc) {
+    if (flipCtrl == 0xFFFFFFFFu || liveFc == 0xFFFFFFFFu)
+        return true;
+    return ((flipCtrl & kHubpFlipPendingMask) == 0u) && (liveFc != preFc);
+}
+
+/* Verify that a VMID15 ZC flip is safe to commit after re-acquiring fLock past md->prepare():
+ * rejects stale pre-mode-switch surfaces whose modeEpoch or geometry no longer matches fWidth/fHeight. */
+static inline bool canCommitZcAfterPrepare(bool modeSwitching,
+                                           uint32_t capturedEpoch,
+                                           uint32_t liveEpoch,
+                                           uint32_t srcW, uint32_t srcH,
+                                           uint32_t srcStrideBytes,
+                                           uint64_t allocBytes,
+                                           uint32_t liveW, uint32_t liveH) {
+    if (modeSwitching || capturedEpoch != liveEpoch)
+        return false;
+    return isZcSurfaceEligible(srcW, srcH, srcStrideBytes, allocBytes, liveW, liveH);
+}
 
 /* Verify that DCN HUBP has actually latched the flipped surface on a real hardware VBLANK before
  * allowing WindowServer to recycle & clear the previous frontbuffer (eliminates bottom-1/3 flash).

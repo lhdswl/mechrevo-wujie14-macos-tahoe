@@ -555,18 +555,21 @@ bool NinpiaAMDFramebuffer::pipeLiveForHw() const {
     return (otg & 1u) != 0u;
 }
 
-void NinpiaAMDFramebuffer::otgLockLocked() const {
-    if (!fMmio) return;
+bool NinpiaAMDFramebuffer::otgLockLocked() const {
+    if (!fMmio) return false;
     const uint32_t lreg = ninpia::display::otgMasterUpdateLockReg(fHead);
     wreg(lreg, ninpia::display::kOtgLockEnMask);
     /* Wait up to 1000 us (200 x 5 us) so DCN VUPDATE windows (~20-60 us at VBLANK)
      * never time out and leak unlocked HUBP/CNVC/OTG writes into an active scanout! */
     for (uint32_t i = 0; i < 200u; i++) {
         const uint32_t v = rreg(lreg);
-        if (v == 0xFFFFFFFFu || (v & ninpia::display::kOtgLockStatusMask) != 0u)
-            break;
+        if (v == 0xFFFFFFFFu)
+            return false;
+        if ((v & ninpia::display::kOtgLockStatusMask) != 0u)
+            return true;
         IODelay(5);
     }
+    return false;
 }
 
 uint32_t NinpiaAMDFramebuffer::readOtgFrameCount() const {
@@ -597,12 +600,55 @@ void NinpiaAMDFramebuffer::otgUnlockLocked() const {
     (void)rreg(lreg);
 }
 
+bool NinpiaAMDFramebuffer::isHubpOnVmid15Locked() const {
+    if (!fMmio || !pipeLiveForHw())
+        return false;
+    const uint32_t stride = fHead * ninpia::regs::kDcnHubpStride;
+    const uint32_t vmid = rreg(ninpia::regs::kDcnHubp0VmidSettings0 + stride);
+    if (vmid != 0xFFFFFFFFu && (vmid & 0xFu) == 15u)
+        return true;
+    const uint32_t inuseLo = rreg(ninpia::regs::kDcnHubp0EarliestInuseLo + stride);
+    const uint32_t inuseHi = rreg(ninpia::regs::kDcnHubp0EarliestInuseHi + stride);
+    return ninpia::display::decodeEarliestInuseVa(inuseLo, inuseHi) != 0ull;
+}
+
+void NinpiaAMDFramebuffer::waitFlipPendingClearLocked(uint32_t maxMs) const {
+    if (!fMmio || !pipeLiveForHw())
+        return;
+    const uint32_t flipReg = ninpia::regs::kDcnHubp0FlipCtrl + fHead * ninpia::regs::kDcnHubpStride;
+    for (uint32_t i = 0; i < maxMs; i++) {
+        const uint32_t fc = rreg(flipReg);
+        if (fc == 0xFFFFFFFFu || (fc & ninpia::display::kHubpFlipPendingMask) == 0u)
+            return;
+        IOSleep(1);
+    }
+}
+
+void NinpiaAMDFramebuffer::waitHwFlipSettledLocked(uint32_t preFc, uint32_t maxMs) const {
+    if (!fMmio || !pipeLiveForHw())
+        return;
+    const uint32_t flipReg = ninpia::regs::kDcnHubp0FlipCtrl + fHead * ninpia::regs::kDcnHubpStride;
+    const uint32_t otgFcReg = ninpia::regs::kDcnOtg0StatusFrameCount + fHead * ninpia::regs::kDcnOtgStride;
+    for (uint32_t i = 0; i < maxMs; i++) {
+        const uint32_t fl = rreg(flipReg);
+        const uint32_t liveFc = rreg(otgFcReg);
+        if (ninpia::display::isHubpFlipSettled(fl, preFc, liveFc))
+            return;
+        IOSleep(1);
+    }
+}
+
 void NinpiaAMDFramebuffer::waitVmid0Locked() const {
     if (!pipeLiveForHw()) return;
-    const uint32_t hiReg = ninpia::regs::kDcnHubp0EarliestInuseHi + fHead * ninpia::regs::kDcnHubpStride;
+    const uint32_t stride  = fHead * ninpia::regs::kDcnHubpStride;
+    const uint32_t hiReg   = ninpia::regs::kDcnHubp0EarliestInuseHi + stride;
+    const uint32_t flipReg = ninpia::regs::kDcnHubp0FlipCtrl + stride;
     for (uint32_t i = 0; i < 50u; i++) {
         const uint32_t hi = rreg(hiReg);
-        if (hi == 0xFFFFFFFFu || ((hi >> 28) & 0xFu) != 15u)
+        const uint32_t fl = rreg(flipReg);
+        if (hi == 0xFFFFFFFFu || fl == 0xFFFFFFFFu)
+            return;
+        if (((hi >> 28) & 0xFu) != 15u && (fl & ninpia::display::kHubpFlipPendingMask) == 0u)
             return;
         IOSleep(1);
     }
@@ -672,14 +718,16 @@ void NinpiaAMDFramebuffer::setWakeCurtain(int mode) {
         }
     } else {
         __atomic_store_n(&gFbWakeCurtain, ninpia::display::kWakeCurtainOff, __ATOMIC_RELEASE);
-        /* Stamp 3.0 s post-wake DRR settle grace (zero MMIO!) when releasing the wake curtain so
-         * Battery's 400 ms DRR idle drop never jumps 60->48 Hz right after BLON=1 lights the panel. */
+        /* Stamp 3.0 s post-wake DRR settle grace AND 500 ms zero-brightness clobber grace
+         * (zero MMIO!) when releasing the wake curtain so neither Battery's 400 ms DRR idle
+         * drop nor a late corebrightnessd linear-brightness=0 fade can blink the newly lit panel. */
         if (prev != ninpia::display::kWakeCurtainOff) {
             if (NinpiaAMDFramebuffer *h0 = gHeads[0]) {
                 uint64_t nowNs = 0ull;
                 absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
                 __atomic_store_n(&h0->fLastFlipNs, nowNs, __ATOMIC_RELEASE);
                 __atomic_store_n(&h0->fDrrWakeGraceEndNs, nowNs + ninpia::display::kDrrWakeGraceNs, __ATOMIC_RELEASE);
+                __atomic_store_n(&h0->fBlWakeZeroGraceEndNs, nowNs + ninpia::display::kBlWakeZeroGraceNs, __ATOMIC_RELEASE);
             }
         }
         /* Transitioning 2->0 after edpbl asserts BLON=1 MUST be a pure zero-MMIO flag drop:
@@ -1708,7 +1756,7 @@ void NinpiaAMDFramebuffer::onVblTimer(thread_call_param_t p0, thread_call_param_
     /* Lightweight periodic DSCL0 self-heal on Head 0 (outside fVblLock to avoid lock hold
      * across polyphase tap streaming): recovers automatically if a shallow wake or external
      * register restore resets DSCL0 while a scaled HiDPI mode is active. */
-    if (primary && !me->fDarkPower && me->fScaleActive && me->fLock) {
+    if (primary && !me->fDarkPower && !me->isModeSwitching() && me->fScaleActive && me->fLock) {
         if (me->fScaleHwDirty || ((++me->fScaleWatchTick & 31u) == 0u)) {
             if (me->pipeLiveForHw()) {
                 const uint32_t liveScl = me->rreg(ninpia::regs::kDcnDscl0SclMode);
@@ -2087,6 +2135,13 @@ IOReturn NinpiaAMDFramebuffer::applyHardwareScaleMode(uint32_t targetW, uint32_t
         }
     }
 
+    /* Atomically gate ZC/async flips and drain any in-flight async flip BEFORE mutating DSCL0,
+     * HUBP0 viewport/pitch, or fWidth/fHeight so old-resolution surfaces cannot race mode switch! */
+    __atomic_store_n(&fModeSwitching, true, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&fModeEpoch, 1u, __ATOMIC_ACQ_REL);
+    for (uint32_t w = 0u; w < 100u && NinpiaAccelerator::isHeadAsyncBusy(fHead); w++)
+        IOSleep(1);
+
     IOMemoryDescriptor *deferredMds[ninpia::display::kZcMaxSlots]{};
     IOLockLock(fLock);
     if (newScaleMap) {
@@ -2097,12 +2152,14 @@ IOReturn NinpiaAMDFramebuffer::applyHardwareScaleMode(uint32_t targetW, uint32_t
         }
     }
 
-    /* Exit VMID15 cleanly and release old-resolution pinned ZC slots before changing viewport/pitch */
+    /* Exit VMID15 cleanly (waits for EARLIEST_INUSE != 15 AND SURFACE_FLIP_PENDING == 0)
+     * and release old-resolution pinned ZC slots before changing viewport/pitch. */
     returnToHomeLocked();
     releaseZcSlotsLocked(gZcVmReady, deferredMds);
 
     const uint32_t prevW = fWidth;
     const uint32_t prevH = fHeight;
+    bool latchedOnVbl = false;
     if (wantScale) {
         if (!fScaleActive && !fScaleSavedValid && pipeLiveForHw())
             saveNativeScaleRegsLocked();
@@ -2112,10 +2169,14 @@ IOReturn NinpiaAMDFramebuffer::applyHardwareScaleMode(uint32_t targetW, uint32_t
         fWidth = targetW;
         fHeight = targetH;
         fRowBytes = targetRowBytes;
-        if (pipeLiveForHw())
+        if (pipeLiveForHw()) {
+            const uint32_t preFc = readOtgFrameCount();
             programDsclPlanLocked(fDsclPlan, true);
-        else
+            waitHwFlipSettledLocked(preFc, 40u);
+            latchedOnVbl = true;
+        } else {
             fScaleHwDirty = true;
+        }
     } else {
         fScaleActive = false;
         fScaleHwDirty = false;
@@ -2123,8 +2184,16 @@ IOReturn NinpiaAMDFramebuffer::applyHardwareScaleMode(uint32_t targetW, uint32_t
         fWidth = fPanelWidth;
         fHeight = fPanelHeight;
         fRowBytes = fHwPitchBytes;
-        if (pipeLiveForHw())
+        if (pipeLiveForHw()) {
+            const uint32_t preFc = readOtgFrameCount();
             restoreNativeScaleRegsLocked();
+            waitHwFlipSettledLocked(preFc, 40u);
+            latchedOnVbl = true;
+        }
+    }
+    if (latchedOnVbl && fMmio && pipeLiveForHw()) {
+        wreg(ninpia::regs::kDcnVmFaultCntl, 1u);
+        wreg(ninpia::regs::kDcnVmFaultCntl, 0u);
     }
     IOLockUnlock(fLock);
 
@@ -2135,6 +2204,7 @@ IOReturn NinpiaAMDFramebuffer::applyHardwareScaleMode(uint32_t targetW, uint32_t
             deferredMds[i]->release();
         }
     }
+    __atomic_store_n(&fModeSwitching, false, __ATOMIC_RELEASE);
     setProperty("NinpiaFBScaledMode", wantScale ? static_cast<uint64_t>(targetW) : 0ull, 32u);
     IOLog("NinpiaDisplay: DSCL0 mode %ux%u -> %ux%u (panel %ux%u, pitch=%u px, scaled=%d)\n",
           prevW, prevH, fWidth, fHeight, fPanelWidth, fPanelHeight,
@@ -2466,15 +2536,28 @@ bool NinpiaAMDFramebuffer::ensureZcVmReadyLocked() {
         return true;
     }
 
-    /* Release this head's stale descriptors before filling its 5-slot (400 KiB) PT slice.
-     * Bumping gZcVmGen on global CTX15 reinit forces every sibling head to lazily release and
-     * re-fill its own 5-slot slice under its own fLock without violating fLock -> gZcVmLock order. */
-    for (uint32_t i = 0; i < ninpia::display::kZcMaxSlots; i++) {
-        if (fZcSlotMd[i]) {
-            fZcSlotMd[i]->complete(kIODirectionOut);
-            fZcSlotMd[i]->release();
-            fZcSlotMd[i] = nullptr;
+    /* CRITICAL: NEVER wipe live VMID15 PTEs or unwire pinned IOSurface pages while this head's
+     * HUBP is actively scanning VMID=15! Release gZcVmLock (preserving fLock), cleanly latch HUBP
+     * onto VMID=0 home linear VRAM first (waits for EARLIEST_INUSE != 15), then re-acquire. */
+    if (fZcActive || isHubpOnVmid15Locked()) {
+        if (gZcVmLock) IOLockUnlock(gZcVmLock);
+        returnToHomeLocked();
+        if (!pipeLiveForHw())
+            return false;
+        if (gZcVmLock) IOLockLock(gZcVmLock);
+        ptes = zcPtBaseVirtLocked(&usingBar0);
+        if (!ptes) {
+            if (gZcVmLock) IOLockUnlock(gZcVmLock);
+            return false;
         }
+    }
+
+    /* Detach stale slot descriptors (complete/release AFTER gZcVmLock unlock to avoid stalling
+     * sibling external heads on XNU VM unwiring) before filling this head's 5-slot PT slice. */
+    IOMemoryDescriptor *deferredMds[ninpia::display::kZcMaxSlots]{};
+    for (uint32_t i = 0; i < ninpia::display::kZcMaxSlots; i++) {
+        deferredMds[i] = fZcSlotMd[i];
+        fZcSlotMd[i] = nullptr;
         fZcSlots[i] = {};
     }
 
@@ -2486,7 +2569,13 @@ bool NinpiaAMDFramebuffer::ensureZcVmReadyLocked() {
         __builtin_nontemporal_store(safePte, &ptes[headBase + i]);
     flushZcPteWritesLocked(usingBar0);
 
-    if (needGlobalReinit) {
+    const bool doGlobalReinit = ninpia::display::needsZcCtx15Reinit(
+        gZcVmReady, gZcPowerDirty,
+        rreg(ninpia::regs::kDcnVmCtx15BaseLo), expBaseLo,
+        rreg(ninpia::regs::kDcnVmCtx15StartLo), expStartLo,
+        rreg(ninpia::regs::kDcnVmCtx15EndLo), expEndLo,
+        rreg(ninpia::regs::kDcnVmCtx15Cntl));
+    if (doGlobalReinit) {
         gZcVmGen++;
         gZcHeadCleanMask = 0u;
         /* Program DCN_VM_CONTEXT15 flat 1-level 4 KiB page table (MIT dcn20_vmid_setup order) */
@@ -2506,13 +2595,19 @@ bool NinpiaAMDFramebuffer::ensureZcVmReadyLocked() {
     }
 
     if (!waitZcBaseReadyLocked()) {
-        if (needGlobalReinit) {
+        if (doGlobalReinit) {
             wreg(ninpia::regs::kDcnVmCtx15BaseHi, 0u);
             wreg(ninpia::regs::kDcnVmCtx15BaseLo, 0u);
             gZcVmReady = false;
         }
         fZcVmReady = false;
         if (gZcVmLock) IOLockUnlock(gZcVmLock);
+        for (uint32_t i = 0; i < ninpia::display::kZcMaxSlots; i++) {
+            if (deferredMds[i]) {
+                deferredMds[i]->complete(kIODirectionOut);
+                deferredMds[i]->release();
+            }
+        }
         IOLog("NinpiaDisplay: DCN VMID15 setup timed out waiting for BASE_LO bit 0\n");
         return false;
     }
@@ -2532,6 +2627,12 @@ bool NinpiaAMDFramebuffer::ensureZcVmReadyLocked() {
     fZcLastPitch = 0u;
     fZcHwPixFmt = 0u;
     if (gZcVmLock) IOLockUnlock(gZcVmLock);
+    for (uint32_t i = 0; i < ninpia::display::kZcMaxSlots; i++) {
+        if (deferredMds[i]) {
+            deferredMds[i]->complete(kIODirectionOut);
+            deferredMds[i]->release();
+        }
+    }
     IOLog("NinpiaDisplay: DCN VMID15 head %u armed (gen=%u pt=0x%llx, direct_uma=%d, va=0x%llx)\n",
           fHead, fZcGen, static_cast<unsigned long long>(fFbPhys + ninpia::regs::kVramDcnZcPtOff),
           usingBar0 ? 0 : 1, static_cast<unsigned long long>(ninpia::display::zcHeadSlotVa(fHead, 0u)));
@@ -2543,7 +2644,7 @@ bool NinpiaAMDFramebuffer::isSurfaceZcEligible(IOMemoryDescriptor *md, uint32_t 
     if (fHead >= kMaxHeads || !__atomic_load_n(&gFbZeroCopy, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&gFbZcFaults, __ATOMIC_ACQUIRE) != 0 || !md || !fMmio || !fLock)
         return false;
-    if (fStopping || fDarkPower || !fOnline || !pipeLiveForHw())
+    if (fStopping || fDarkPower || !fOnline || isModeSwitching() || !pipeLiveForHw())
         return false;
     return ninpia::display::isZcSurfaceEligible(srcW, srcH, srcStrideBytes, md->getLength(),
                                                 fWidth, fHeight);
@@ -2582,12 +2683,13 @@ bool NinpiaAMDFramebuffer::tryPresentSurfaceZeroCopy(IOMemoryDescriptor *md, uin
     if (fHead >= kMaxHeads || !__atomic_load_n(&gFbZeroCopy, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&gFbZcFaults, __ATOMIC_ACQUIRE) != 0 || !md || !fMmio || !fLock)
         return false;
-    if (fStopping || fDarkPower || !fOnline || !pipeLiveForHw())
+    if (fStopping || fDarkPower || !fOnline || isModeSwitching() || !pipeLiveForHw())
         return false;
     const bool allow10 = (__atomic_load_n(&gFbZc10Bit, __ATOMIC_RELAXED) != 0);
     const uint32_t hwPixFmt = ninpia::display::dcnHwPixelFormatForIosurface(pixelFormat, allow10);
     if (hwPixFmt == 0u)
         return false;
+    const uint32_t capturedEpoch = __atomic_load_n(&fModeEpoch, __ATOMIC_ACQUIRE);
     const uint64_t allocBytes = md->getLength();
     if (!ninpia::display::isZcSurfaceEligible(srcW, srcH, srcStrideBytes, allocBytes,
                                               fWidth, fHeight)) {
@@ -2600,8 +2702,11 @@ bool NinpiaAMDFramebuffer::tryPresentSurfaceZeroCopy(IOMemoryDescriptor *md, uin
 
     const uint64_t t0 = mach_absolute_time();
     IOLockLock(fLock);
-    if (!__atomic_load_n(&gFbZeroCopy, __ATOMIC_ACQUIRE) || !pipeLiveForHw() ||
-        checkZcFaultLocked() || !ensureZcVmReadyLocked()) {
+    if (!__atomic_load_n(&gFbZeroCopy, __ATOMIC_ACQUIRE) ||
+        !ninpia::display::canCommitZcAfterPrepare(
+            isModeSwitching(), capturedEpoch, __atomic_load_n(&fModeEpoch, __ATOMIC_ACQUIRE),
+            srcW, srcH, srcStrideBytes, allocBytes, fWidth, fHeight) ||
+        !pipeLiveForHw() || checkZcFaultLocked() || !ensureZcVmReadyLocked()) {
         IOLockUnlock(fLock);
         return false;
     }
@@ -2637,6 +2742,9 @@ bool NinpiaAMDFramebuffer::tryPresentSurfaceZeroCopy(IOMemoryDescriptor *md, uin
         if (fStopping || fDarkPower || !fOnline ||
             !__atomic_load_n(&gFbZeroCopy, __ATOMIC_ACQUIRE) ||
             __atomic_load_n(&gFbZcFaults, __ATOMIC_ACQUIRE) != 0 ||
+            !ninpia::display::canCommitZcAfterPrepare(
+                isModeSwitching(), capturedEpoch, __atomic_load_n(&fModeEpoch, __ATOMIC_ACQUIRE),
+                srcW, srcH, srcStrideBytes, allocBytes, fWidth, fHeight) ||
             !pipeLiveForHw() || checkZcFaultLocked() || !ensureZcVmReadyLocked()) {
             IOLockUnlock(fLock);
             md->complete(kIODirectionOut);
@@ -2770,8 +2878,18 @@ bool NinpiaAMDFramebuffer::tryPresentSurfaceZeroCopy(IOMemoryDescriptor *md, uin
         exitPsr1SyncLocked();
     if (fHead == 0u && fScaleActive && fScaleHwDirty)
         ensureScaledHwLocked(false);
-    /* Atomically latch pixel format + VMID=15 + scanVa under OTG_MASTER_UPDATE_LOCK without touching FLIP_CONTROL (0x3ADB). */
-    otgLockLocked();
+    /* On a VMID 0 -> 15 crossing (boot, post-mode-switch, post-wake, or after linear fallback),
+     * wait for any in-flight VMID=0 linear flip (SURFACE_FLIP_PENDING) to finish latching so
+     * hardware never pairs VMID=15 with a pending VRAM_MC (0x80_0000_0000 -> FAULT 0x0_08000000)! */
+    if (!fZcActive)
+        waitFlipPendingClearLocked(25u);
+    /* Atomically latch pixel format + VMID=15 + scanVa under verified OTG_MASTER_UPDATE_LOCK.
+     * If OTG lock acquisition fails, abort and fall back to WC linear rather than tearing VMID! */
+    if (!otgLockLocked()) {
+        otgUnlockLocked();
+        IOLockUnlock(fLock);
+        return false;
+    }
     setZcHwPixFmtLocked(hwPixFmt);
     ensureVsyncFlipCtrlLocked();
     if (pitchReg != fZcLastPitch) {
@@ -2811,7 +2929,7 @@ bool NinpiaAMDFramebuffer::tryPresentSurfaceZeroCopy(IOMemoryDescriptor *md, uin
 
 bool NinpiaAMDFramebuffer::presentBacking(const void *srcPixels, uint32_t srcW, uint32_t srcH,
                                        uint32_t srcStrideBytes, uint64_t gpuScanoutAddr, bool isL10r) {
-    if (fStopping || fDarkPower || !fOnline)
+    if (fStopping || fDarkPower || !fOnline || isModeSwitching())
         return false;
     /* Block CPU blits during Full curtain (1); allow BLON-only curtain (2) so even non-ZC mode
      * renders Frame #1/#2 silently onto VRAM+0x0 before edpbl asserts BLON=1! */
@@ -3071,8 +3189,9 @@ uint32_t NinpiaAMDFramebuffer::setHardwareBrightness(uint32_t level, bool isExpl
     uint64_t nowNs = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
     const bool pendingReveal = __atomic_load_n(&fPendingReveal, __ATOMIC_ACQUIRE);
+    const uint64_t zeroGraceEndNs = __atomic_load_n(&fBlWakeZeroGraceEndNs, __ATOMIC_ACQUIRE);
     if (ninpia::display::shouldSuppressZeroBrightness(
-            isExplicitBrightnessKey, level, fDarkPower, pendingReveal, nowNs, fBlWakeZeroGraceEndNs)) {
+            isExplicitBrightnessKey, level, fDarkPower, pendingReveal, nowNs, zeroGraceEndNs)) {
         __atomic_fetch_add(&gBlZeroGuard, 1, __ATOMIC_RELAXED);
         return fBrightness;
     }
@@ -3189,28 +3308,33 @@ void NinpiaAMDFramebuffer::setDarkPower(bool dark) {
     } else {
         const bool wasDark = fDarkPower;
         fDarkPower = false;
-        if (fVblLock) IOLockLock(fVblLock);
-        fDrrPlanValid = false;
-        __atomic_store_n(&fDrrDropped, false, __ATOMIC_RELEASE);
-        __atomic_store_n(&fVblRelaxed, false, __ATOMIC_RELEASE);
-        if (fVblLock) IOLockUnlock(fVblLock);
         if (fLock) IOLockLock(fLock);
-        fZcPowerDirty = true;
-        fZcHwPixFmt = 0u;
-        fGammaBypassSynced = false;
-        fCscBypassSynced = false;
-        if (fHead == 0u && fScaleActive) {
-            fScaleHwDirty = true;
-            if (pipeLiveForHw())
-                ensureScaledHwLocked(!fZcActive);
+        const bool dirtyZc = ninpia::display::shouldDirtyZcOnWake(wasDark, fZcActive, fZcVmReady);
+        if (dirtyZc) {
+            fZcPowerDirty = true;
+            fZcHwPixFmt = 0u;
+            fGammaBypassSynced = false;
+            fCscBypassSynced = false;
+            if (fHead == 0u && fScaleActive) {
+                fScaleHwDirty = true;
+                if (pipeLiveForHw())
+                    ensureScaledHwLocked(!fZcActive);
+            }
         }
         if (fLock) IOLockUnlock(fLock);
+        if (dirtyZc) {
+            if (fVblLock) IOLockLock(fVblLock);
+            fDrrPlanValid = false;
+            __atomic_store_n(&fDrrDropped, false, __ATOMIC_RELEASE);
+            __atomic_store_n(&fVblRelaxed, false, __ATOMIC_RELEASE);
+            if (fVblLock) IOLockUnlock(fVblLock);
+        }
         if (fOnline && !fVblRunning)
             startVblTimer();
         if (fHead == 0 && wasDark) {
             uint64_t nowNs = 0;
             absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
-            fBlWakeZeroGraceEndNs = nowNs + 300000000ull;
+            __atomic_store_n(&fBlWakeZeroGraceEndNs, nowNs + ninpia::display::kBlWakeZeroGraceNs, __ATOMIC_RELEASE);
             __atomic_store_n(&fDrrWakeGraceEndNs, nowNs + ninpia::display::kDrrWakeGraceNs, __ATOMIC_RELEASE);
             if (fBrightness == 0u)
                 fBrightness = (fLastNonZeroBrightness >= 16u) ? fLastNonZeroBrightness : 512u;

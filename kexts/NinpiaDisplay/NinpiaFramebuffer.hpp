@@ -111,6 +111,8 @@ public:
     uint64_t frameAbsTicks() const;
     bool isOnline() const { return fOnline; }
     bool isDarkPower() const { return fDarkPower; }
+    bool isModeSwitching() const { return __atomic_load_n(&fModeSwitching, __ATOMIC_ACQUIRE); }
+    uint32_t modeEpoch() const { return __atomic_load_n(&fModeEpoch, __ATOMIC_ACQUIRE); }
     bool hasLiveScanout() const { return !fDarkPower && fOnline && fZcActive; }
     uint64_t lastZcVa() const { return __atomic_load_n(&fZcLastVa, __ATOMIC_ACQUIRE); }
     uint32_t readOtgFrameCount() const;
@@ -196,9 +198,12 @@ private:
     void     refreshSlowHwCache(bool force) const;
     void     invalidateHwCache() const;
     bool     pipeLiveForHw() const;
-    void     otgLockLocked() const;
+    bool     otgLockLocked() const;
     void     otgUnlockLocked() const;
+    bool     isHubpOnVmid15Locked() const;
     void     waitVmid0Locked() const;
+    void     waitHwFlipSettledLocked(uint32_t preFc, uint32_t maxMs = 40u) const;
+    void     waitFlipPendingClearLocked(uint32_t maxMs = 25u) const;
     void     waitGpuAwake(uint32_t maxMs) const;
     void     deliverWakeNotifications();
     IOReturn deliverWakeNotificationsGated(void *, void *, void *, void *);
@@ -279,7 +284,7 @@ private:
     volatile bool fHolding{false};
     uint32_t fBrightness{512u};
     uint32_t fLastNonZeroBrightness{512u};
-    uint64_t fBlWakeZeroGraceEndNs{0ull};
+    volatile uint64_t fBlWakeZeroGraceEndNs{0ull};
     uint32_t fDeflashOk{0};
     uint32_t fDeflashTimeouts{0};
 
@@ -296,6 +301,8 @@ private:
     bool     fScaleActive{false};
     bool     fScaleHwDirty{false};
     bool     fScaleSavedValid{false};
+    volatile bool     fModeSwitching{false};
+    volatile uint32_t fModeEpoch{0u};
     uint32_t fScaleWatchTick{0u};
     uint64_t fHead0VramOff{0ull};
     struct SavedReg { uint32_t reg; uint32_t val; };
