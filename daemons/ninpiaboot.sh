@@ -108,7 +108,7 @@ fi
 if [[ "$(sysctl -n debug.ninpia_vcn 2>/dev/null || echo 0)" -eq 1 ]]; then
     sysctl -w debug.ninpia_mmvm=1 >/dev/null 2>&1 || true
 fi
-if [[ -x "${BIN}/ninpiadmub" && ! -s "${BASE}/display/edp_link_host.txt" ]]; then
+if [[ -x "${BIN}/ninpiadmub" ]] && { [[ ! -s "${BASE}/display/edp_link_host.txt" ]] || ! grep -q '^vrr_ok ' "${BASE}/display/edp_link_host.txt" 2>/dev/null; }; then
     "${BIN}/ninpiadmub" edpcapture "${BASE}/display" || true
 fi
 for _ in $(seq 1 100); do
@@ -118,8 +118,25 @@ for _ in $(seq 1 100); do
     sleep 0.2
 done
 
-# 6. Enable display hardware features, release busy-hold for WindowServer, wait for NinpiaAccelerator sysctls, and arm PM/GFXOFF + DCN Zero-Copy
-sysctl -w debug.ninpia_fb_drr=1 debug.ninpia_fb_gamma=1 debug.ninpia_av1_cap=1 >/dev/null 2>&1 || true
+# 6. Enable display hardware features (gate DRR strictly on hardware DPCD/EDID VRR probe so
+#    non-VRR / fixed-Hz eDP panels never get 48 Hz V_TOTAL banding on desktop entry!),
+#    release busy-hold for WindowServer, wait for NinpiaAccelerator sysctls, and arm PM/GFXOFF + ZC
+DRR_BOOT_EN=1
+DRR_BOOT_IDLE_HZ=48
+if [[ -s "${BASE}/display/edp_link_host.txt" ]]; then
+    VRR_OK_HEX="$(awk '$1=="vrr_ok"{print $2; exit}' "${BASE}/display/edp_link_host.txt" 2>/dev/null || true)"
+    VRR_MIN_HEX="$(awk '$1=="vrr_min_hz"{print $2; exit}' "${BASE}/display/edp_link_host.txt" 2>/dev/null || true)"
+    if [[ "${VRR_OK_HEX}" == "0" ]]; then
+        DRR_BOOT_EN=0
+    fi
+    if [[ "${VRR_MIN_HEX}" =~ ^[0-9a-fA-F]+$ ]]; then
+        VRR_MIN_DEC=$(( 16#${VRR_MIN_HEX} ))
+        if [[ "${VRR_MIN_DEC}" -ge 48 && "${VRR_MIN_DEC}" -le 120 ]]; then
+            DRR_BOOT_IDLE_HZ="${VRR_MIN_DEC}"
+        fi
+    fi
+fi
+sysctl -w "debug.ninpia_fb_drr=${DRR_BOOT_EN}" "debug.ninpia_fb_drr_idle_hz=${DRR_BOOT_IDLE_HZ}" debug.ninpia_fb_gamma=1 debug.ninpia_av1_cap=1 >/dev/null 2>&1 || true
 BEFORE_WS=$(ls "${DR}" 2>/dev/null | grep -c '^WindowServer[-_]' || true)
 release_hold
 echo "Display released to WindowServer at $(date '+%T')"

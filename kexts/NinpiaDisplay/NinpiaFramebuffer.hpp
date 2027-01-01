@@ -234,6 +234,7 @@ private:
     void     flushZcPteWritesLocked(bool usingBar0) const;
     void     releaseZcSlotsLocked(bool wipePtes, IOMemoryDescriptor **outDeferredMds = nullptr);
     void     setZcHwPixFmtLocked(uint32_t hwFmt);
+    void     ensureVsyncFlipCtrlLocked() const;
     void     zcHomeSoftLocked();
     void     returnToHomeLocked();
     bool     checkZcFaultLocked();
@@ -295,6 +296,8 @@ private:
     bool     fScaleActive{false};
     bool     fScaleHwDirty{false};
     bool     fScaleSavedValid{false};
+    uint32_t fScaleWatchTick{0u};
+    uint64_t fHead0VramOff{0ull};
     struct SavedReg { uint32_t reg; uint32_t val; };
     static constexpr uint32_t kMaxSavedScaleRegs = 32u;
     SavedReg fScaleSaved[kMaxSavedScaleRegs]{};

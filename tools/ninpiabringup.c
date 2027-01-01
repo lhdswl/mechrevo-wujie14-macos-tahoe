@@ -220,8 +220,8 @@
 #define REG_VCN_LMI_CTRL2               0x80AEu /* STALL_ARB_UMC = bit 8 */
 #define REG_VCN_LMI_CTRL                0x80B0u
 
-/* Non-overlapping BAR0 VRAM layout (within 33..38 MiB, clear of FB, SMU, ZC PT, FW, TMR, ext heads) */
-#define VRAM_PSP_RING_OFF               0x013E0000ull
+/* Non-overlapping BAR0 VRAM layout (strictly >= 32 MiB, completely clear of Head 0 FB [0..32 MiB) up to 4K!) */
+#define VRAM_PSP_RING_OFF               0x02010000ull
 #define VRAM_FW_BUF_OFF                 0x04000000ull
 #define VRAM_TMR_PRIMARY_OFF            0x10000000ull
 #define VRAM_TMR_FALLBACK_OFF           0x08000000ull

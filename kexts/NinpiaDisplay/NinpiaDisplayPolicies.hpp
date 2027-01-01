@@ -645,6 +645,40 @@ static inline ZcSlotChoice pickZcSlot(const ZcSlotMeta *slots, uint32_t count,
     return ZcSlotChoice{best, false};
 }
 
+static inline uint32_t sanitizeFlipControlForVsync(uint32_t rawFlipCtrl) {
+    /* Clear bit 0 (SURFACE_FLIP_TYPE: 0=VSYNC, 1=IMMEDIATE/HSYNC) while preserving upper OEM bits */
+    return (rawFlipCtrl == 0xFFFFFFFFu) ? rawFlipCtrl : (rawFlipCtrl & ~1u);
+}
+
+static inline uint64_t resolveHead0VramOffset(uint64_t gopBasePhys, uint64_t bar0Phys,
+                                              uint64_t bar0Len, uint64_t frameBytes) {
+    if (gopBasePhys == 0ull || bar0Phys == 0ull || bar0Len == 0ull || gopBasePhys < bar0Phys)
+        return 0ull;
+    const uint64_t off = gopBasePhys - bar0Phys;
+    if (off == 0ull || (off & 0xFFFull) != 0ull)
+        return 0ull;
+    const uint64_t limit = (bar0Len < 0x02000000ull) ? bar0Len : 0x02000000ull;
+    if (off >= limit || frameBytes > limit || off + frameBytes > limit)
+        return 0ull;
+    return off;
+}
+
+static inline bool needsDsclReprogram(uint32_t liveVp, uint32_t expVp,
+                                      uint32_t liveSclMode,
+                                      uint32_t liveHRatio, uint32_t expHRatio,
+                                      uint32_t liveVRatio, uint32_t expVRatio,
+                                      uint32_t liveTapCtrl, uint32_t expTapCtrl,
+                                      uint32_t liveRecout, uint32_t expRecout,
+                                      bool checkLinearAddr,
+                                      uint32_t liveAddrLo, uint32_t expAddrLo) {
+    if (liveVp != expVp || (liveSclMode & 1u) == 0u ||
+        liveHRatio != expHRatio || liveVRatio != expVRatio ||
+        liveTapCtrl != expTapCtrl || liveRecout != expRecout) {
+        return true;
+    }
+    return checkLinearAddr && (liveAddrLo != expAddrLo);
+}
+
 /* ---- 4. Hardware-Verified VSYNC-Paced Async Zero-Copy DisplayPipe Completion Policy ---- */
 static constexpr uint32_t kHubpFlipPendingMask = 0x00000100u; /* DCSURF_FLIP_CONTROL.SURFACE_FLIP_PENDING (bit 8) */
 
@@ -934,6 +968,7 @@ static inline uint32_t isqrt64(uint64_t x) {
  * of falling back to 72-DPI 47" giant TV dimensions on built-in eDP panels across all laptops. */
 static inline PanelDimsMm estimateBuiltinPanelDimsMm(uint32_t w, uint32_t h) {
     if (w == 2880u && h == 1800u) return PanelDimsMm{300u, 190u}; /* 14.0" 16:10 (243.8 DPI, exact BOE TL140ADXP24-0) */
+    if (w == 3072u && h == 1920u) return PanelDimsMm{302u, 189u}; /* 14.0" 16:10 (~258 DPI Retina) */
     if (w == 2560u && h == 1600u) return PanelDimsMm{330u, 206u}; /* 15.3" 16:10 (~197 DPI Retina) */
     if (w == 3200u && h == 2000u) return PanelDimsMm{312u, 195u}; /* 14.5" 16:10 (~260 DPI Retina) */
     if (w == 3840u && h == 2400u) return PanelDimsMm{336u, 210u}; /* 15.6" 16:10 (~290 DPI Retina) */

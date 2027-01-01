@@ -98,6 +98,7 @@ struct GpuDpmPlan {
 struct DrrPlan {
     int drr_en = 1;
     int idle_ms = 600;
+    int idle_hz = 48;
     int fixed_hz = 0;
     int vbl_staged = 1;
     int vbl_idle_relax = 0;
@@ -513,9 +514,19 @@ static inline bool shouldPushThermal(int soc_tc, int last_therm_c, bool woke) {
 static inline DrrPlan evalDrrPlan(bool is_ac,
                                   const std::string &drr_req,
                                   const std::string &drr_hz_req,
-                                  const std::string &vbl_relax_req = "auto") {
+                                  const std::string &vbl_relax_req = "auto",
+                                  bool panel_vrr_ok = true,
+                                  int panel_vrr_min_hz = 48) {
     DrrPlan p{};
-    p.drr_en = (drr_req == "0") ? 0 : 1;
+    if (drr_req == "0" || drr_req == "off") {
+        p.drr_en = 0;
+    } else if (drr_req == "1" || drr_req == "force") {
+        p.drr_en = 1;
+    } else {
+        /* Default "auto" / absent ctl/drr: only enable DRR when DPCD/EDID confirms VRR support */
+        p.drr_en = panel_vrr_ok ? 1 : 0;
+    }
+    p.idle_hz = (panel_vrr_min_hz >= 48 && panel_vrr_min_hz <= 120) ? panel_vrr_min_hz : 48;
     p.idle_ms = is_ac ? 600 : 400;
     p.vbl_staged = 1; // NinpiaDisplay::shouldUseStagedVbl() auto-bypasses staged VBL at 48 Hz idle
     if (p.drr_en == 0 || vbl_relax_req == "0" || vbl_relax_req == "off") {

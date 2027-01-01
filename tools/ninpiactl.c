@@ -131,11 +131,11 @@ static int cmd_psp_load(io_connect_t conn, int argc, char **argv) {
         off += n;
     }
     fclose(fp);
-    /* Ensure PSP KM ring is alive (re-create at 0x013E0000 if needed) */
+    /* Ensure PSP KM ring is alive (re-create at 0x02010000, clear of [0..32 MiB) Head 0 FB) */
     uint64_t stIn[2] = { 3ull, 0ull }, stOut[4] = {};
     uint32_t stCnt = 4;
     if (IOConnectCallScalarMethod(conn, NINPIA_SEL_PRIV_PSP_CTL, stIn, 2, stOut, &stCnt) == KERN_SUCCESS && stOut[1] == 0ull) {
-        uint64_t crIn[2] = { 1ull, 0x013E0000ull }, crOut[4] = {};
+        uint64_t crIn[2] = { 1ull, 0x02010000ull }, crOut[4] = {};
         uint32_t crCnt = 4;
         (void)IOConnectCallScalarMethod(conn, NINPIA_SEL_PRIV_PSP_CTL, crIn, 2, crOut, &crCnt);
     }
@@ -205,11 +205,11 @@ static int cmd_loadfw(io_connect_t conn, int argc, char **argv) {
     }
     fclose(fp);
 
-    /* Ensure PSP KM ring is alive (re-create at 0x013E0000 if needed) */
+    /* Ensure PSP KM ring is alive (re-create at 0x02010000, clear of [0..32 MiB) Head 0 FB) */
     uint64_t stIn[2] = { 3ull, 0ull }, stOut[4] = {};
     uint32_t stCnt = 4;
     if (IOConnectCallScalarMethod(conn, NINPIA_SEL_PRIV_PSP_CTL, stIn, 2, stOut, &stCnt) == KERN_SUCCESS && stOut[1] == 0ull) {
-        uint64_t crIn[2] = { 1ull, 0x013E0000ull }, crOut[4] = {};
+        uint64_t crIn[2] = { 1ull, 0x02010000ull }, crOut[4] = {};
         uint32_t crCnt = 4;
         (void)IOConnectCallScalarMethod(conn, NINPIA_SEL_PRIV_PSP_CTL, crIn, 2, crOut, &crCnt);
     }
@@ -271,7 +271,7 @@ int main(int argc, char **argv) {
         rc = cmd_smu(conn, argc - 2, argv + 2);
     } else if (strcmp(argv[1], "psp-ring") == 0 && argc >= 3) {
         uint64_t op = (strcmp(argv[2], "create") == 0) ? 1ull : ((strcmp(argv[2], "destroy") == 0) ? 2ull : 3ull);
-        uint64_t off = (argc >= 4) ? parse_u64(argv[3]) : 0x1100000ull;
+        uint64_t off = (argc >= 4) ? parse_u64(argv[3]) : 0x02010000ull;
         uint64_t in[2] = { op, off }, out[4] = {};
         uint32_t outCnt = 4;
         kern_return_t kr = IOConnectCallScalarMethod(conn, NINPIA_SEL_PRIV_PSP_CTL, in, 2, out, &outCnt);

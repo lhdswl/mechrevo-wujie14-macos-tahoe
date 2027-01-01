@@ -31,8 +31,10 @@ static constexpr uint32_t kVcnSeg1          = 0x00007E00u; /* VCN 4.0.2 seg 1 */
 static constexpr uint32_t kMpSeg1           = 0x00016000u; /* MP0 / MP1 13.0.4 seg 1 */
 static constexpr uint32_t kMmSeg1           = 0x0001A000u; /* MMHUB 3.0.1 seg 1 */
 
-/* Fixed BAR0 VRAM staging windows (within 256 MiB visible aperture, clear of 0..16 MiB console FB) */
-static constexpr uint64_t kVramPspRingOff   = 0x013E0000ull; /* PSP KM ring (matches Phoenix boot layout) */
+/* Fixed BAR0 VRAM staging windows (within 256 MiB visible aperture, completely clear of
+ * [0..32 MiB) Head 0 linear framebuffer so panels up to 3840x2160 / 3200x2000 / 3072x1920
+ * never overlap PSP_KM_Ring, SMU_Table, or GART/ring buffers!) */
+static constexpr uint64_t kVramPspRingOff   = 0x02010000ull; /* 36 KiB PSP KM ring @ 32 MiB + 64 KiB */
 static constexpr uint64_t kVramTmrOff       = 0x10000000ull; /* 74 MiB PSP TMR @ +256 MiB (fallback +128 MiB) */
 static constexpr uint64_t kVramTmrFallback  = 0x08000000ull;
 static constexpr uint64_t kVramTmrSize      = 0x04A00000ull; /* 74 MiB */

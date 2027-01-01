@@ -152,6 +152,8 @@ DET0="$("$P" regs 0x397b 2>/dev/null | awk '/^0x/{print $2}')"
 if [[ "${OTG0:-}" =~ ^0x[0-9a-fA-F]+$ && "${VID0:-}" =~ ^0x[0-9a-fA-F]+$ && "${BL0:-}" =~ ^0x[0-9a-fA-F]+$ && "${DET0:-}" =~ ^0x[0-9a-fA-F]+$ ]] && \
    [ $(( OTG0 & 1 )) -eq 1 ] && [ $(( VID0 & 1 )) -eq 1 ] && [ $(( BL0 & 0x11 )) -eq 17 ] && [ $(( DET0 & 0xFF )) -ne 0 ]; then
     echo "$(date '+%F %T') edp-on: Pipe 0 already lit (OTG0=$OTG0 VID0=$VID0 BL0=$BL0 DET0=$DET0)" >> "$L"
+    # Always drop any leftover wake_curtain=1 armed during willSleep before exiting shallow path
+    sysctl -w debug.ninpia_fb_wake_curtain=0 >/dev/null 2>&1 || true
     wake_vcn
     if [ "${ZC_WANT}" = "1" ] && [ ! -e "${BASE}/zerocopy-off" ]; then
         sysctl -w debug.ninpia_fb_zerocopy=1 >/dev/null 2>&1 || true
@@ -239,7 +241,7 @@ lock_dmub
         sleep 0.05
     done
     if [ "${TRAIN_OK}" -ne 1 ]; then
-        echo "edp-on: WARN edptrain did not converge after 3 attempts; attempting fallback unveil"
+        echo "edp-on: ERROR edptrain did not converge after 3 attempts; keeping BLON=0 to prevent white-screen flash"
     fi
 
     # Enable DP0 video stream & Pipe 0 plane under continuous OPP0 DPG0 pure-black curtain (0x31)
@@ -350,13 +352,17 @@ if [ "${ZC_WANT}" = "1" ] && [ ! -e "${BASE}/zerocopy-off" ]; then
     fi
 fi
 
-# Assert BLON=1 aligned on VBLANK WHILE wake_curtain=2 still guards against unaligned
-# NinpiaBacklight writes, THEN drop wake_curtain (2->0 is a pure zero-MMIO flag drop!).
+# Assert BLON=1 aligned on VBLANK ONLY when eDP link training actually converged (TRAIN_OK=1)!
+# Driving BLON=1 onto an untrained eDP panel causes a solid physical white screen on IPS panels.
 lock_dmub
 {
     PRE_VMIN="$("$P" regs 0x4ff0 2>/dev/null | awk '/^0x/{print $2}')"
     PRE_VCTL="$("$P" regs 0x4ff3 2>/dev/null | awk '/^0x/{print $2}')"
-    "${DMUB}" edpbl "${DUTY}"
+    if [ "${TRAIN_OK}" -eq 1 ]; then
+        "${DMUB}" edpbl "${DUTY}"
+    else
+        echo "edp-on: SKIPPING edpbl (TRAIN_OK=0) — keeping backlight dark to avoid white screen"
+    fi
     FIN_OTG="$("$P" regs 0x5001 2>/dev/null | awk '/^0x/{print $2}')"
     FIN_VID="$("$P" regs 0x55cc 2>/dev/null | awk '/^0x/{print $2}')"
     FIN_LINK="$("$P" regs 0x55c8 2>/dev/null | awk '/^0x/{print $2}')"

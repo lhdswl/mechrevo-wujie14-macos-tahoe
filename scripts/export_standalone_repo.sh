@@ -28,6 +28,7 @@ mkdir -p "${OUT_DIR}"
 
 rsync -a \
     --exclude='.git/' \
+    --exclude='AGENTS.md' \
     --exclude='build/' \
     --exclude='kexts/NinpiaDisplay/abi/*.hpp' \
     --exclude='third_party/MacKernelSDK/' \

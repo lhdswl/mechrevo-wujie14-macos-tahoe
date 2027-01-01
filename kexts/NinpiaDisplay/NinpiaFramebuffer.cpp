@@ -41,7 +41,7 @@ static int gFbZeroCopy        = 0; /* Boot on fast WC BAR0 (~0.8 ms); toggle 1 l
 static int gFbZc10Bit         = 1; /* 1 = native DCN 3.1.4 10-bit 'l10r' (ARGB2101010) hardware zero-copy */
 static int gFbAsyncFlip       = 1;
 static int gFbZcFaults        = 0;
-static int gFbDrr             = 1;
+static int gFbDrr             = 0; /* Armed by ninpiaboot/ninpiappcd ONLY after DPCD/EDID VRR probe confirms panel support */
 static int gFbDrrAuto         = 1;
 static int gFbDrrHz           = 0;
 static int gFbDrrIdleHz       = 48;
@@ -830,7 +830,7 @@ uint64_t NinpiaAMDFramebuffer::headVramOffset() const {
         0x0A000000ull, /* Head 2: USB-C DP #1 (48 MiB slice) */
         0x0D000000ull, /* Head 3: USB-C DP #2 (48 MiB slice) */
     };
-    return (fHead < kMaxHeads) ? kHeadOffsets[fHead] : 0ull;
+    return (fHead == 0u) ? fHead0VramOff : ((fHead < kMaxHeads) ? kHeadOffsets[fHead] : 0ull);
 }
 
 uint64_t NinpiaAMDFramebuffer::headApertureBytes() const {
@@ -962,6 +962,13 @@ bool NinpiaAMDFramebuffer::start(IOService *provider) {
         fPanelWidthMm  = geom.widthMm;
         fPanelHeightMm = geom.heightMm;
         fOnline = true;
+        if (IODeviceMemory *bar0 = fPci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0)) {
+            const uint64_t frameBytes = static_cast<uint64_t>(fPanelHeight) * fHwPitchBytes;
+            fHead0VramOff = ninpia::display::resolveHead0VramOffset(
+                static_cast<uint64_t>(con.v_baseAddr),
+                bar0->getPhysicalAddress(), bar0->getLength(), frameBytes);
+            fHomeMc = fFbMcBase + headVramOffset();
+        }
 
         probeHardwareTiming();
         measureHardwareRefresh();
@@ -1698,6 +1705,24 @@ void NinpiaAMDFramebuffer::onVblTimer(thread_call_param_t p0, thread_call_param_
     for (uint32_t i = 0; i < snapCount; i++)
         snap[i].proc(snap[i].target, snap[i].ref);
 
+    /* Lightweight periodic DSCL0 self-heal on Head 0 (outside fVblLock to avoid lock hold
+     * across polyphase tap streaming): recovers automatically if a shallow wake or external
+     * register restore resets DSCL0 while a scaled HiDPI mode is active. */
+    if (primary && !me->fDarkPower && me->fScaleActive && me->fLock) {
+        if (me->fScaleHwDirty || ((++me->fScaleWatchTick & 31u) == 0u)) {
+            if (me->pipeLiveForHw()) {
+                const uint32_t liveScl = me->rreg(ninpia::regs::kDcnDscl0SclMode);
+                const uint32_t liveVp  = me->rreg(ninpia::regs::kDcnHubp0PriViewportDim);
+                if (me->fScaleHwDirty || (liveScl & 1u) == 0u || liveVp != me->fDsclPlan.viewportDim) {
+                    IOLockLock(me->fLock);
+                    if (!me->fDarkPower && me->fScaleActive && me->pipeLiveForHw())
+                        me->ensureScaledHwLocked(!me->fZcActive);
+                    IOLockUnlock(me->fLock);
+                }
+            }
+        }
+    }
+
     if (me->fVblLock) IOLockLock(me->fVblLock);
     if (me->fStopping || !me->fVblRunning) {
         if (me->fVblLock) IOLockUnlock(me->fVblLock);
@@ -1824,6 +1849,16 @@ void NinpiaAMDFramebuffer::setZcHwPixFmtLocked(uint32_t hwFmt) {
     fZcHwPixFmt = hwFmt;
 }
 
+void NinpiaAMDFramebuffer::ensureVsyncFlipCtrlLocked() const {
+    if (fHead >= kMaxHeads || !fMmio)
+        return;
+    const uint32_t flipReg = ninpia::regs::kDcnHubp0FlipCtrl + fHead * ninpia::regs::kDcnHubpStride;
+    const uint32_t cur = rreg(flipReg);
+    const uint32_t clean = ninpia::display::sanitizeFlipControlForVsync(cur);
+    if (cur != 0xFFFFFFFFu && clean != cur)
+        wreg(flipReg, clean);
+}
+
 uint64_t NinpiaAMDFramebuffer::activeLinearHomeMcLocked() const {
     return (fHead == 0u && fScaleActive && fScaleMc != 0ull) ? fScaleMc : fHomeMc;
 }
@@ -1905,8 +1940,16 @@ void NinpiaAMDFramebuffer::programDsclPlanLocked(const ninpia::scale::DsclPlan &
     if (__atomic_load_n(&fPsrActive, __ATOMIC_ACQUIRE))
         exitPsr1SyncLocked();
 
-    /* Wake DSCL0 SRAM before streaming polyphase filter taps */
+    /* Wake DSCL0 SRAM and wait for power-on before streaming polyphase filter taps */
     wreg(kDcnDscl0MemPwrCtrl, 0u);
+    (void)rreg(kDcnDscl0MemPwrCtrl);
+    for (int i = 0; i < 200; i++) {
+        const uint32_t ps = rreg(kDcnDscl0MemPwrCtrl);
+        if (ps == 0xFFFFFFFFu || (ps & 0xFF00u) == 0u)
+            break;
+        IODelay(5);
+    }
+    IODelay(10);
 
     otgLockLocked();
     const uint32_t curBank = (rreg(kDcnDscl0SclMode) >> 12) & 1u;
@@ -1949,6 +1992,7 @@ void NinpiaAMDFramebuffer::programDsclPlanLocked(const ninpia::scale::DsclPlan &
     wreg(kDcnDscl0SclMode, 1u | ((curBank ^ 1u) << 8));
     if (programLinearAddr && fScaleMc != 0ull) {
         setZcHwPixFmtLocked(ninpia::display::kDcnSurfPixFmtArgb8888);
+        ensureVsyncFlipCtrlLocked();
         wreg(kDcnHubp0Pitch, (plan.pitchPx > 0u) ? (plan.pitchPx - 1u) : (plan.srcW - 1u));
         wreg(kDcnHubp0VmidSettings0, 0u);
         wreg(kDcnHubp0PriAddrHi, static_cast<uint32_t>((fScaleMc >> 32) & 0xFFFFu));
@@ -1986,6 +2030,7 @@ void NinpiaAMDFramebuffer::restoreNativeScaleRegsLocked() {
         wreg(kDcnHubp0SecVpStartC, 0u);
     }
     setZcHwPixFmtLocked(ninpia::display::kDcnSurfPixFmtArgb8888);
+    ensureVsyncFlipCtrlLocked();
     wreg(kDcnHubp0Pitch, nativePitch);
     wreg(kDcnHubp0VmidSettings0, 0u);
     wreg(kDcnHubp0PriAddrHi, static_cast<uint32_t>((fHomeMc >> 32) & 0xFFFFu));
@@ -1998,11 +2043,18 @@ void NinpiaAMDFramebuffer::restoreNativeScaleRegsLocked() {
 void NinpiaAMDFramebuffer::ensureScaledHwLocked(bool programLinearAddr) {
     if (fHead != 0u || !fScaleActive || !fDsclPlan.valid || !fMmio || !pipeLiveForHw())
         return;
-    const uint32_t liveVp = rreg(ninpia::regs::kDcnHubp0PriViewportDim);
-    const uint32_t liveScl = rreg(ninpia::regs::kDcnDscl0SclMode);
-    const bool addrLost = programLinearAddr && !fZcActive && (fScaleMc != 0ull) &&
-                          (rreg(ninpia::regs::kDcnHubp0PriAddrLo) != static_cast<uint32_t>(fScaleMc));
-    if (liveVp != fDsclPlan.viewportDim || (liveScl & 1u) == 0u || addrLost) {
+    const bool checkLinear = programLinearAddr && !fZcActive && (fScaleMc != 0ull);
+    const bool needProg = ninpia::display::needsDsclReprogram(
+        rreg(ninpia::regs::kDcnHubp0PriViewportDim), fDsclPlan.viewportDim,
+        rreg(ninpia::regs::kDcnDscl0SclMode),
+        rreg(ninpia::regs::kDcnDscl0HorzRatio), fDsclPlan.hRatio,
+        rreg(ninpia::regs::kDcnDscl0VertRatio), fDsclPlan.vRatio,
+        rreg(ninpia::regs::kDcnDscl0SclTapCtrl), fDsclPlan.tapCtrl,
+        rreg(ninpia::regs::kDcnDscl0RecoutSize), fDsclPlan.recoutSize,
+        checkLinear,
+        checkLinear ? rreg(ninpia::regs::kDcnHubp0PriAddrLo) : 0u,
+        static_cast<uint32_t>(fScaleMc));
+    if (needProg) {
         if (programLinearAddr && fScaleFbMap)
             clearScaleLinearLocked(fDsclPlan.pitchPx, fDsclPlan.srcH);
         programDsclPlanLocked(fDsclPlan, programLinearAddr);
@@ -2102,6 +2154,7 @@ void NinpiaAMDFramebuffer::zcHomeSoftLocked() {
          * blocking on VSYNC or tearing down pinned VMID15 slots. */
         otgLockLocked();
         setZcHwPixFmtLocked(ninpia::display::kDcnSurfPixFmtArgb8888);
+        ensureVsyncFlipCtrlLocked();
         wreg(ninpia::regs::kDcnHubp0Pitch + stride, (homePitchPx > 0u) ? (homePitchPx - 1u) : 2879u);
         wreg(ninpia::regs::kDcnHubp0VmidSettings0 + stride, 0u);
         wreg(ninpia::regs::kDcnHubp0PriAddrHi + stride, static_cast<uint32_t>((homeMc >> 32) & 0xFFFFu));
@@ -2131,6 +2184,7 @@ void NinpiaAMDFramebuffer::returnToHomeLocked() {
          * touching FLIP_CONTROL (0x3ADB = 0x04100000), then wait for EARLIEST_INUSE to exit VMID=15. */
         otgLockLocked();
         setZcHwPixFmtLocked(ninpia::display::kDcnSurfPixFmtArgb8888);
+        ensureVsyncFlipCtrlLocked();
         wreg(ninpia::regs::kDcnHubp0Pitch + stride, (homePitchPx > 0u) ? (homePitchPx - 1u) : 2879u);
         wreg(ninpia::regs::kDcnHubp0VmidSettings0 + stride, 0u);
         wreg(ninpia::regs::kDcnHubp0PriAddrHi + stride, static_cast<uint32_t>((homeMc >> 32) & 0xFFFFu));
@@ -2719,6 +2773,7 @@ bool NinpiaAMDFramebuffer::tryPresentSurfaceZeroCopy(IOMemoryDescriptor *md, uin
     /* Atomically latch pixel format + VMID=15 + scanVa under OTG_MASTER_UPDATE_LOCK without touching FLIP_CONTROL (0x3ADB). */
     otgLockLocked();
     setZcHwPixFmtLocked(hwPixFmt);
+    ensureVsyncFlipCtrlLocked();
     if (pitchReg != fZcLastPitch) {
         wreg(ninpia::regs::kDcnHubp0Pitch + stride, pitchReg);
         fZcLastPitch = pitchReg;
@@ -3035,10 +3090,17 @@ uint32_t NinpiaAMDFramebuffer::setHardwareBrightness(uint32_t level, bool isExpl
 void NinpiaAMDFramebuffer::blankHomeLinearLocked() {
     if (fHead != 0 || !fFbMap || !mmioSafe() || gpuSleeping())
         return;
-    const uint64_t bytes = static_cast<uint64_t>(fPanelHeight) * fHwPitchBytes;
-    if (bytes == 0ull || bytes > fFbMap->getLength())
+    const uint64_t vramOff = headVramOffset();
+    const uint64_t apLimit = headApertureBytes();
+    if (vramOff >= apLimit)
         return;
-    uint8_t *dst = reinterpret_cast<uint8_t *>(fFbMap->getVirtualAddress());
+    uint64_t bytes = static_cast<uint64_t>(fPanelHeight) * fHwPitchBytes;
+    const uint64_t maxSafe = apLimit - vramOff;
+    if (bytes > maxSafe)
+        bytes = maxSafe;
+    if (bytes == 0ull || vramOff + bytes > fFbMap->getLength())
+        return;
+    uint8_t *dst = reinterpret_cast<uint8_t *>(fFbMap->getVirtualAddress() + vramOff);
     uint64_t rem = bytes;
     while (rem >= 64ull) {
         __asm__ __volatile__(
@@ -3137,8 +3199,11 @@ void NinpiaAMDFramebuffer::setDarkPower(bool dark) {
         fZcHwPixFmt = 0u;
         fGammaBypassSynced = false;
         fCscBypassSynced = false;
-        if (fHead == 0u && fScaleActive)
+        if (fHead == 0u && fScaleActive) {
             fScaleHwDirty = true;
+            if (pipeLiveForHw())
+                ensureScaledHwLocked(!fZcActive);
+        }
         if (fLock) IOLockUnlock(fLock);
         if (fOnline && !fVblRunning)
             startVblTimer();

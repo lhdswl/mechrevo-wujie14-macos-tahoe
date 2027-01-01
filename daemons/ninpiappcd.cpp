@@ -70,6 +70,7 @@ constexpr const char *kZeroCopyOff     = "/Users/Shared/ninpia/zerocopy-off";
 constexpr const char *kBringupBin      = "/Users/Shared/ninpia/bin/ninpiabringup";
 constexpr const char *kFwDir           = "/Users/Shared/ninpia/fw";
 constexpr const char *kDdcBin          = "/Users/Shared/ninpia/bin/ninpiaddc";
+constexpr const char *kEdpLinkHost     = "/Users/Shared/ninpia/display/edp_link_host.txt";
 constexpr const char *kVcnOffMarker    = "/Library/GPUBundles/ninpiava-off";
 constexpr const char *kVcnNoEncMarker  = "/Library/GPUBundles/ninpiava-no-enc";
 
@@ -118,6 +119,9 @@ struct DaemonState {
     int64_t boot_sec = 0;
     int64_t last_wake_sec = 0;
     uint64_t tick = 0;
+    time_t edp_link_mtime = 0;
+    bool panel_vrr_ok = true;
+    int panel_vrr_min_hz = 48;
 
     AutoBoostState auto_boost{};
     RsmuState rsmu{};
@@ -152,6 +156,34 @@ bool fileIsRegularNoSymlink(const char *path) {
 void touchFile(const char *path) {
     int fd = open(path, O_WRONLY | O_CREAT | O_NOFOLLOW, 0644);
     if (fd >= 0) close(fd);
+}
+
+void refreshPanelVrrCaps() {
+    struct stat st{};
+    if (stat(kEdpLinkHost, &st) != 0 || !S_ISREG(st.st_mode))
+        return;
+    if (st.st_mtime == gSt.edp_link_mtime && gSt.edp_link_mtime != 0)
+        return;
+    gSt.edp_link_mtime = st.st_mtime;
+    FILE *fp = fopen(kEdpLinkHost, "r");
+    if (!fp) return;
+    bool vrr_ok = true;
+    int vrr_min_hz = 48;
+    char line[128];
+    while (fgets(line, sizeof(line), fp)) {
+        char k[64];
+        unsigned v = 0;
+        if (sscanf(line, "%63s %x", k, &v) == 2) {
+            if (strcmp(k, "vrr_ok") == 0) {
+                vrr_ok = (v != 0u);
+            } else if (strcmp(k, "vrr_min_hz") == 0 && v >= 48u && v <= 120u) {
+                vrr_min_hz = static_cast<int>(v);
+            }
+        }
+    }
+    fclose(fp);
+    gSt.panel_vrr_ok = vrr_ok;
+    gSt.panel_vrr_min_hz = vrr_min_hz;
 }
 
 bool writeAtomic(const std::string &dst, const std::string &body) {
@@ -578,9 +610,11 @@ void applyRepair(const std::string &req, bool edpon_busy, int &zc_flt) {
             unlink(kVcnOffMarker);
             unlink(kVcnNoEncMarker);
             unlink(kZeroCopyOff);
+            refreshPanelVrrCaps();
             sysctlSetInt("debug.ninpia_fb_zc_faults", 0);
             sysctlSetInt("debug.ninpia_fb_zerocopy", 1);
-            sysctlSetInt("debug.ninpia_fb_drr", 1);
+            sysctlSetInt("debug.ninpia_fb_drr", gSt.panel_vrr_ok ? 1 : 0);
+            sysctlSetInt("debug.ninpia_fb_drr_idle_hz", gSt.panel_vrr_min_hz);
             sysctlSetInt("debug.ninpia_fb_gamma", 1);
             sysctlSetInt("debug.ninpia_hevc_boardid", 1);
             sysctlSetInt("debug.ninpia_av1_cap", 1);
@@ -991,13 +1025,17 @@ void runPolicyTick(bool from_event) {
         }
     }
 
-    // 6. DRR Idle Hold (400ms Battery / 600ms AC), Zero-Copy, Staged VBL & 20 Hz Idle VBL Relax
-    std::string drr_req = readCtl("drr", "1");
-    DrrPlan drr = evalDrrPlan(gSt.is_ac, drr_req, readCtl("drr-hz", "0"), readCtl("vbl-relax", "auto"));
-    std::string cur_drr_cfg = std::to_string(drr.drr_en) + ":" + std::to_string(drr.idle_ms) + ":" + std::to_string(drr.fixed_hz);
+    // 6. DRR Idle Hold (400ms Battery / 600ms AC, hardware DPCD/EDID VRR-gated), Zero-Copy, Staged VBL & 20 Hz Idle VBL Relax
+    refreshPanelVrrCaps();
+    std::string drr_req = readCtl("drr", "auto");
+    DrrPlan drr = evalDrrPlan(gSt.is_ac, drr_req, readCtl("drr-hz", "0"), readCtl("vbl-relax", "auto"),
+                              gSt.panel_vrr_ok, gSt.panel_vrr_min_hz);
+    std::string cur_drr_cfg = std::to_string(drr.drr_en) + ":" + std::to_string(drr.idle_ms) + ":" +
+                              std::to_string(drr.idle_hz) + ":" + std::to_string(drr.fixed_hz);
     if (!edpon_busy && (cur_drr_cfg != gSt.last_drr_cfg || woke)) {
         if (sysctlSetInt("debug.ninpia_fb_drr", drr.drr_en) &&
             sysctlSetInt("debug.ninpia_fb_drr_idle_ms", drr.idle_ms) &&
+            sysctlSetInt("debug.ninpia_fb_drr_idle_hz", drr.idle_hz) &&
             sysctlSetInt("debug.ninpia_fb_drr_hz", drr.fixed_hz)) {
             gSt.last_drr_cfg = cur_drr_cfg;
         }

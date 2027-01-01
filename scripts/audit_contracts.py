@@ -89,10 +89,12 @@ def check_vram_layout() -> None:
         err(f"VRAM: expected 4 head offsets, got {len(h_offs)}")
         return
 
-    # Note: Head 0 live active desktop is 2880x1800x4 = 20.736 MiB (0x013C6800);
-    # PSP KM ring sits at 0x013E0000 (36 KiB, clear of 2880x1800 native FB, inside 32 MiB aperture).
+    # Head 0 linear aperture covers [0..32 MiB), clean for 2880x1800, 3072x1920, 3200x2000,
+    # and up to 4K 3840x2160 (31.64 MiB = 0x01FA4000). PSP KM ring MUST sit >= 0x02000000!
+    if psp_ring < 0x02000000:
+        err(f"VRAM: kVramPspRingOff=0x{psp_ring:x} sits inside [0..32 MiB) Head 0 FB (corrupts 3072x1920 / 3200x2000 / 4K panels!)")
     regions = [
-        ("Head0_NativeFB_2880x1800", h_offs[0], 2880 * 1800 * 4),
+        ("Head0_NativeFB_UpTo4K_3840x2160", h_offs[0], 3840 * 2160 * 4),
         ("PSP_KM_Ring", psp_ring, 0x9000),
         ("SMU_Table", smu_off, 0x10000),
         ("IH_v6_Ring", ih_off, 0x2000),
@@ -263,8 +265,15 @@ def check_safety_and_invariants() -> None:
         err("SAFETY: display/ninpia_edp_on.sh missing PID-checked stale hdmid.lock recovery")
     if "PANEL DARK FAILED" not in edpon or "exit 4" not in edpon:
         err("SAFETY: display/ninpia_edp_on.sh must fail loudly (exit 4) if LINK=0 or BL0=0 after unveil")
+    if 'if [ "${TRAIN_OK}" -eq 1 ]; then' not in edpon:
+        err("WHITE-SCREEN GUARD: display/ninpia_edp_on.sh must NOT call edpbl (BLON=1) when TRAIN_OK != 1")
 
     s0ixd = (ROOT / "daemons/ninpias0ixd.c").read_text()
+    if "0x00011201" in s0ixd:
+        err("MULTI-PANEL GUARD: daemons/ninpias0ixd.c must check OTG0 bit 0 (otg0_hex_is_enabled), NOT hardcoded 0x00011201")
+    dmub_txt = (ROOT / "tools/ninpiadmub.c").read_text()
+    if "0x041d2u" not in dmub_txt or "0x02000000ull" not in dmub_txt:
+        err("MULTI-PANEL GUARD: tools/ninpiadmub.c must read native DSCL0_RECOUT_SIZE (0x041d2u) and cap edp_clear at 0x02000000ull")
     if "kIOMessageSystemWillNotSleep" not in s0ixd:
         err("SAFETY: daemons/ninpias0ixd.c must handle kIOMessageSystemWillNotSleep (15s darkwakelinger abort protection)")
     if "fsync(" not in s0ixd:
@@ -332,6 +341,8 @@ def check_safety_and_invariants() -> None:
         err("WAKE-FLASH GUARD: display/ninpia_edp_on.sh must arm debug.ninpia_fb_wake_curtain=2 (BlonOnly) BEFORE debug.ninpia_fb_wake=1")
     if "needsHeadZcInit(" not in fb_txt or "gZcVmGen" not in fb_txt:
         err("ISSUE-8 GUARD: NinpiaFramebuffer.cpp must use per-head lazy ZC init (needsHeadZcInit + gZcVmGen)")
+    if "ensureVsyncFlipCtrlLocked(" not in fb_txt or "needsDsclReprogram(" not in fb_txt:
+        err("MULTI-PANEL GUARD: NinpiaFramebuffer.cpp must enforce VSYNC flip-ctrl sanitize and full DSCL0 register drift recovery")
     if "SYSCTL_PROC(_debug, OID_AUTO, ninpia_fb_zc_faults" not in fb_txt:
         err("ISSUE-8 GUARD: debug.ninpia_fb_zc_faults must be writable SYSCTL_PROC for online recovery")
     if "debug.ninpia_fb_zc_faults=0" not in ppcd:

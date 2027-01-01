@@ -142,11 +142,18 @@ int main() {
     assert(shouldPushThermal(51, 50, true));
 
     auto drr_b = evalDrrPlan(false, "1", "0", "auto");
-    assert(drr_b.idle_ms == 400 && drr_b.vbl_staged == 1 && drr_b.vbl_idle_relax == 1);
+    assert(drr_b.drr_en == 1 && drr_b.idle_ms == 400 && drr_b.idle_hz == 48 && drr_b.vbl_staged == 1 && drr_b.vbl_idle_relax == 1);
     auto drr_b_off = evalDrrPlan(false, "1", "0", "0");
     assert(drr_b_off.vbl_idle_relax == 0);
     auto drr_a = evalDrrPlan(true, "1", "120", "auto");
-    assert(drr_a.idle_ms == 600 && drr_a.fixed_hz == 120 && drr_a.vbl_idle_relax == 0);
+    assert(drr_a.drr_en == 1 && drr_a.idle_ms == 600 && drr_a.fixed_hz == 120 && drr_a.vbl_idle_relax == 0);
+    // Hardware VRR-gated auto DRR: non-VRR panel disables DRR & VBL relax automatically; VRR panel honors min Hz floor
+    auto drr_novrr = evalDrrPlan(false, "auto", "0", "auto", false, 60);
+    assert(drr_novrr.drr_en == 0 && drr_novrr.vbl_idle_relax == 0);
+    auto drr_vrr60 = evalDrrPlan(false, "auto", "0", "auto", true, 60);
+    assert(drr_vrr60.drr_en == 1 && drr_vrr60.idle_hz == 60 && drr_vrr60.vbl_idle_relax == 1);
+    auto drr_force = evalDrrPlan(false, "1", "0", "auto", false, 60);
+    assert(drr_force.drr_en == 1 && drr_force.idle_hz == 60);
 
     assert(evalZeroCopyAction("1", "0", true, 3, true) == ZeroCopyAction::kEnableAndClearFault);
     assert(evalZeroCopyAction("", "1", true, 1, false) == ZeroCopyAction::kForceOffFault);

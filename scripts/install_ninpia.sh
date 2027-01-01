@@ -177,6 +177,11 @@ fi
 if [[ -f "/Users/Shared/gpu/hdmi/edp_globals.txt" && ! -f "${NINPIA_SHARED}/display/edp_globals.txt" ]]; then
     install -m 0644 -o root -g wheel "/Users/Shared/gpu/hdmi/edp_globals.txt" "${NINPIA_SHARED}/display/edp_globals.txt"
 fi
+# Opportunistically capture host eDP plans + hardware DPCD/EDID VRR capability when Pipe 0 is native & unscaled
+if [[ -x "${NINPIA_SHARED}/bin/ninpiadmub" ]] && \
+   { [[ ! -s "${NINPIA_SHARED}/display/edp_link_host.txt" ]] || ! grep -q '^vrr_ok ' "${NINPIA_SHARED}/display/edp_link_host.txt" 2>/dev/null; }; then
+    "${NINPIA_SHARED}/bin/ninpiadmub" edpcapture "${NINPIA_SHARED}/display" >/dev/null 2>&1 || true
+fi
 [[ ! -f "${NINPIA_SHARED}/ctl/awdl" ]] && printf 'auto\n' > "${NINPIA_SHARED}/ctl/awdl"
 [[ ! -f "${NINPIA_SHARED}/ctl/gpu-cap" ]] && printf 'race\n' > "${NINPIA_SHARED}/ctl/gpu-cap"
 [[ ! -f "${NINPIA_SHARED}/ctl/ax200-aspm" ]] && printf '1\n' > "${NINPIA_SHARED}/ctl/ax200-aspm"
@@ -349,6 +354,7 @@ if os.path.isfile(ov_path):
 
 dims_table = {
     (2880, 1800): (300, 190, 9.6),
+    (3072, 1920): (302, 189, 10.2),
     (2560, 1600): (330, 206, 7.8),
     (3200, 2000): (312, 195, 10.3),
     (3840, 2400): (336, 210, 11.4),

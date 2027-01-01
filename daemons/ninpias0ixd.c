@@ -622,6 +622,14 @@ static void release_promote_assertion(void) {
         disarm_darkwake_timer();
 }
 
+static int otg0_hex_is_enabled(const char *hex) {
+    if (!hex || hex[0] == '\0') return 0;
+    char *endp = NULL;
+    unsigned long v = strtoul(hex, &endp, 0);
+    if (endp == hex || v == 0xFFFFFFFFul) return 0;
+    return (v & 1ul) != 0ul;
+}
+
 static void darkwake_timer_cb(CFRunLoopTimerRef timer, void *info) {
     (void)timer;
     (void)info;
@@ -674,7 +682,7 @@ static void darkwake_timer_cb(CFRunLoopTimerRef timer, void *info) {
     int otg0_lit = 0;
     if (ninpia_s0ix_fsm_should_probe_otg0(&gFsm, cur_sleeps, lids, gpu_slp, wr_pwr, now)) {
         char otg0[32];
-        if (read_reg_hex("0x5001", otg0, sizeof(otg0)) == 0 && strcmp(otg0, "0x00011201") == 0)
+        if (read_reg_hex("0x5001", otg0, sizeof(otg0)) == 0 && otg0_hex_is_enabled(otg0))
             otg0_lit = 1;
     }
 
@@ -1051,8 +1059,8 @@ static void power_cb(void *refCon, io_service_t service, natural_t msgType, void
             recover_from_s0i3_sleep("poweredOn", 0);
         } else {
             char otg0[32];
-            if (read_reg_hex("0x5001", otg0, sizeof(otg0)) == 0 && strcmp(otg0, "0x00011201") != 0) {
-                log_msg("poweredOn(shallow): OTG0=%s != 0x00011201, running fallback edp-on.sh", otg0);
+            if (read_reg_hex("0x5001", otg0, sizeof(otg0)) == 0 && !otg0_hex_is_enabled(otg0)) {
+                log_msg("poweredOn(shallow): OTG0=%s disabled (bit0=0), running fallback edp-on.sh", otg0);
                 char *const edp_argv[] = { "/bin/bash", EDP_ON_SH, gSavedDuty, "1", "1", NULL };
                 (void)run_cmd(edp_argv);
             } else {

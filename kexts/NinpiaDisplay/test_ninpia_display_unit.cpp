@@ -571,6 +571,40 @@ int main() {
 
         const uint32_t n1080p = buildBuiltinModeTable(1920u, 1080u, 144000u, true, true, sm, true);
         assert(n1080p == 8u && sm[0].w == 1920u && sm[0].h == 1080u && sm[2].w == 2880u && sm[2].h == 1620u);
+
+        /* 17. Multi-panel safety guards: VSYNC flip-ctrl sanitize, GOP BAR0 offset, DSCL0 drift check, 3072x1920 DPI */
+        assert(sanitizeFlipControlForVsync(0x04100000u) == 0x04100000u);
+        assert(sanitizeFlipControlForVsync(0x04100001u) == 0x04100000u); /* strips immediate-flip bit 0 */
+        assert(sanitizeFlipControlForVsync(0xFFFFFFFFu) == 0xFFFFFFFFu);
+
+        assert(resolveHead0VramOffset(0x400000000ull, 0x400000000ull, 0x10000000ull, 2880ull * 1800u * 4u) == 0ull);
+        assert(resolveHead0VramOffset(0x400100000ull, 0x400000000ull, 0x10000000ull, 2560ull * 1600u * 4u) == 0x100000ull);
+        assert(resolveHead0VramOffset(0x400100001ull, 0x400000000ull, 0x10000000ull, 2560ull * 1600u * 4u) == 0ull); /* unaligned */
+        assert(resolveHead0VramOffset(0x401000000ull, 0x400000000ull, 0x10000000ull, 3200ull * 2000u * 4u) == 0ull); /* overflows 32 MiB */
+
+        assert(!needsDsclReprogram(p3360.viewportDim, p3360.viewportDim, 0x101u,
+                                   p3360.hRatio, p3360.hRatio, p3360.vRatio, p3360.vRatio,
+                                   p3360.tapCtrl, p3360.tapCtrl, p3360.recoutSize, p3360.recoutSize,
+                                   true, 0x16000000u, 0x16000000u));
+        assert(needsDsclReprogram(p3360.viewportDim, p3360.viewportDim, 0x0u,
+                                  p3360.hRatio, p3360.hRatio, p3360.vRatio, p3360.vRatio,
+                                  p3360.tapCtrl, p3360.tapCtrl, p3360.recoutSize, p3360.recoutSize,
+                                  false, 0u, 0u)); /* scl disabled */
+        assert(needsDsclReprogram(p3360.viewportDim, p3360.viewportDim, 0x1u,
+                                  0x01000000u, p3360.hRatio, p3360.vRatio, p3360.vRatio,
+                                  p3360.tapCtrl, p3360.tapCtrl, p3360.recoutSize, p3360.recoutSize,
+                                  false, 0u, 0u)); /* hRatio reset */
+        assert(needsDsclReprogram(p3360.viewportDim, p3360.viewportDim, 0x1u,
+                                  p3360.hRatio, p3360.hRatio, p3360.vRatio, p3360.vRatio,
+                                  0u, p3360.tapCtrl, p3360.recoutSize, p3360.recoutSize,
+                                  false, 0u, 0u)); /* tapCtrl reset */
+        assert(needsDsclReprogram(p3360.viewportDim, p3360.viewportDim, 0x1u,
+                                  p3360.hRatio, p3360.hRatio, p3360.vRatio, p3360.vRatio,
+                                  p3360.tapCtrl, p3360.tapCtrl, p3360.recoutSize, p3360.recoutSize,
+                                  true, 0x0u, 0x16000000u)); /* linear addr lost */
+
+        const auto d3072 = estimateBuiltinPanelDimsMm(3072u, 1920u);
+        assert(d3072.widthMm == 302u && d3072.heightMm == 189u);
     }
 
     std::printf("PASS: test_ninpia_display_unit (DRR v2.1 + VBL relax, MPCC OGAM v2 + MPC_OUT0_CSC, ZC VMID15, HW-Latched VSYNC + OTG Phase-Lock, BLON gate, PSR1 gate, Zero-Flash Wake/SurfSkip, AppleBacklightDisplay, WSAA/Sync, DSCL0 64p Universal HiDPI Scaler, Dynamic Native Panel + >=2GB VRAM)\n");

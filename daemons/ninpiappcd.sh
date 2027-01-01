@@ -172,7 +172,11 @@ apply_repair() {
                 status="启动或唤醒未完成，跳过修复 (${ts})"
             else
                 rm -f /Library/GPUBundles/ninpiava-off /Library/GPUBundles/ninpiava-no-enc "${BASE}/zerocopy-off"
-                sysctl -w debug.ninpia_fb_zc_faults=0 debug.ninpia_fb_zerocopy=1 debug.ninpia_fb_drr=1 \
+                rep_drr=1
+                if [[ -s "${BASE}/display/edp_link_host.txt" ]] && grep -q '^vrr_ok 0$' "${BASE}/display/edp_link_host.txt" 2>/dev/null; then
+                    rep_drr=0
+                fi
+                sysctl -w debug.ninpia_fb_zc_faults=0 debug.ninpia_fb_zerocopy=1 "debug.ninpia_fb_drr=${rep_drr}" \
                     debug.ninpia_fb_gamma=1 debug.ninpia_hevc_boardid=1 debug.ninpia_av1_cap=1 \
                     debug.ninpia_pm_dcn_s0i3=127 >/dev/null 2>&1 || true
                 # Refresh current-tick ZC fault variable so section 6 does not undo repair-all on the same tick!
@@ -840,19 +844,37 @@ while [[ "${EXITING}" -eq 0 ]]; do
     # 6. DRR Idle Hold (750ms Battery / 600ms AC), optional fixed DRR Hz, Zero-Copy & Staged VBL
     # Keep vbl_staged=1 on Battery too: NinpiaDisplay::shouldUseStagedVbl() automatically bypasses
     # staged VBL whenever DRR drops to 48 Hz idle, so active UI gets zero-jitter pacing at 0 idle cost.
-    read_ctl_into drr_req drr 1
+    read_ctl_into drr_req drr auto
     read_ctl_into drr_hz_req drr-hz 0
     if ! [[ "${drr_hz_req}" =~ ^[0-9]+$ ]]; then drr_hz_req=0; fi
+    want_drr_en=1
+    want_drr_idle_hz=48
+    if [[ -s "${BASE}/display/edp_link_host.txt" ]]; then
+        vrr_ok_hex="$(awk '$1=="vrr_ok"{print $2; exit}' "${BASE}/display/edp_link_host.txt" 2>/dev/null || true)"
+        vrr_min_hex="$(awk '$1=="vrr_min_hz"{print $2; exit}' "${BASE}/display/edp_link_host.txt" 2>/dev/null || true)"
+        [[ "${vrr_ok_hex}" == "0" ]] && want_drr_en=0
+        if [[ "${vrr_min_hex}" =~ ^[0-9a-fA-F]+$ ]]; then
+            vrr_min_dec=$(( 16#${vrr_min_hex} ))
+            if [[ "${vrr_min_dec}" -ge 48 && "${vrr_min_dec}" -le 120 ]]; then
+                want_drr_idle_hz="${vrr_min_dec}"
+            fi
+        fi
+    fi
+    if [[ "${drr_req}" == "0" || "${drr_req}" == "off" ]]; then
+        want_drr_en=0
+    elif [[ "${drr_req}" == "1" || "${drr_req}" == "force" ]]; then
+        want_drr_en=1
+    fi
     want_drr_ms=600
     want_vbl=1
     if [[ "${src}" == "batt" ]]; then
         want_drr_ms=750
         want_vbl=1
     fi
-    cur_drr_cfg="${drr_req}:${want_drr_ms}:${drr_hz_req}"
+    cur_drr_cfg="${want_drr_en}:${want_drr_ms}:${want_drr_idle_hz}:${drr_hz_req}"
     if [[ "${edpon_busy}" -eq 0 && ( "${cur_drr_cfg}" != "${last_drr_cfg}" || "${woke}" -eq 1 ) ]]; then
-        if sysctl -w "debug.ninpia_fb_drr=${drr_req}" "debug.ninpia_fb_drr_idle_ms=${want_drr_ms}" \
-                     "debug.ninpia_fb_drr_hz=${drr_hz_req}" >/dev/null 2>&1; then
+        if sysctl -w "debug.ninpia_fb_drr=${want_drr_en}" "debug.ninpia_fb_drr_idle_ms=${want_drr_ms}" \
+                     "debug.ninpia_fb_drr_idle_hz=${want_drr_idle_hz}" "debug.ninpia_fb_drr_hz=${drr_hz_req}" >/dev/null 2>&1; then
             last_drr_cfg="${cur_drr_cfg}"
         fi
     fi

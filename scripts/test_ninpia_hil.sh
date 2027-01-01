@@ -61,7 +61,12 @@ echo "=== [2/7] Non-Destructive PSP Ring, DMUB TMR/Window Parity & VRAM Contract
 if [[ -x "${BIN}/ninpiactl" && -x "${BIN}/ninpiadmub" ]]; then
     psp_out="$("${BIN}/ninpiactl" psp-ring status 2>&1 || true)"
     echo "  psp-ring -> ${psp_out}"
-    chk "PSP KM ring live (kr=0x0, mc=0x80013e0000)" bash -c "grep -Fq 'kr=0x0' <<< '${psp_out}' && grep -Fq 'mc=0x80013e0000' <<< '${psp_out}'"
+    fb_mc_dec="$(ioreg -rc NinpiaKMD -d1 2>/dev/null | awk -F'= ' '/"ninpia-fb-mc-base"/{print $2; exit}' || true)"
+    exp_psp_mc="0x8002010000"
+    if [[ "${fb_mc_dec}" =~ ^[0-9]+$ ]]; then
+        exp_psp_mc="$(printf '0x%llx' $(( fb_mc_dec + 0x02010000 )))"
+    fi
+    chk "PSP KM ring live (kr=0x0, mc=${exp_psp_mc})" bash -c "grep -Fq 'kr=0x0' <<< '${psp_out}' && grep -Fq 'mc=${exp_psp_mc}' <<< '${psp_out}'"
 
     dmub_out="$("${BIN}/ninpiadmub" status 2>&1 || true)"
     dmub_l1="$(grep 'DMCUB_CNTL' <<< "${dmub_out}" | head -n 1 || true)"
