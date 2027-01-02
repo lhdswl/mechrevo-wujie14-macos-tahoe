@@ -661,6 +661,8 @@ static void darkwake_timer_cb(CFRunLoopTimerRef timer, void *info) {
 
     unsigned long w0 = 0, pm1_sts = 0, gpe0_sts = 0;
     if (cur_sleeps > prev) {
+        const int cur_lid_aborts = sysctl_get_int("debug.ninpia_s0ix_lid_reopen_aborts", gFsm.prev_lid_aborts);
+        ninpia_s0ix_fsm_observe_lid_aborts(&gFsm, cur_lid_aborts);
         char gbuf[2048];
         if (sysctl_get_str("debug.ninpia_s0ix_gpio_diag", gbuf, sizeof(gbuf)) == 0) {
             const char *pw0 = strstr(gbuf, " w0=0x");
@@ -979,16 +981,12 @@ static void power_cb(void *refCon, io_service_t service, natural_t msgType, void
                 /* Re-sleeping after a headless DarkWake while DCN is still cold/suspended:
                  * preserve gZcWas/gMmvmWas/gPmMsWas/gSavedDuty and NEVER overwrite edp_globals.txt! */
                 const int cur_sleeps = sysctl_get_int("debug.ninpia_s0ix_sleeps", gPrevSleeps);
+                const int cur_lid_aborts = sysctl_get_int("debug.ninpia_s0ix_lid_reopen_aborts", gFsm.prev_lid_aborts);
                 const unsigned long cur_lids = read_lid_state();
                 gPrevGpuWakes = sysctl_get_int("debug.ninpia_deep_idle_wakes", gPrevGpuWakes);
                 gPrevSleeps = cur_sleeps;
-                gFsm.prev_sleeps = cur_sleeps;
-                gFsm.will_sleep_ms = mono_ms();
-                gFsm.lid_reopen_ticks = 0;
-                gFsm.wrangler_awake_ticks = 0;
-                gFsm.promote_active = 0;
-                if ((cur_lids & 1ul) == 0ul)
-                    gFsm.saw_lid_closed = 1;
+                ninpia_s0ix_fsm_resleep(&gFsm, cur_sleeps, cur_lids, mono_ms());
+                ninpia_s0ix_fsm_set_lid_aborts(&gFsm, cur_lid_aborts);
                 release_promote_assertion();
                 arm_darkwake_timer();
                 log_msg_sync("willSleep(darkwake-resleep): keeping golden edp_globals & zc=%d mmvm=%d sleeps=%d wakes=%d lids=0x%02lx",
@@ -999,6 +997,7 @@ static void power_cb(void *refCon, io_service_t service, natural_t msgType, void
 
             gPrevGpuWakes = sysctl_get_int("debug.ninpia_deep_idle_wakes", 0);
             gPrevSleeps = sysctl_get_int("debug.ninpia_s0ix_sleeps", 0);
+            const int init_lid_aborts = sysctl_get_int("debug.ninpia_s0ix_lid_reopen_aborts", gFsm.prev_lid_aborts);
             gSleepEnterSleeps = gPrevSleeps;
             const unsigned long init_lids = read_lid_state();
             release_promote_assertion();
@@ -1049,7 +1048,10 @@ static void power_cb(void *refCon, io_service_t service, natural_t msgType, void
             char *const susp_argv[] = { NINPIADMUB_BIN, "edpsuspend", NULL };
             int rc = run_cmd(susp_argv);
             log_msg_sync("willSleep(s0i3): edpsuspend rc=%d, calling IOAllowPowerChange", rc);
-            ninpia_s0ix_fsm_enter_sleep(&gFsm, gPrevSleeps, read_lid_state(), mono_ms());
+            /* Preserve saw_lid_closed if lid was closed at EITHER willSleep entry or post-edpsuspend,
+             * matching kernel gLidClosedAtSleep so reopening during edpsuspend never strands DarkWake. */
+            ninpia_s0ix_fsm_enter_sleep(&gFsm, gPrevSleeps, init_lids & read_lid_state(), mono_ms());
+            ninpia_s0ix_fsm_set_lid_aborts(&gFsm, init_lid_aborts);
             __atomic_store_n(&gDidS0i3Sleep, 1, __ATOMIC_RELEASE);
             arm_darkwake_timer();
         } else {

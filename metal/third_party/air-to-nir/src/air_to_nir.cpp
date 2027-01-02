@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "air_to_nir_internal.hpp"
+#include "air_to_nir/bitcode_reader.hpp"
 #include "ninpia_metal/ninpia_icb_abi.h"
 #include "ninpia_metal/ninpia_rt_abi.h"
 
@@ -540,6 +541,20 @@ public:
             return out;
         }
 #endif
+        if (!cur_mod_) {
+            out.status = NM_AIR_ERR_INVALID_BITCODE;
+            out.error_detail = "null AirModule";
+            return out;
+        }
+        {
+            std::string verr;
+            if (!validate_air_module(*cur_mod_, verr)) {
+                out.status = NM_AIR_ERR_INVALID_BITCODE;
+                out.error_detail = "invalid AirModule: " + verr;
+                return out;
+            }
+            validated_mods_.insert(cur_mod_);
+        }
         if (!opts_.standalone_stitch_symbol.empty()) {
             return run_standalone_stitch();
         }
@@ -925,6 +940,7 @@ private:
 
     std::unordered_map<const nir_variable *, LocalDynPtrInfo> local_alloca_dyn_bases_;
     std::unordered_set<const AirModule *> initialized_mods_;
+    std::unordered_set<const AirModule *> validated_mods_;
     std::unordered_set<uint64_t> recorded_bindings_;
     bool module_has_device_writes_ = true;
     uint32_t cfg_ro_direct_dev_mask_ = 0u; // Direct Metal [[buffer(k)]] as=1 params proven CFG-unreachable from any device write
@@ -11695,6 +11711,11 @@ private:
         }
         if (starts_with(op, "air.simdgroup_matrix_8x8_load.") && args.size() >= 4 &&
             args[0].is_ptr && a2() && args[3].ssa) {
+            if (inst.type_id >= cur_mod_->types.size() ||
+                cur_mod_->types[inst.type_id].elem_type >= cur_mod_->types.size() ||
+                a2()->num_components < 2u || args[3].ssa->num_components < 2u) {
+                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "malformed air.simdgroup_matrix_8x8_load operands");
+            }
             func_uses_sgm_ = true;
             meta_.uses_subgroups = true;
             meta_.uses_simdgroup_matrix = true;
@@ -11790,6 +11811,12 @@ private:
         }
         if (starts_with(op, "air.simdgroup_matrix_8x8_store.") && args.size() >= 5 &&
             a0() && args[1].is_ptr && args[3].ssa && args[4].ssa) {
+            if (args[0].type_id >= cur_mod_->types.size() ||
+                cur_mod_->types[args[0].type_id].elem_type >= cur_mod_->types.size() ||
+                a0()->num_components < 2u || args[3].ssa->num_components < 2u ||
+                args[4].ssa->num_components < 2u) {
+                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "malformed air.simdgroup_matrix_8x8_store operands");
+            }
             func_uses_sgm_ = true;
             meta_.uses_subgroups = true;
             meta_.uses_simdgroup_matrix = true;
@@ -11835,6 +11862,14 @@ private:
         }
         if (starts_with(op, "air.simdgroup_matrix_8x8_multiply_accumulate.") && args.size() >= 3 &&
             a0() && a1() && a2()) {
+            if (inst.type_id >= cur_mod_->types.size() ||
+                cur_mod_->types[inst.type_id].elem_type >= cur_mod_->types.size() ||
+                a0()->num_components != 2u || a1()->num_components != 2u || a2()->num_components != 2u ||
+                (a0()->bit_size != 16u && a0()->bit_size != 32u) ||
+                (a1()->bit_size != 16u && a1()->bit_size != 32u) ||
+                (a2()->bit_size != 16u && a2()->bit_size != 32u)) {
+                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "malformed air.simdgroup_matrix_8x8_multiply_accumulate operands");
+            }
             func_uses_sgm_ = true;
             meta_.uses_subgroups = true;
             meta_.uses_simdgroup_matrix = true;
@@ -13512,6 +13547,14 @@ private:
                             const std::unordered_map<uint32_t, FuncConstBinding> *callee_fcs) {
         if (inline_depth_ >= 16) {
             return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "max helper inline depth exceeded: " + target_fn.name);
+        }
+        if (validated_mods_.find(&target_mod) == validated_mods_.end()) {
+            std::string verr;
+            if (!validate_air_module(target_mod, verr)) {
+                return fail(NM_AIR_ERR_INVALID_BITCODE,
+                            "invalid linked AirModule for '" + target_fn.name + "': " + verr);
+            }
+            validated_mods_.insert(&target_mod);
         }
         const AirModule *saved_mod = cur_mod_;
         const AirFunction *saved_fn = cur_fn_;
@@ -17304,11 +17347,17 @@ private:
 
         // Unified block prefix emitter (loads PHIs/spills, lowers all non-terminator instructions,
         // spills cross-BB defs, and returns the block's terminator instruction if present).
+        size_t cfg_emitted_blocks = 0u;
+        const size_t max_cfg_emitted_blocks = std::max<size_t>(nbb * 32u, 4096u);
+        uint32_t cfg_region_depth = 0u;
         auto emit_block_prefix = [&](uint32_t bi,
                                      bool dag_mode,
                                      bool irr_loop_mode,
                                      std::unordered_map<uint32_t, AirVal> &bb_vals,
                                      const AirInst *&out_term) -> bool {
+            if (++cfg_emitted_blocks > max_cfg_emitted_blocks) {
+                return fail(NM_AIR_ERR_NIR_LOWERING_FAILED, "CFG block emission budget exceeded");
+            }
             bb_vals = vals;
             out_term = nullptr;
             if (dag_mode) {
@@ -17932,15 +17981,39 @@ private:
                 return true;
             };
 
+            uint32_t emit_range_depth = 0u;
+            std::vector<uint8_t> sn_active(nsn, 0u);
             emit_range =
                 [&](uint32_t u, uint32_t stop, bool store_pc_on_stop) -> bool {
+                if (emit_range_depth >= 64u) {
+                    return fail(NM_AIR_ERR_NIR_LOWERING_FAILED, "structured DAG recursion depth exceeded");
+                }
+                struct RangeDepthGuard {
+                    uint32_t &d;
+                    explicit RangeDepthGuard(uint32_t &r) : d(r) { ++d; }
+                    ~RangeDepthGuard() { --d; }
+                } rdguard(emit_range_depth);
                 auto mark_stop_pc = [&]() {
                     if (store_pc_on_stop && stop != EXIT && stop < nsn) {
                         nir_store_var(&b_, pc_var,
                                       nir_imm_int(&b_, static_cast<int>(snodes[stop].entry)), 1);
                     }
                 };
+                std::vector<uint32_t> frame_active;
+                struct FrameActiveGuard {
+                    std::vector<uint8_t> &active;
+                    std::vector<uint32_t> &list;
+                    ~FrameActiveGuard() {
+                        for (uint32_t idx : list) active[idx] = 0u;
+                    }
+                } faguard{sn_active, frame_active};
+                size_t range_steps = 0u;
                 while (u != stop && u != EXIT) {
+                    if (++range_steps > static_cast<size_t>(nsn) + 8u || u >= nsn || sn_active[u]) {
+                        return fail(NM_AIR_ERR_NIR_LOWERING_FAILED, "structured DAG walk cycle detected");
+                    }
+                    sn_active[u] = 1u;
+                    frame_active.push_back(u);
                     const DagSuperNode &sn = snodes[u];
                     live_bb[sn.entry] = 1;
                     if (sn.is_loop) {
@@ -18661,6 +18734,14 @@ private:
                 [&](const std::unordered_set<uint32_t> &region_set,
                     uint32_t loop_hdr,
                     uint32_t region_entry) -> bool {
+                if (cfg_region_depth >= 64u) {
+                    return fail(NM_AIR_ERR_NIR_LOWERING_FAILED, "CFG region nesting depth exceeded");
+                }
+                struct RegionDepthGuard {
+                    uint32_t &d;
+                    explicit RegionDepthGuard(uint32_t &r) : d(r) { ++d; }
+                    ~RegionDepthGuard() { --d; }
+                } rguard(cfg_region_depth);
                 // 1. Identify child natural loops strictly inside region_set and check laminar nesting.
                 bool irreducible = false;
                 std::vector<uint32_t> child_hdrs;
@@ -18737,7 +18818,13 @@ private:
                             if (!region_set.count(v)) continue;
                             if (loop_hdr != UINT32_MAX && v == loop_hdr) continue; // backedge of enclosing loop
                             const uint32_t sv = bb_to_sn[v];
-                            if (su == sv) continue;
+                            if (su == sv) {
+                                if (!snodes[su].is_loop) {
+                                    irreducible = true;
+                                    break;
+                                }
+                                continue;
+                            }
                             if (snodes[sv].is_loop && v != snodes[sv].entry) {
                                 irreducible = true;
                                 break;
@@ -19088,6 +19175,12 @@ private:
 
   public:
     void resolve_entry_args_only(AirEntryPointMeta &out_entry) {
+        if (!cur_mod_) return;
+        {
+            std::string verr;
+            if (!validate_air_module(*cur_mod_, verr)) return;
+            validated_mods_.insert(cur_mod_);
+        }
 #ifdef NINPIA_AIR_TARGET_AMD_ACO
         b_ = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, nir_opts_, "fc_meta_eval");
 #else

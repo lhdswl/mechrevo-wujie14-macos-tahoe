@@ -132,9 +132,43 @@ for kname in ["NinpiaS0ix", "NinpiaDisplay", "NinpiaKMD"]:
         sys.exit(1)
 PY
 
-echo "=== [6/6] Clean-Room, Cross-Contract & VRAM Overlap Audit ==="
+echo "=== [6/6] Clean-Room, Cross-Contract, JSON Flight-Recorder Schema & VRAM Overlap Audit ==="
 python3 "${ROOT}/scripts/audit_contracts.py"
 python3 "${ROOT}/scripts/audit_cleanroom.py"
+bash "${ROOT}/scripts/ninpia_diag.sh" --help >/dev/null
+bash "${ROOT}/scripts/test_ninpia_hil.sh" --help >/dev/null
+python3 - "${ROOT}" <<'PY'
+import json, os, re, shutil, subprocess, sys, tempfile
+from pathlib import Path
+root = Path(sys.argv[1])
+diag_sh = str(root / "scripts/ninpia_diag.sh")
+raw = subprocess.check_output(["bash", diag_sh, "--json", "--no-pmset-log"], text=True)
+snap = json.loads(raw)
+req_keys = {
+    "schema_version", "tool", "captured_at_utc", "captured_epoch_ms",
+    "host", "kexts", "bundles", "binaries", "ctl", "s0ix", "gpu",
+    "display", "daemons", "sleep_wake_log", "anomalies",
+}
+missing = sorted(req_keys - set(snap.keys()))
+assert not missing, f"ninpia_diag --json missing keys: {missing}"
+assert snap["schema_version"] == 1 and snap["tool"] == "ninpia_diag"
+assert isinstance(snap["anomalies"]["clean"], bool)
+assert isinstance(snap["anomalies"]["health_alerts"], list)
+bad_paths = [m.group(0) for m in re.finditer(r"/Users/([A-Za-z0-9._-]+)(?:[/\s\"':)]|$)", raw)
+             if m.group(1) not in {"Shared", "test", "username"}]
+assert not bad_paths, f"ninpia_diag --json leaked personal path: {bad_paths}"
+td = tempfile.mkdtemp(prefix="ninpia_diag_gate_")
+try:
+    out_p = os.path.join(td, "sub", "snap.json")
+    subprocess.check_call(["bash", diag_sh, "--json", "--compact", "--no-pmset-log", "--out", out_p])
+    c_raw = Path(out_p).read_text(encoding="utf-8")
+    assert len(c_raw.splitlines()) == 1, "expected single-line --compact JSON"
+    assert json.loads(c_raw)["schema_version"] == 1
+    assert subprocess.run(["bash", diag_sh, "--out", td], capture_output=True).returncode == 2
+finally:
+    shutil.rmtree(td)
+print(f"  [JSON-DIAG] schema_version={snap['schema_version']} keys={len(snap)} alerts={len(snap['anomalies']['health_alerts'])} compact+out+pii=OK PASS")
+PY
 bash "${ROOT}/scripts/install_ninpia.sh" --preflight
 
 echo ""

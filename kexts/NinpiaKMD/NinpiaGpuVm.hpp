@@ -89,27 +89,27 @@ public:
     void     resetMmhubStateAfterWake();
     void     waitHwIdle(uint32_t timeoutMs) const;
 
-    /* Diagnostics */
+    /* Diagnostics (lock-free atomic loads for safe concurrent sysctl/observer reads) */
     UmaPools umaPools() const;
-    uint64_t gttUsedBytes() const { return fWiredBytes; }
-    uint64_t hostImportBytes() const { return fHostImportBytes; }
-    uint64_t ptUsedCount() const { return fPtUsed; }
+    uint64_t gttUsedBytes() const { return __atomic_load_n(&fWiredBytes, __ATOMIC_RELAXED); }
+    uint64_t hostImportBytes() const { return __atomic_load_n(&fHostImportBytes, __ATOMIC_RELAXED); }
+    uint64_t ptUsedCount() const { return __atomic_load_n(&fPtUsed, __ATOMIC_RELAXED); }
     uint64_t ptCapCount() const { return fPtCap; }
-    uint64_t ptSweptCount() const { return fPtSwept; }
-    uint32_t tlbFlushes() const { return fTlbFlushes; }
-    uint32_t tlbDeferred() const { return fTlbDeferred; }
-    uint32_t tlbCoalesced() const { return fTlbCoalesced; }
-    uint64_t fragPagesStamped() const { return fFragPages; }
-    uint64_t contigOk() const { return fContigOk; }
-    uint64_t contigFallback() const { return fContigFb; }
-    uint64_t ptReclaimed() const { return fPtReclaimed; }
-    uint64_t ptCacheHits() const { return fPtCacheHits; }
+    uint64_t ptSweptCount() const { return __atomic_load_n(&fPtSwept, __ATOMIC_RELAXED); }
+    uint32_t tlbFlushes() const { return __atomic_load_n(&fTlbFlushes, __ATOMIC_RELAXED); }
+    uint32_t tlbDeferred() const { return __atomic_load_n(&fTlbDeferred, __ATOMIC_RELAXED); }
+    uint32_t tlbCoalesced() const { return __atomic_load_n(&fTlbCoalesced, __ATOMIC_RELAXED); }
+    uint64_t fragPagesStamped() const { return __atomic_load_n(&fFragPages, __ATOMIC_RELAXED); }
+    uint64_t contigOk() const { return __atomic_load_n(&fContigOk, __ATOMIC_RELAXED); }
+    uint64_t contigFallback() const { return __atomic_load_n(&fContigFb, __ATOMIC_RELAXED); }
+    uint64_t ptReclaimed() const { return __atomic_load_n(&fPtReclaimed, __ATOMIC_RELAXED); }
+    uint64_t ptCacheHits() const { return __atomic_load_n(&fPtCacheHits, __ATOMIC_RELAXED); }
     uint64_t boNoMem() const { return __atomic_load_n(&fBoNoMem, __ATOMIC_RELAXED); }
     uint64_t boNoRes() const { return __atomic_load_n(&fBoNoRes, __ATOMIC_RELAXED); }
     uint64_t wiredCapHits() const { return __atomic_load_n(&fWiredCapHits, __ATOMIC_RELAXED); }
     uint64_t vmBatchCalls() const { return __atomic_load_n(&fVmBatchCalls, __ATOMIC_RELAXED); }
     uint64_t vmBatchOps() const { return __atomic_load_n(&fVmBatchOps, __ATOMIC_RELAXED); }
-    bool     mmhubEnabled() const { return fMmhubOn; }
+    bool     mmhubEnabled() const { return __atomic_load_n(&fMmhubOn, __ATOMIC_ACQUIRE); }
 
     /* Runtime tunables */
     int  tlbDeferEnabled{1};
@@ -163,16 +163,21 @@ private:
         uint32_t boundMmVmid{0};
         uint32_t rootPtIdx{0};
         uint32_t nextBoCursor{1};
+        uint64_t clientEpoch{0};
         uint64_t vmGen{1};
         bool     tlbDirty{false};
         bool     mmTlbDirty{false};
         bool     mmhubBound{false};
+        uint32_t gfxTlbInFlight{0};
+        uint32_t mmTlbInFlight{0};
         uint64_t lastGfxSeq{0};
         uint64_t lastCompSeq{0};
         uint64_t lastVcnSeq{0};
         BoEntry *bos{nullptr};
         PtRetireList pendingRetire{};
     };
+
+    void endTlbFlushInFlight(uint32_t clientId, uint64_t clientEpoch, bool didGfx, bool didMm);
 
     void ptHashInsertLocked(uint64_t pa, uint16_t idx);
     void ptHashRemoveLocked(uint64_t pa, uint16_t idx);
@@ -214,10 +219,11 @@ private:
     uint32_t   fMmVmidOwner[kMmNumVmids]{};
     uint32_t   fNextMmVmidRr{0};
     uint64_t   fNextVmGen{1};
+    uint64_t   fNextClientEpoch{1};
 
     IOBufferMemoryDescriptor *fFaultPage{nullptr};
     uint64_t fFaultPagePhys{0};
-    bool     fMmhubOn{false};
+    volatile bool fMmhubOn{false};
     bool     fMmSavedValid{false};
     uint32_t fMmSaved[10]{};
 

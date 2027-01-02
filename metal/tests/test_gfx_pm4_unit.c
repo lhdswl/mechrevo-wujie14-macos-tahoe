@@ -2902,8 +2902,39 @@ static void test_m15a_custom_border_color(void)
 
     pm4_init(&cb, buf, 32u);
     CHECK(pm4_emit_gfx11_border_color_base(&cb, 0x1080ULL) == -EINVAL);
+    CHECK(cb.err == EINVAL && cb.len_dw == 0u);
+    /* Sticky error must not be clobbered or cleared by subsequent valid/invalid calls */
+    CHECK(pm4_emit_gfx11_border_color_base(&cb, 0u) == -EINVAL);
+    CHECK(cb.err == EINVAL && cb.len_dw == 0u);
+
+    /* Non-canonical 48-bit VA must fail and set sticky EINVAL */
+    pm4_init(&cb, buf, 32u);
+    CHECK(pm4_emit_gfx11_border_color_base(&cb, 0x00007FFFFFFFFFFCULL) == -EINVAL);
+    CHECK(cb.err == EINVAL && cb.len_dw == 0u);
+
+    /* Pre-existing sticky ENOBUFS must be preserved over EINVAL */
+    pm4_init(&cb, buf, 2u);
+    CHECK(pm4_emit_gfx11_border_color_base(&cb, 0u) == -ENOBUFS);
+    CHECK(cb.err == ENOBUFS);
+    CHECK(pm4_emit_gfx11_border_color_base(&cb, 0x1080ULL) == -ENOBUFS);
+    CHECK(cb.err == ENOBUFS);
+
     pm4_init(&cb, buf, 32u);
     CHECK(pm4_emit_compute_border_color_base(&cb, 0x1080ULL) == -EINVAL);
+    CHECK(cb.err == EINVAL && cb.len_dw == 0u);
+    CHECK(pm4_emit_compute_border_color_base(&cb, 0u) == -EINVAL);
+    CHECK(cb.err == EINVAL && cb.len_dw == 0u);
+
+    pm4_init(&cb, buf, 32u);
+    CHECK(pm4_emit_compute_border_color_base(&cb, 0x00007FFFFFFFFFFCULL) == -EINVAL);
+    CHECK(cb.err == EINVAL && cb.len_dw == 0u);
+
+    pm4_init(&cb, buf, 2u);
+    CHECK(pm4_emit_compute_border_color_base(&cb, 0u) == -ENOBUFS);
+    CHECK(cb.err == ENOBUFS);
+    CHECK(pm4_emit_compute_border_color_base(&cb, 0x1080ULL) == -ENOBUFS);
+    CHECK(cb.err == ENOBUFS);
+
     pm4_init(&cb, buf, 32u);
     CHECK(pm4_emit_compute_border_color_base(&cb, 0u) == 0 && cb.len_dw == 4u);
 }

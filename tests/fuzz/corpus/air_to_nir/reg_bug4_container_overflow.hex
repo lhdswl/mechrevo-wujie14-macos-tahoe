@@ -1,0 +1,5 @@
+# Bug 4 regression: ASan container-overflow on unvalidated operands/type IDs in air_to_nir.cpp
+# size=72 bytes
+4149524d0202063a3f44494e53585d626707454a4f54595e63686d720850555a
+5f64696e73787d095b60656a6f74797e83880a666b70757a7f84898e930b7176
+7b80858a8f94999e

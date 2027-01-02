@@ -138,9 +138,9 @@ static int vmIntSysctl SYSCTL_HANDLER_ARGS {
     else if (arg2 == 4) ptr = &k->vm()->boContigMaxKb;
     else if (arg2 == 5) ptr = &k->vm()->umaBudgetMb;
     else return EINVAL;
-    int v = *ptr;
+    int v = __atomic_load_n(ptr, __ATOMIC_RELAXED);
     int err = sysctl_handle_int(oidp, &v, 0, req);
-    if (!err && req->newptr) *ptr = v;
+    if (!err && req->newptr) __atomic_store_n(ptr, v, __ATOMIC_RELAXED);
     return err;
 }
 
@@ -239,8 +239,10 @@ static int vmDiagSysctl SYSCTL_HANDLER_ARGS {
                  static_cast<unsigned long long>(pools.gttCap >> 20),
                  static_cast<unsigned long long>(pools.gttMaxBo >> 20),
                  static_cast<unsigned long long>(v->wiredCapHits()),
-                 v->vmFragEnabled, static_cast<unsigned long long>(v->fragPagesStamped()),
-                 v->boContigEnabled, static_cast<unsigned long long>(v->contigOk()),
+                 __atomic_load_n(&v->vmFragEnabled, __ATOMIC_RELAXED),
+                 static_cast<unsigned long long>(v->fragPagesStamped()),
+                 __atomic_load_n(&v->boContigEnabled, __ATOMIC_RELAXED),
+                 static_cast<unsigned long long>(v->contigOk()),
                  static_cast<unsigned long long>(v->contigFallback()),
                  v->tlbFlushes(), v->tlbDeferred(), v->tlbCoalesced(),
                  static_cast<unsigned long long>(v->vmBatchCalls()),

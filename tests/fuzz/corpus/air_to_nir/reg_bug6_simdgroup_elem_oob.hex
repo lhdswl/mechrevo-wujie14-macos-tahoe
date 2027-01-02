@@ -1,0 +1,5 @@
+# Bug 6 regression: ASan heap-buffer-overflow on simdgroup_matrix_8x8 elem_type OOB
+# size=67 bytes
+4149524d03e800cd0000f7000000100020600000c4c9ced3b5ba000000000000
+0000c9ced3d8dde2e7c8cc11ff7fb5ba0000000000000000996d000000f70000
+00009e

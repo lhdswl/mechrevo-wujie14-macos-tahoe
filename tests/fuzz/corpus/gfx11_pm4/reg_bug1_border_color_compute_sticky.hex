@@ -1,0 +1,3 @@
+# Bug 1b regression: pm4_emit_compute_border_color_base unaligned VA & sticky error
+# size=11 bytes
+2014060400000000140001

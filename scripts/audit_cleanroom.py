@@ -100,43 +100,44 @@ def scan_binaries() -> list[str]:
     forbidden_dylibs = re.compile(r"libvulkan|libLLVM|libnvmtl_translate|radv|mesa", re.IGNORECASE)
     forbidden_syms = re.compile(r"\b(NMXAccel|NVRM_|NVMTLDriver|NVMTLDevice|PhxBringup|PhxAccel|PhxCPPC|PhxAMDFB|PhxMTL\w*|phx_vcn_\w+|phx_bo_\w+|phx_aco_\w+)\b")
     checked = 0
-    for p in build_dir.rglob("*"):
-        if not p.is_file():
-            continue
-        rel = p.relative_to(ROOT)
-        # Skip temporary host unit-test harnesses, object caches, and DWARF dSYM bundles
-        if any(part.endswith(".dSYM") or part in {"test-bins", "obj"} for part in rel.parts):
-            continue
-        if p.suffix in {".plist", ".txt", ".json", ".o", ".d", ".sh", ".icns", ".png"}:
-            continue
-        try:
-            ft = subprocess.check_output(["file", str(p)], text=True, stderr=subprocess.DEVNULL)
-        except Exception:
-            continue
-        if "Mach-O 64-bit" not in ft or "dSYM companion file" in ft:
-            continue
-        checked += 1
-        if "x86_64" not in ft:
-            violations.append(f"BINARY {rel}: not x86_64 ({ft.strip()})")
-        # Verify exported symbols have zero legacy class/ABI names
-        try:
-            syms = subprocess.check_output(["nm", "-gU", str(p)], text=True, stderr=subprocess.DEVNULL)
-            for ln in syms.splitlines():
-                m = forbidden_syms.search(ln)
-                if m:
-                    violations.append(f"BINARY {rel}: forbidden exported symbol {ln.strip()[:120]}")
-                    break
-        except Exception:
-            pass
-        # Check dylib linkage and deployment target for userspace binaries
-        if "kext bundle" not in ft:
-            ot = subprocess.check_output(["otool", "-L", str(p)], text=True, stderr=subprocess.DEVNULL)
-            for ln in ot.splitlines()[1:]:
-                if forbidden_dylibs.search(ln):
-                    violations.append(f"BINARY {rel}: forbidden dylib {ln.strip()}")
-            bv = subprocess.check_output(["otool", "-l", str(p)], text=True, stderr=subprocess.DEVNULL)
-            if "minos 15.0" not in bv:
-                violations.append(f"BINARY {rel}: missing LC_BUILD_VERSION minos 15.0")
+    for dirpath, dirnames, filenames in os.walk(build_dir):
+        # Skip temporary host unit-test harnesses, fuzz corpus/targets, object caches, and DWARF dSYM bundles
+        dirnames[:] = [d for d in dirnames if not d.endswith(".dSYM") and d not in {"test-bins", "obj", "fuzz"}]
+        for fn in filenames:
+            p = Path(dirpath) / fn
+            if not p.is_file():
+                continue
+            rel = p.relative_to(ROOT)
+            if p.suffix in {".plist", ".txt", ".json", ".o", ".d", ".sh", ".icns", ".png"}:
+                continue
+            try:
+                ft = subprocess.check_output(["file", str(p)], text=True, stderr=subprocess.DEVNULL)
+            except Exception:
+                continue
+            if "Mach-O 64-bit" not in ft or "dSYM companion file" in ft:
+                continue
+            checked += 1
+            if "x86_64" not in ft:
+                violations.append(f"BINARY {rel}: not x86_64 ({ft.strip()})")
+            # Verify exported symbols have zero legacy class/ABI names
+            try:
+                syms = subprocess.check_output(["nm", "-gU", str(p)], text=True, stderr=subprocess.DEVNULL)
+                for ln in syms.splitlines():
+                    m = forbidden_syms.search(ln)
+                    if m:
+                        violations.append(f"BINARY {rel}: forbidden exported symbol {ln.strip()[:120]}")
+                        break
+            except Exception:
+                pass
+            # Check dylib linkage and deployment target for userspace binaries
+            if "kext bundle" not in ft:
+                ot = subprocess.check_output(["otool", "-L", str(p)], text=True, stderr=subprocess.DEVNULL)
+                for ln in ot.splitlines()[1:]:
+                    if forbidden_dylibs.search(ln):
+                        violations.append(f"BINARY {rel}: forbidden dylib {ln.strip()}")
+                bv = subprocess.check_output(["otool", "-l", str(p)], text=True, stderr=subprocess.DEVNULL)
+                if "minos 15.0" not in bv:
+                    violations.append(f"BINARY {rel}: missing LC_BUILD_VERSION minos 15.0")
     if checked < 10:
         violations.append(f"BINARY: expected >= 10 deliverable Mach-O binaries in build/, found {checked}")
     return violations

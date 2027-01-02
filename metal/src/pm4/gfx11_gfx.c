@@ -3286,8 +3286,12 @@ int gfx11_make_sampler_srd(uint32_t srd[4], const gfx11_sampler_desc_t *desc)
 
 int pm4_emit_gfx11_border_color_base(pm4_cmdbuf_t *cb, uint64_t border_color_va)
 {
-    if ((border_color_va & 0xFFull) != 0ull) {
-        return -EINVAL;
+    int rc = gfx_check_cb(cb);
+    if (rc != 0) {
+        return rc;
+    }
+    if (border_color_va != 0ull && !gfx_va_aligned_256(border_color_va)) {
+        return gfx_fail(cb, EINVAL);
     }
     const uint64_t cva = (border_color_va != 0ull) ? gfx11_canonical_va(border_color_va) : 0ull;
     const uint32_t regs[2] = {
@@ -3299,8 +3303,12 @@ int pm4_emit_gfx11_border_color_base(pm4_cmdbuf_t *cb, uint64_t border_color_va)
 
 int pm4_emit_compute_border_color_base(pm4_cmdbuf_t *cb, uint64_t border_color_va)
 {
-    if ((border_color_va & 0xFFull) != 0ull) {
-        return -EINVAL;
+    int rc = gfx_check_cb(cb);
+    if (rc != 0) {
+        return rc;
+    }
+    if (border_color_va != 0ull && !gfx_va_aligned_256(border_color_va)) {
+        return gfx_fail(cb, EINVAL);
     }
     const uint64_t cva = (border_color_va != 0ull) ? gfx11_canonical_va(border_color_va) : 0ull;
     const uint32_t regs[2] = {

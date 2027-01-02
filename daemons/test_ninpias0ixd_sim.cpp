@@ -188,6 +188,32 @@ int main() {
         assert(ninpia_s0ix_fsm_on_powered_on(&f) == 1);
     }
 
-    std::printf("PASS: test_ninpias0ixd_sim (13/13 S0i3, darkwakelinger abort, sleep-commit lid-reopen abort, lid-bounce, Wrangler-wake & DarkWake-stay scenarios)\n");
+    /* S14: Kernel-daemon lid-reopen abort sync (BFS P0-8): sleep starts with lid open (saw_lid_closed=0),
+     * user briefly closes lid between daemon ticks so kernel latches gLidClosedAtSleep=1, then reopens
+     * during sleep-commit -> kernel increments lid_reopen_aborts (0->1) & sleeps (0->1) with w0=pm1=gpe0=0.
+     * Observing lid_reopen_aborts sets saw_lid_closed=1 and promotes DarkWake immediately if lid is open,
+     * while still staying dark if lid closed again! */
+    {
+        NinpiaS0ixFsm f;
+        ninpia_s0ix_fsm_init(&f);
+        ninpia_s0ix_fsm_enter_sleep(&f, 0, 0x81ul, 1000ull);
+        ninpia_s0ix_fsm_set_lid_aborts(&f, 3);
+        assert(f.saw_lid_closed == 0);
+        assert(ninpia_s0ix_fsm_observe_lid_aborts(&f, 3) == 0 && f.saw_lid_closed == 0);
+        assert(ninpia_s0ix_fsm_observe_lid_aborts(&f, 4) == 1 && f.saw_lid_closed == 1);
+        assert(ninpia_s0ix_fsm_on_poll_tick(&f, 1, 0x81ul, 0, 0, 0, 0ul, 0ul, 0ul, 12000ull)
+               == NINPIA_S0IX_ACT_PROMOTE_DARKWAKE);
+        assert(ninpia_s0ix_fsm_on_powered_on(&f) == 1);
+
+        /* Re-test with lid slammed shut again before poll tick -> MUST stay dark! */
+        ninpia_s0ix_fsm_enter_sleep(&f, 1, 0x81ul, 20000ull);
+        ninpia_s0ix_fsm_set_lid_aborts(&f, 4);
+        assert(ninpia_s0ix_fsm_observe_lid_aborts(&f, 5) == 1 && f.saw_lid_closed == 1);
+        assert(ninpia_s0ix_fsm_on_poll_tick(&f, 2, 0x80ul, 0, 0, 0, 0ul, 0ul, 0ul, 25000ull)
+               == NINPIA_S0IX_ACT_STAY_DARKWAKE);
+        assert(f.promote_active == 0);
+    }
+
+    std::printf("PASS: test_ninpias0ixd_sim (14/14 S0i3, darkwakelinger abort, sleep-commit lid-reopen abort & sync, lid-bounce, Wrangler-wake & DarkWake-stay scenarios)\n");
     return 0;
 }

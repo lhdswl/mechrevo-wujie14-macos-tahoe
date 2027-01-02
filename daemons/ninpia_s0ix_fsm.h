@@ -26,6 +26,7 @@ typedef enum {
 typedef struct {
     int      in_s0i3_sleep;
     int      prev_sleeps;
+    int      prev_lid_aborts;
     int      saw_lid_closed;
     uint64_t will_sleep_ms;
     int      lid_reopen_ticks;
@@ -37,6 +38,7 @@ static inline void ninpia_s0ix_fsm_init(NinpiaS0ixFsm *f) {
     if (!f) return;
     f->in_s0i3_sleep = 0;
     f->prev_sleeps = 0;
+    f->prev_lid_aborts = 0;
     f->saw_lid_closed = 0;
     f->will_sleep_ms = 0ull;
     f->lid_reopen_ticks = 0;
@@ -54,6 +56,44 @@ static inline void ninpia_s0ix_fsm_enter_sleep(NinpiaS0ixFsm *f, int prev_sleeps
     f->lid_reopen_ticks = 0;
     f->wrangler_awake_ticks = 0;
     f->promote_active = 0;
+}
+
+static inline void ninpia_s0ix_fsm_resleep(NinpiaS0ixFsm *f, int cur_sleeps,
+                                           unsigned long cur_lids, uint64_t now_ms) {
+    if (!f) return;
+    f->in_s0i3_sleep = 1;
+    f->prev_sleeps = cur_sleeps;
+    f->will_sleep_ms = now_ms;
+    f->lid_reopen_ticks = 0;
+    f->wrangler_awake_ticks = 0;
+    f->promote_active = 0;
+    if ((cur_lids & 1ul) == 0ul)
+        f->saw_lid_closed = 1;
+}
+
+static inline void ninpia_s0ix_fsm_set_lid_aborts(NinpiaS0ixFsm *f, int lid_aborts) {
+    if (!f) return;
+    f->prev_lid_aborts = lid_aborts;
+}
+
+/*
+ * Kernel-daemon lid-abort synchronization (BFS P0-8):
+ * If sleep began with lid open, then the user briefly closed the lid between 500 ms daemon ticks
+ * right as NinpiaS0ix::setPowerState(0) latched gLidClosedAtSleep=1 and reopened it before halt,
+ * NinpiaS0ix aborts halt (incrementing debug.ninpia_s0ix_lid_reopen_aborts with w0=pm1=gpe0=0)
+ * while daemon saw_lid_closed is still 0. Observing cur_lid_aborts > prev_lid_aborts promotes
+ * saw_lid_closed=1 so Branch A wakes the display immediately if the lid is open (still staying
+ * dark if the lid was closed again).
+ */
+static inline int ninpia_s0ix_fsm_observe_lid_aborts(NinpiaS0ixFsm *f, int cur_lid_aborts) {
+    if (!f || !f->in_s0i3_sleep)
+        return 0;
+    if (cur_lid_aborts > f->prev_lid_aborts) {
+        f->prev_lid_aborts = cur_lid_aborts;
+        f->saw_lid_closed = 1;
+        return 1;
+    }
+    return 0;
 }
 
 static inline void ninpia_s0ix_fsm_reset_sleep(NinpiaS0ixFsm *f) {

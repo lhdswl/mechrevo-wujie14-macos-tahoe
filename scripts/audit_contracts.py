@@ -396,8 +396,10 @@ def check_safety_and_invariants() -> None:
         err("HW-VBL DISPLAY GUARD: NinpiaFramebuffer.cpp must gate HW VBL via shouldArmHwVbl/isHwVblStalled/disarmHwVblLocked")
     gpuvm_txt = (ROOT / "kexts/NinpiaKMD/NinpiaGpuVm.cpp").read_text()
     if ("computePtPoolConfig(" not in gpuvm_txt or "sweepEmptyPtsLocked(" not in gpuvm_txt or
-            "decideDualHubSubmitTlbAction(" not in gpuvm_txt or "canDeferBoRetire(" not in gpuvm_txt):
-        err("GPUVM-PT-POOL GUARD: NinpiaGpuVm.cpp must use computePtPoolConfig, sweepEmptyPtsLocked, decideDualHubSubmitTlbAction, and canDeferBoRetire")
+            "decideDualHubSubmitTlbAction(" not in gpuvm_txt or "canDeferBoRetire(" not in gpuvm_txt or
+            "gfxTlbInFlight" not in gpuvm_txt or "mmTlbInFlight" not in gpuvm_txt or
+            "origEpoch" not in gpuvm_txt or "mmVmidToFlush" not in gpuvm_txt):
+        err("GPUVM-PT-POOL GUARD: NinpiaGpuVm.cpp must enforce PT pool, sweeper, dual-hub TLB, gfxTlbInFlight/mmTlbInFlight, clientEpoch ABA guards, and wake-rebind MMHUB flush")
     uc_txt = (ROOT / "kexts/NinpiaKMD/NinpiaUserClient.cpp").read_text()
     if "task_reference(" not in uc_txt or "task_deallocate(" not in uc_txt:
         err("KMD-TASK-REF GUARD: NinpiaUserClient.cpp::initForProxy() must balance task_reference()/task_deallocate() for fTask")
@@ -449,6 +451,10 @@ def check_safety_and_invariants() -> None:
     s0ix_fsm_txt = (ROOT / "daemons/ninpia_s0ix_fsm.h").read_text()
     if "const int lid_opened = f->saw_lid_closed && ((lids & 1ul) != 0ul);" not in s0ix_fsm_txt:
         err("S0IX-FSM-LID GUARD: daemons/ninpia_s0ix_fsm.h must promote DarkWake -> FullWake when saw_lid_closed && lid is now open")
+    if "init_lids & read_lid_state()" not in s0ixd:
+        err("S0IX-EDPSUSPEND-LID GUARD: daemons/ninpias0ixd.c must pass (init_lids & read_lid_state()) to ninpia_s0ix_fsm_enter_sleep so reopening lid during edpsuspend preserves saw_lid_closed")
+    if "debug.ninpia_s0ix_lid_reopen_aborts" not in s0ixd or "ninpia_s0ix_fsm_observe_lid_aborts(" not in s0ixd:
+        err("S0IX-LID-ABORT-SYNC GUARD: daemons/ninpias0ixd.c must sync debug.ninpia_s0ix_lid_reopen_aborts via ninpia_s0ix_fsm_observe_lid_aborts() so sub-500ms lid close/reopen aborts always promote DarkWake")
     if "lowpowermode" not in ppcd or "auto-boost" not in ppcd:
         err("LPM/BOOST GUARD: daemons/ninpiappcd.sh must support ctl/lpm and ctl/auto-boost (VCN/heavy-GPU battery boost)")
     dmub_src = (ROOT / "tools/ninpiadmub.c").read_text()
@@ -475,6 +481,68 @@ def check_safety_and_invariants() -> None:
         err("ISSUE-15 SHUTDOWN-BL GUARD: NinpiaFramebuffer.cpp must latch fShuttingDown and guard backlight restore via shouldRestoreBacklightAfterDark()")
     if "gShallowZcWas" not in s0ixd:
         err("ISSUE-8 SHALLOW GUARD: daemons/ninpias0ixd.c must drain debug.ninpia_fb_zerocopy before shallow sleep and re-arm cleanly after wake")
+
+    # Frontier Harness Session 2 Metal Parser / AIR-to-NIR / PM4 Safety Contracts:
+    bc_txt = (ROOT / "metal/third_party/air-to-nir/src/bitcode_reader.cpp").read_text()
+    if "validate_air_module(" not in bc_txt or "kMaxRecordVals" not in bc_txt or "kMaxBlockDepth" not in bc_txt:
+        err("METAL-FUZZ-BITCODE GUARD: bitcode_reader.cpp must bound bitstream record/block caps (kMaxRecordVals/kMaxBlockDepth) and enforce validate_air_module()")
+    a2n_txt = (ROOT / "metal/third_party/air-to-nir/src/air_to_nir.cpp").read_text()
+    if ("validate_air_module(" not in a2n_txt or "validated_mods_" not in a2n_txt or
+            "emit_range_depth" not in a2n_txt or "sn_active" not in a2n_txt or
+            "cfg_region_depth" not in a2n_txt):
+        err("METAL-FUZZ-AIR2NIR GUARD: air_to_nir.cpp must enforce validate_air_module() (including linked modules) and bounded CFG recursion (cfg_region_depth/emit_range_depth/sn_active)")
+    gfx_pm4_txt = (ROOT / "metal/src/pm4/gfx11_gfx.c").read_text()
+    for fn_name in ("pm4_emit_gfx11_border_color_base", "pm4_emit_compute_border_color_base"):
+        m_bc = re.search(rf"int\s+{fn_name}\s*\(.*?\n\}}\n", gfx_pm4_txt, re.S)
+        if not m_bc or "gfx_check_cb(" not in m_bc.group(0) or "gfx_va_aligned_256(" not in m_bc.group(0) or "gfx_fail(cb, EINVAL)" not in m_bc.group(0):
+            err(f"METAL-FUZZ-PM4 GUARD: gfx11_gfx.c::{fn_name}() must validate sticky cb via gfx_check_cb() and 256B canonical VA via gfx_va_aligned_256()/gfx_fail(cb, EINVAL)")
+    top_mk = (ROOT / "Makefile").read_text()
+    if "fuzz-regress:" not in top_mk or "run_fuzz.sh" not in top_mk:
+        err("METAL-FUZZ-MAKE GUARD: ninpia/Makefile must expose fuzz & fuzz-regress targets backed by scripts/run_fuzz.sh")
+
+    # Frontier Harness Session 3: Metal DCC/Blit/MSAA Pixel Oracle, CGDisplayCreateImage Capture Check & JSON Flight Recorder:
+    hil_txt = (ROOT / "scripts/test_ninpia_hil.sh").read_text()
+    for tok in (
+        "--userspace-only",
+        "probe_tex_bool_ivar",
+        "run_self_test_negative",
+        "oracle_dcc_ok",
+        "oracle_blit_ok",
+        "oracle_msaa_ok",
+        "IOSurfaceLock",
+    ):
+        if tok not in hil_txt:
+            err(f"HIL-METAL-ORACLE GUARD: scripts/test_ninpia_hil.sh missing Metal DCC/Blit/MSAA oracle requirement '{tok}'")
+    for tok in (
+        'dlsym(RTLD_DEFAULT, "CGDisplayCreateImage")',
+        "run_capture_selftest",
+        "is_capture_pair_ok",
+        "capture_burst_",
+        "capture_ab_",
+        "debug.ninpia_disp_surf_gpu_on",
+        "sleep 1.15",
+        "O_NOFOLLOW",
+    ):
+        if tok not in hil_txt:
+            err(f"HIL-CAPTURE-INTEGRITY GUARD: scripts/test_ninpia_hil.sh missing CGDisplayCreateImage capture guard '{tok}'")
+    diag_txt = (ROOT / "scripts/ninpia_diag.sh").read_text()
+    for tok in (
+        "--json",
+        "--compact",
+        "--no-pmset-log",
+        "--out",
+        '"schema_version": 1',
+        "USER_PATH_RX",
+        "GPU_HANG_KILLS",
+        "GFXHUB_PAGE_FAULT",
+        "CLPC_IDLE_EPP_VIOLATION",
+        "S0IX_GPE_WAKE_DEAF",
+        "DISPLAY_MODE_GUARD_MISSING",
+    ):
+        if tok not in diag_txt:
+            err(f"DIAG-JSON-FLIGHT-RECORDER GUARD: scripts/ninpia_diag.sh missing structured flight-recorder requirement '{tok}'")
+    if "diag-json:" not in top_mk:
+        err("DIAG-MAKE GUARD: ninpia/Makefile must expose diag-json target")
     obj_dir = ROOT / "build/obj/NinpiaMTLDriver"
     mtl_bin = ROOT / "build/NinpiaMTLDriver.bundle/Contents/MacOS/NinpiaMTLDriver"
     if obj_dir.is_dir():

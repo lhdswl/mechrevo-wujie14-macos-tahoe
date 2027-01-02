@@ -14,6 +14,10 @@ namespace nm::air {
 // preserving typed pointers, half (FP16) types, constants, functions, CFG, and !air.* metadata.
 bool parse_air_bitcode(const uint8_t *data, size_t size, AirModule &out, std::string &err);
 
+// Validates structural invariants of a decoded AirModule (all type IDs, value refs,
+// basic-block targets, instruction operand counts, and acyclic non-pointer aggregate types).
+bool validate_air_module(const AirModule &mod, std::string &err);
+
 // Extracts !air.vertex / !air.fragment / !air.kernel / !air.function_constants /
 // air.static_init global->FC mappings into mod.entries / mod.func_constants.
 bool parse_air_metadata(AirModule &mod, std::string &err);

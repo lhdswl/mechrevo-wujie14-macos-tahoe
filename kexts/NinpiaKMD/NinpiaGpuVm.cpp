@@ -19,7 +19,7 @@ extern "C" uint64_t max_mem;
 namespace ninpia::kmd {
 
 UmaPools GpuVmManager::umaPools() const {
-    return computeUmaPools(max_mem, umaBudgetMb);
+    return computeUmaPools(max_mem, __atomic_load_n(&umaBudgetMb, __ATOMIC_RELAXED));
 }
 
 static inline void clflushRange(const void *addr, size_t len) {
@@ -121,9 +121,9 @@ void GpuVmManager::teardown() {
         fPtFreeCache = nullptr;
     }
     fPtFreeCount = 0;
-    fPtUsed = 0;
-    fWiredBytes = 0;
-    fHostImportBytes = 0;
+    __atomic_store_n(&fPtUsed, 0ull, __ATOMIC_RELAXED);
+    __atomic_store_n(&fWiredBytes, 0ull, __ATOMIC_RELAXED);
+    __atomic_store_n(&fHostImportBytes, 0ull, __ATOMIC_RELAXED);
     if (fLock) IOLockUnlock(fLock);
 
     if (fFaultPage) {
@@ -249,7 +249,7 @@ uint32_t GpuVmManager::sweepEmptyPtsLocked(uint32_t maxReclaim, uint32_t protect
             clflushRange(&fPtPool[pIdx].entries[pSlot], sizeof(uint64_t));
             detachPtPageLocked(static_cast<int>(cur), c.pendingRetire);
             reclaimed++;
-            fPtSwept++;
+            __atomic_fetch_add(&fPtSwept, 1ull, __ATOMIC_RELAXED);
             if (fPtPool[pIdx].liveCount != 0u || fPtPool[pIdx].level >= 3u ||
                 pIdx == protectA || pIdx == protectB) {
                 break;
@@ -295,8 +295,8 @@ int GpuVmManager::allocPtPage(uint32_t ownerClient, uint32_t protectA, uint32_t 
         fPtFreeCache[fPtFreeCount] = {};
         fPtPool[slot] = {cp.buf, cp.entries, cp.phys, 0u, ownerClient, 0u, 0u, 0u, true};
         ptHashInsertLocked(cp.phys, static_cast<uint16_t>(slot));
-        fPtUsed++;
-        fPtCacheHits++;
+        __atomic_fetch_add(&fPtUsed, 1ull, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&fPtCacheHits, 1ull, __ATOMIC_RELAXED);
         return static_cast<int>(slot);
     }
 
@@ -311,7 +311,7 @@ int GpuVmManager::allocPtPage(uint32_t ownerClient, uint32_t protectA, uint32_t 
     const uint64_t pa = b->getPhysicalSegment(0, &segLen);
     fPtPool[slot] = {b, static_cast<uint64_t *>(va), pa, 0u, ownerClient, 0u, 0u, 0u, true};
     ptHashInsertLocked(pa, static_cast<uint16_t>(slot));
-    fPtUsed++;
+    __atomic_fetch_add(&fPtUsed, 1ull, __ATOMIC_RELAXED);
     return static_cast<int>(slot);
 }
 
@@ -323,8 +323,8 @@ void GpuVmManager::freePtPage(int idx) {
     uint64_t *entries = fPtPool[idx].entries;
     ptHashRemoveLocked(pa, static_cast<uint16_t>(idx));
     fPtPool[idx] = {};
-    if (fPtUsed > 0) fPtUsed--;
-    fPtReclaimed++;
+    if (fPtUsed > 0) __atomic_fetch_sub(&fPtUsed, 1ull, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&fPtReclaimed, 1ull, __ATOMIC_RELAXED);
     if (buf) {
         if (fPtFreeCache && fPtFreeCount < fPtCacheCap && entries && pa != 0ull) {
             bzero(entries, 4096u);
@@ -344,8 +344,8 @@ void GpuVmManager::detachPtPageLocked(int idx, PtRetireList &retire) {
     IOBufferMemoryDescriptor *buf = fPtPool[idx].buf;
     ptHashRemoveLocked(pa, static_cast<uint16_t>(idx));
     fPtPool[idx] = {};
-    if (fPtUsed > 0) fPtUsed--;
-    fPtReclaimed++;
+    if (fPtUsed > 0) __atomic_fetch_sub(&fPtUsed, 1ull, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&fPtReclaimed, 1ull, __ATOMIC_RELAXED);
     if (buf) {
         if (retire.count < PtRetireList::kCap) {
             const uint32_t s = retire.count++;
@@ -459,6 +459,18 @@ void GpuVmManager::flushAndReleaseRetireList(PtRetireList &retire, uint32_t gfxV
     }
 }
 
+void GpuVmManager::endTlbFlushInFlight(uint32_t clientId, uint64_t clientEpoch, bool didGfx, bool didMm) {
+    if (!fLock || (!didGfx && !didMm) || clientId == 0u || clientId >= kMaxClients)
+        return;
+    IOLockLock(fLock);
+    ClientVm &c = fClients[clientId];
+    if (c.active && c.clientEpoch == clientEpoch) {
+        if (didGfx && c.gfxTlbInFlight > 0u) c.gfxTlbInFlight--;
+        if (didMm && c.mmTlbInFlight > 0u)   c.mmTlbInFlight--;
+    }
+    IOLockUnlock(fLock);
+}
+
 uint32_t GpuVmManager::createClient() {
     if (!fLock) return 0u;
     IOLockLock(fLock);
@@ -478,6 +490,7 @@ uint32_t GpuVmManager::createClient() {
             fClients[i] = {};
             fClients[i].active = true;
             fClients[i].rootPtIdx = static_cast<uint32_t>(root);
+            fClients[i].clientEpoch = ++fNextClientEpoch;
             fClients[i].vmGen = ++fNextVmGen;
             fClients[i].bos = bos;
             IOLockUnlock(fLock);
@@ -583,9 +596,9 @@ void GpuVmManager::destroyClient(uint32_t clientId) {
                 if (c.bos[h].inUse && c.bos[h].mem) {
                     if (c.bos[h].hostImported) {
                         if (fHostImportBytes >= c.bos[h].size)
-                            fHostImportBytes -= c.bos[h].size;
+                            __atomic_fetch_sub(&fHostImportBytes, c.bos[h].size, __ATOMIC_RELAXED);
                     } else if (fWiredBytes >= c.bos[h].size) {
-                        fWiredBytes -= c.bos[h].size;
+                        __atomic_fetch_sub(&fWiredBytes, c.bos[h].size, __ATOMIC_RELAXED);
                     }
                     c.bos[h].mem->complete();
                     c.bos[h].mem->release();
@@ -637,7 +650,10 @@ IOReturn GpuVmManager::allocBo(uint32_t clientId, uint64_t size, uint64_t domain
         return kIOReturnNoMemory;
     }
 
-    if (shouldTryContigBo(boContigEnabled != 0, alignedSize, boContigMaxKb, nowNs, backoffUntil)) {
+    if (shouldTryContigBo(__atomic_load_n(&boContigEnabled, __ATOMIC_RELAXED) != 0,
+                          alignedSize,
+                          __atomic_load_n(&boContigMaxKb, __ATOMIC_RELAXED),
+                          nowNs, backoffUntil)) {
         triedContig = true;
         const uint64_t t0 = mach_absolute_time();
         md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
@@ -652,9 +668,9 @@ IOReturn GpuVmManager::allocBo(uint32_t clientId, uint64_t size, uint64_t domain
             fContigBackoffUntilNs = outcome.backoffUntilNs;
         if (md) {
             gotContig = true;
-            fContigOk++;
+            __atomic_fetch_add(&fContigOk, 1ull, __ATOMIC_RELAXED);
         } else {
-            fContigFb++;
+            __atomic_fetch_add(&fContigFb, 1ull, __ATOMIC_RELAXED);
         }
         IOLockUnlock(fLock);
     }
@@ -694,7 +710,7 @@ IOReturn GpuVmManager::allocBo(uint32_t clientId, uint64_t size, uint64_t domain
             c.bos[h].flags = static_cast<uint32_t>(flags);
             c.bos[h].contiguous = gotContig;
             c.bos[h].inUse = true;
-            fWiredBytes += alignedSize;
+            __atomic_fetch_add(&fWiredBytes, alignedSize, __ATOMIC_RELAXED);
             c.nextBoCursor = (h + 1u < NINPIA_MAX_BOS) ? (h + 1u) : 1u;
             handle = h;
             break;
@@ -768,7 +784,7 @@ IOReturn GpuVmManager::importHostBo(uint32_t clientId, task_t task, uint64_t hos
             c.bos[h].hostImported = true;
             c.bos[h].readOnly = readOnly;
             c.bos[h].inUse = true;
-            fHostImportBytes += alignedSize;
+            __atomic_fetch_add(&fHostImportBytes, alignedSize, __ATOMIC_RELAXED);
             c.nextBoCursor = (h + 1u < NINPIA_MAX_BOS) ? (h + 1u) : 1u;
             handle = h;
             break;
@@ -862,6 +878,8 @@ IOReturn GpuVmManager::freeBo(uint32_t clientId, uint32_t handle) {
     bool hasUntracked = false;
     bool isHostImported = false;
     bool hadMmhub = false;
+    bool wasDirtyBefore = false;
+    uint64_t origEpoch = 0ull;
     uint64_t waitGfx = 0ull, waitComp = 0ull, waitVcn = 0ull;
     uint32_t boundGfxVmid = 0u;
     uint32_t boundMmVmid = 0u;
@@ -870,11 +888,13 @@ IOReturn GpuVmManager::freeBo(uint32_t clientId, uint32_t handle) {
      * then drain in-flight GPU work BEFORE unmapping PTEs or unwiring host RAM. */
     IOLockLock(fLock);
     ClientVm &c = fClients[clientId];
-    if (c.active && c.bos && c.bos[handle].inUse && !c.bos[handle].freeing) {
+    if (c.active && !c.closing && c.bos && c.bos[handle].inUse && !c.bos[handle].freeing) {
+        origEpoch = c.clientEpoch;
         waitGfx  = c.lastGfxSeq;
         waitComp = c.lastCompSeq;
         waitVcn  = c.lastVcnSeq;
         hadMmhub = c.mmhubBound;
+        wasDirtyBefore = c.tlbDirty;
         for (uint32_t m = 0; m < kMaxBoMaps; m++) {
             if (c.bos[handle].maps[m].mapSize > 0)
                 mapsCopy[mapCount++] = c.bos[handle].maps[m];
@@ -886,9 +906,9 @@ IOReturn GpuVmManager::freeBo(uint32_t clientId, uint32_t handle) {
         const uint64_t boBytes = c.bos[handle].size;
         if (c.bos[handle].hostImported) {
             if (fHostImportBytes >= boBytes)
-                fHostImportBytes -= boBytes;
+                __atomic_fetch_sub(&fHostImportBytes, boBytes, __ATOMIC_RELAXED);
         } else if (fWiredBytes >= boBytes) {
-            fWiredBytes -= boBytes;
+            __atomic_fetch_sub(&fWiredBytes, boBytes, __ATOMIC_RELAXED);
         }
         c.bos[handle] = {};
         if (handle < c.nextBoCursor)
@@ -912,33 +932,44 @@ IOReturn GpuVmManager::freeBo(uint32_t clientId, uint32_t handle) {
         uint64_t rem   = mapsCopy[m].mapSize;
         while (rem > 0) {
             PtRetireList overflowRetire{};
+            uint64_t ovEpoch = 0ull;
+            uint32_t ovGfxVmid = 0u, ovMmVmid = 0u;
             IOLockLock(fLock);
-            if (!c.active) {
+            if (!c.active || c.clientEpoch != origEpoch) {
                 IOLockUnlock(fLock);
                 break;
             }
+            const uint64_t prevRem = rem;
             unmapRangeLocked(c, curVa, rem, c.pendingRetire);
             /* Mark TLBs dirty & bump vmGen in the SAME lock acquisition as PTE unmap so no
              * concurrent submitIbs() can skip ENG17 TLB flush before step 5 completes! */
             c.tlbDirty = true;
-            if (c.mmhubBound) c.mmTlbDirty = true;
+            if (c.mmhubBound) {
+                c.mmTlbDirty = true;
+                hadMmhub = true;
+            }
             c.vmGen = ++fNextVmGen;
             c.pendingRetire.tlbFlushed = false;
             c.pendingRetire.mmTlbFlushed = false;
             if (rem > 0 && c.pendingRetire.count > 0u) {
                 overflowRetire = c.pendingRetire;
                 c.pendingRetire = {};
-                boundGfxVmid = (c.boundVmid >= kFirstVmid && fVmidOwner[c.boundVmid - kFirstVmid] == clientId)
-                                   ? c.boundVmid : 0u;
-                boundMmVmid  = (c.mmhubBound && c.boundMmVmid >= kMmFirstVmid &&
-                                fMmVmidOwner[c.boundMmVmid - kMmFirstVmid] == clientId)
-                                   ? c.boundMmVmid : 0u;
-                if (boundGfxVmid != 0u) c.tlbDirty = false;
-                if (boundMmVmid != 0u)  c.mmTlbDirty = false;
+                ovEpoch = c.clientEpoch;
+                ovGfxVmid = (c.boundVmid >= kFirstVmid && fVmidOwner[c.boundVmid - kFirstVmid] == clientId)
+                                ? c.boundVmid : 0u;
+                ovMmVmid  = (c.mmhubBound && c.boundMmVmid >= kMmFirstVmid &&
+                             fMmVmidOwner[c.boundMmVmid - kMmFirstVmid] == clientId)
+                                ? c.boundMmVmid : 0u;
+                if (ovGfxVmid != 0u) { c.tlbDirty = false; c.gfxTlbInFlight++; }
+                if (ovMmVmid != 0u)  { c.mmTlbDirty = false; c.mmTlbInFlight++; }
             }
             IOLockUnlock(fLock);
-            if (overflowRetire.count > 0u)
-                flushAndReleaseRetireList(overflowRetire, boundGfxVmid, boundMmVmid, nullptr);
+            if (overflowRetire.count > 0u) {
+                flushAndReleaseRetireList(overflowRetire, ovGfxVmid, ovMmVmid, nullptr);
+                endTlbFlushInFlight(clientId, ovEpoch, ovGfxVmid != 0u, ovMmVmid != 0u);
+            } else if (rem == prevRem && rem > 0) {
+                break;
+            }
         }
     }
 
@@ -948,9 +979,9 @@ IOReturn GpuVmManager::freeBo(uint32_t clientId, uint32_t handle) {
     uint64_t postGfx = waitGfx, postComp = waitComp, postVcn = waitVcn;
     if (wasMapped) {
         if (fKmd && fKmd->rings())
-            fKmd->rings()->syncSubmitBarrier(hadMmhub);
+            fKmd->rings()->syncSubmitBarrier(hadMmhub || mmhubEnabled());
         IOLockLock(fLock);
-        if (c.active) {
+        if (c.active && c.clientEpoch == origEpoch) {
             postGfx  = c.lastGfxSeq;
             postComp = c.lastCompSeq;
             postVcn  = c.lastVcnSeq;
@@ -963,15 +994,18 @@ IOReturn GpuVmManager::freeBo(uint32_t clientId, uint32_t handle) {
     PtRetireList immediateRetire{};
     bool needImmediateFlush = false;
     bool mdDeferred = false;
+    uint64_t flushEpoch = 0ull;
     IOLockLock(fLock);
-    if (c.active) {
+    if (c.active && c.clientEpoch == origEpoch) {
         boundGfxVmid = (c.boundVmid >= kFirstVmid && fVmidOwner[c.boundVmid - kFirstVmid] == clientId)
                            ? c.boundVmid : 0u;
         boundMmVmid  = (c.mmhubBound && c.boundMmVmid >= kMmFirstVmid &&
                         fMmVmidOwner[c.boundMmVmid - kMmFirstVmid] == clientId)
                            ? c.boundMmVmid : 0u;
+        const bool effGfxDirty = c.tlbDirty || (c.gfxTlbInFlight > 0u);
+        const bool effMmDirty  = c.mmTlbDirty || (c.mmTlbInFlight > 0u);
         const bool needTlbSync = boNeedsTlbSyncOnFree(
-            mapCount, wasMapped, hasUntracked, c.tlbDirty, c.mmTlbDirty);
+            mapCount, wasMapped, hasUntracked, effGfxDirty, effMmDirty);
         if (needTlbSync) {
             if (c.mmhubBound) c.mmTlbDirty = true;
             if (mapCount > 0u || hasUntracked)
@@ -980,11 +1014,14 @@ IOReturn GpuVmManager::freeBo(uint32_t clientId, uint32_t handle) {
             if (postComp > c.pendingRetire.retireCompSeq) c.pendingRetire.retireCompSeq = postComp;
             if (postVcn > c.pendingRetire.retireVcnSeq) c.pendingRetire.retireVcnSeq = postVcn;
             const bool sleeping = (fKmd && fKmd->isSleeping());
-            if (canDeferBoRetire(tlbDeferEnabled != 0, sleeping, isHostImported, hasUntracked,
+            if (canDeferBoRetire(__atomic_load_n(&tlbDeferEnabled, __ATOMIC_RELAXED) != 0, sleeping,
+                                 isHostImported, hasUntracked,
                                  c.pendingRetire.count, PtRetireList::kCap,
                                  c.pendingRetire.totalBytes, mdBytes, kMaxRetireBytes)) {
-                if (c.tlbDirty) fTlbCoalesced++;
-                else            fTlbDeferred++;
+                if (wasDirtyBefore || (c.pendingRetire.count > 0u))
+                    __atomic_fetch_add(&fTlbCoalesced, 1u, __ATOMIC_RELAXED);
+                else
+                    __atomic_fetch_add(&fTlbDeferred, 1u, __ATOMIC_RELAXED);
                 c.tlbDirty = true;
                 const uint32_t s = c.pendingRetire.count++;
                 c.pendingRetire.bufs[s] = md;
@@ -996,10 +1033,11 @@ IOReturn GpuVmManager::freeBo(uint32_t clientId, uint32_t handle) {
                 mdDeferred = true;
             } else if (!sleeping) {
                 needImmediateFlush = true;
+                flushEpoch = c.clientEpoch;
                 immediateRetire = c.pendingRetire;
                 c.pendingRetire = {};
-                if (boundGfxVmid != 0u) c.tlbDirty = false;
-                if (boundMmVmid != 0u)  c.mmTlbDirty = false;
+                if (boundGfxVmid != 0u) { c.tlbDirty = false; c.gfxTlbInFlight++; }
+                if (boundMmVmid != 0u)  { c.mmTlbDirty = false; c.mmTlbInFlight++; }
             } else {
                 c.tlbDirty = true;
                 if (c.mmhubBound) c.mmTlbDirty = true;
@@ -1010,6 +1048,7 @@ IOReturn GpuVmManager::freeBo(uint32_t clientId, uint32_t handle) {
 
     if (needImmediateFlush) {
         flushAndReleaseRetireList(immediateRetire, boundGfxVmid, boundMmVmid, md, postGfx, postComp, postVcn);
+        endTlbFlushInFlight(clientId, flushEpoch, boundGfxVmid != 0u, boundMmVmid != 0u);
     } else if (!mdDeferred) {
         md->complete();
         md->release();
@@ -1043,19 +1082,23 @@ IOReturn GpuVmManager::freeBoBatch(uint32_t clientId, const uint32_t *handles, u
     uint32_t nValid = 0u;
     bool anyMapped = false;
     bool hadMmhub = false;
+    bool wasDirtyBefore = false;
+    uint64_t origEpoch = 0ull;
     uint64_t waitGfx = 0ull, waitComp = 0ull, waitVcn = 0ull;
 
     /* 1. Single fLock pass: mark valid BOs as freeing=true so no concurrent free/map/mmap races. */
     IOLockLock(fLock);
     ClientVm &c = fClients[clientId];
-    if (!c.active || !c.bos) {
+    if (!c.active || c.closing || !c.bos) {
         IOLockUnlock(fLock);
         return kIOReturnNotOpen;
     }
+    origEpoch = c.clientEpoch;
     waitGfx  = c.lastGfxSeq;
     waitComp = c.lastCompSeq;
     waitVcn  = c.lastVcnSeq;
     hadMmhub = c.mmhubBound;
+    wasDirtyBefore = c.tlbDirty;
     for (uint32_t i = 0u; i < count; i++) {
         const uint32_t h = handles[i];
         if (h == 0u || h >= NINPIA_MAX_BOS || !c.bos[h].inUse || c.bos[h].freeing)
@@ -1097,14 +1140,14 @@ IOReturn GpuVmManager::freeBoBatch(uint32_t clientId, const uint32_t *handles, u
     uint32_t nDetached = 0u;
 
     IOLockLock(fLock);
-    if (!c.active || !c.bos) {
+    if (!c.active || c.clientEpoch != origEpoch || !c.bos) {
         /* destroyClient() already tore down all c.bos[] cleanly while we waited. */
         IOLockUnlock(fLock);
         return kIOReturnNotOpen;
     }
     for (uint32_t i = 0u; i < nValid; i++) {
         const uint32_t h = validHandles[i];
-        if (!c.active || !c.bos || !c.bos[h].inUse)
+        if (!c.active || c.clientEpoch != origEpoch || !c.bos || !c.bos[h].inUse)
             continue;
         uint32_t mcnt = 0u;
         for (uint32_t m = 0u; m < kMaxBoMaps; m++) {
@@ -1114,11 +1157,15 @@ IOReturn GpuVmManager::freeBoBatch(uint32_t clientId, const uint32_t *handles, u
             mcnt++;
             c.bos[h].maps[m] = {};
             while (rem > 0ull) {
+                const uint64_t prevRem = rem;
                 unmapRangeLocked(c, curVa, rem, c.pendingRetire);
                 /* Mark TLBs dirty & bump vmGen immediately under fLock after PTE unmap so no
                  * concurrent submitIbs() can skip ENG17 TLB flush before step 5 finishes. */
                 c.tlbDirty = true;
-                if (c.mmhubBound) c.mmTlbDirty = true;
+                if (c.mmhubBound) {
+                    c.mmTlbDirty = true;
+                    hadMmhub = true;
+                }
                 c.vmGen = ++fNextVmGen;
                 c.pendingRetire.tlbFlushed = false;
                 c.pendingRetire.mmTlbFlushed = false;
@@ -1130,17 +1177,23 @@ IOReturn GpuVmManager::freeBoBatch(uint32_t clientId, const uint32_t *handles, u
                     const uint32_t bm = (c.mmhubBound && c.boundMmVmid >= kMmFirstVmid &&
                                          fMmVmidOwner[c.boundMmVmid - kMmFirstVmid] == clientId)
                                             ? c.boundMmVmid : 0u;
-                    if (bg != 0u) c.tlbDirty = false;
-                    if (bm != 0u) c.mmTlbDirty = false;
+                    if (bg != 0u) { c.tlbDirty = false; c.gfxTlbInFlight++; }
+                    if (bm != 0u) { c.mmTlbDirty = false; c.mmTlbInFlight++; }
                     IOLockUnlock(fLock);
                     flushAndReleaseRetireList(overflowRetire, bg, bm, nullptr);
                     IOLockLock(fLock);
-                    if (!c.active || !c.bos) break;
+                    if (c.active && c.clientEpoch == origEpoch) {
+                        if (bg != 0u && c.gfxTlbInFlight > 0u) c.gfxTlbInFlight--;
+                        if (bm != 0u && c.mmTlbInFlight > 0u)  c.mmTlbInFlight--;
+                    }
+                    if (!c.active || c.clientEpoch != origEpoch || !c.bos) break;
+                } else if (rem == prevRem && rem > 0ull) {
+                    break;
                 }
             }
-            if (!c.active || !c.bos) break;
+            if (!c.active || c.clientEpoch != origEpoch || !c.bos) break;
         }
-        if (!c.active || !c.bos) break;
+        if (!c.active || c.clientEpoch != origEpoch || !c.bos) break;
         if (c.bos[h].inUse && c.bos[h].mem) {
             mds[nDetached] = c.bos[h].mem;
             mdBytes[nDetached] = c.bos[h].mem->getLength();
@@ -1150,9 +1203,9 @@ IOReturn GpuVmManager::freeBoBatch(uint32_t clientId, const uint32_t *handles, u
             mdMapCount[nDetached] = mcnt;
             if (c.bos[h].hostImported) {
                 if (fHostImportBytes >= c.bos[h].size)
-                    fHostImportBytes -= c.bos[h].size;
+                    __atomic_fetch_sub(&fHostImportBytes, c.bos[h].size, __ATOMIC_RELAXED);
             } else if (fWiredBytes >= c.bos[h].size) {
-                fWiredBytes -= c.bos[h].size;
+                __atomic_fetch_sub(&fWiredBytes, c.bos[h].size, __ATOMIC_RELAXED);
             }
             c.bos[h] = {};
             if (h < c.nextBoCursor) c.nextBoCursor = h;
@@ -1170,9 +1223,9 @@ IOReturn GpuVmManager::freeBoBatch(uint32_t clientId, const uint32_t *handles, u
     uint64_t postGfx = waitGfx, postComp = waitComp, postVcn = waitVcn;
     if (anyMapped) {
         if (fKmd && fKmd->rings())
-            fKmd->rings()->syncSubmitBarrier(hadMmhub);
+            fKmd->rings()->syncSubmitBarrier(hadMmhub || mmhubEnabled());
         IOLockLock(fLock);
-        if (c.active) {
+        if (c.active && c.clientEpoch == origEpoch) {
             postGfx  = c.lastGfxSeq;
             postComp = c.lastCompSeq;
             postVcn  = c.lastVcnSeq;
@@ -1187,13 +1240,15 @@ IOReturn GpuVmManager::freeBoBatch(uint32_t clientId, const uint32_t *handles, u
     bool needImmediateFlush = false;
     uint32_t boundGfxVmid = 0u;
     uint32_t boundMmVmid = 0u;
+    uint64_t flushEpoch = 0ull;
     IOMemoryDescriptor *immFree[NINPIA_VM_BATCH_MAX]{};
     uint32_t nImmFree = 0u;
     bool bumpedGen = false;
 
     IOLockLock(fLock);
-    const bool activeNow = c.active;
+    const bool activeNow = c.active && (c.clientEpoch == origEpoch);
     const bool sleeping = (fKmd && fKmd->isSleeping());
+    const bool deferEn = (__atomic_load_n(&tlbDeferEnabled, __ATOMIC_RELAXED) != 0);
     if (activeNow) {
         boundGfxVmid = (c.boundVmid >= kFirstVmid && fVmidOwner[c.boundVmid - kFirstVmid] == clientId)
                            ? c.boundVmid : 0u;
@@ -1209,8 +1264,10 @@ IOReturn GpuVmManager::freeBoBatch(uint32_t clientId, const uint32_t *handles, u
             immFree[nImmFree++] = mds[i];
             continue;
         }
+        const bool effGfxDirty = c.tlbDirty || (c.gfxTlbInFlight > 0u);
+        const bool effMmDirty  = c.mmTlbDirty || (c.mmTlbInFlight > 0u);
         const bool needTlb = boNeedsTlbSyncOnFree(
-            mdMapCount[i], mdWasMapped[i], mdUntracked[i], c.tlbDirty, c.mmTlbDirty);
+            mdMapCount[i], mdWasMapped[i], mdUntracked[i], effGfxDirty, effMmDirty);
         if (!needTlb) {
             immFree[nImmFree++] = mds[i];
             continue;
@@ -1220,11 +1277,13 @@ IOReturn GpuVmManager::freeBoBatch(uint32_t clientId, const uint32_t *handles, u
             c.vmGen = ++fNextVmGen;
             bumpedGen = true;
         }
-        if (canDeferBoRetire(tlbDeferEnabled != 0, sleeping, mdHostImported[i], mdUntracked[i],
+        if (canDeferBoRetire(deferEn, sleeping, mdHostImported[i], mdUntracked[i],
                              c.pendingRetire.count, PtRetireList::kCap,
                              c.pendingRetire.totalBytes, mdBytes[i], kMaxRetireBytes)) {
-            if (c.tlbDirty) fTlbCoalesced++;
-            else            fTlbDeferred++;
+            if (wasDirtyBefore || (c.pendingRetire.count > 0u))
+                __atomic_fetch_add(&fTlbCoalesced, 1u, __ATOMIC_RELAXED);
+            else
+                __atomic_fetch_add(&fTlbDeferred, 1u, __ATOMIC_RELAXED);
             c.tlbDirty = true;
             const uint32_t s = c.pendingRetire.count++;
             c.pendingRetire.bufs[s] = mds[i];
@@ -1242,23 +1301,26 @@ IOReturn GpuVmManager::freeBoBatch(uint32_t clientId, const uint32_t *handles, u
             immFree[nImmFree++] = mds[i];
         }
     }
+    const bool hadImmRetire = needImmediateFlush && (c.pendingRetire.count > 0u);
     if (needImmediateFlush) {
+        flushEpoch = c.clientEpoch;
         immediateRetire = c.pendingRetire;
         c.pendingRetire = {};
-        if (boundGfxVmid != 0u) c.tlbDirty = false;
-        if (boundMmVmid != 0u)  c.mmTlbDirty = false;
+        if (boundGfxVmid != 0u) { c.tlbDirty = false; c.gfxTlbInFlight++; }
+        if (boundMmVmid != 0u)  { c.mmTlbDirty = false; c.mmTlbInFlight++; }
     }
     IOLockUnlock(fLock);
 
     if (needImmediateFlush) {
         /* Single hardware TLB flush covers both immediateRetire and all immFree[0..nImmFree-1]! */
         flushAndReleaseRetireList(immediateRetire, boundGfxVmid, boundMmVmid, nullptr, postGfx, postComp, postVcn);
-        if (immediateRetire.count == 0u && nImmFree > 0u) {
+        if (!hadImmRetire && nImmFree > 0u) {
             if (boundGfxVmid >= kFirstVmid && boundGfxVmid < kFirstVmid + kNumVmids)
                 flushGfxhubTlbEng17(boundGfxVmid);
             if (boundMmVmid >= kMmFirstVmid && boundMmVmid < kMmFirstVmid + kMmNumVmids)
                 flushMmhubTlbEng17(boundMmVmid);
         }
+        endTlbFlushInFlight(clientId, flushEpoch, boundGfxVmid != 0u, boundMmVmid != 0u);
     }
     for (uint32_t i = 0u; i < nImmFree; i++) {
         if (immFree[i]) {
@@ -1321,7 +1383,6 @@ IOReturn GpuVmManager::mapVaBatch(uint32_t clientId, const NinpiaVmBatchIn &batc
     }
 
     /* Execute all MAP/UNMAP operations in a single IOKit call (coalescing TLB across all ops). */
-    const int savedDefer = tlbDeferEnabled;
     uint32_t doneCnt = 0u;
     IOReturn err = kIOReturnSuccess;
     for (uint32_t i = 0u; i < batch.count; i++) {
@@ -1332,7 +1393,6 @@ IOReturn GpuVmManager::mapVaBatch(uint32_t clientId, const NinpiaVmBatchIn &batc
         }
         doneCnt++;
     }
-    (void)savedDefer;
     __atomic_fetch_add(&fVmBatchCalls, 1ull, __ATOMIC_RELAXED);
     __atomic_fetch_add(&fVmBatchOps, doneCnt, __ATOMIC_RELAXED);
     if (completedOut) *completedOut = doneCnt;
@@ -1369,6 +1429,8 @@ IOReturn GpuVmManager::mapVa(uint32_t clientId, const NinpiaVmMapIn &req, bool s
         IOLockUnlock(fLock);
         return kIOReturnNotOpen;
     }
+    const uint64_t origEpoch = c.clientEpoch;
+    const bool wasDirtyBefore = c.tlbDirty;
 
     if (isUnmap) {
         if (req.handle > 0 && req.handle < NINPIA_MAX_BOS && c.bos[req.handle].inUse) {
@@ -1382,9 +1444,17 @@ IOReturn GpuVmManager::mapVa(uint32_t clientId, const NinpiaVmMapIn &req, bool s
         uint64_t rem   = req.map_size;
         uint32_t boundGfxVmid = 0u;
         uint32_t boundMmVmid  = 0u;
-        bool flushedAny = false;
         while (rem > 0) {
+            const uint64_t prevRem = rem;
             unmapRangeLocked(c, curVa, rem, c.pendingRetire);
+            /* Mark TLBs dirty & bump vmGen in the SAME lock acquisition as every PTE unmap chunk
+             * (fixes Bug B: tail PTEs/PTs unmapped after a pendingRetire overflow ALWAYS stay dirty
+             * and get flushed under tlbDeferEnabled == 0!). */
+            c.tlbDirty = true;
+            if (c.mmhubBound) c.mmTlbDirty = true;
+            c.vmGen = ++fNextVmGen;
+            c.pendingRetire.tlbFlushed = false;
+            c.pendingRetire.mmTlbFlushed = false;
             boundGfxVmid = (c.boundVmid >= kFirstVmid && fVmidOwner[c.boundVmid - kFirstVmid] == clientId)
                                ? c.boundVmid : 0u;
             boundMmVmid  = (c.mmhubBound && c.boundMmVmid >= kMmFirstVmid &&
@@ -1393,37 +1463,53 @@ IOReturn GpuVmManager::mapVa(uint32_t clientId, const NinpiaVmMapIn &req, bool s
             if (rem > 0 && c.pendingRetire.count > 0u) {
                 PtRetireList overflowRetire = c.pendingRetire;
                 c.pendingRetire = {};
-                if (boundGfxVmid != 0u) c.tlbDirty = false;
-                if (boundMmVmid != 0u)  c.mmTlbDirty = false;
+                if (boundGfxVmid != 0u) { c.tlbDirty = false; c.gfxTlbInFlight++; }
+                if (boundMmVmid != 0u)  { c.mmTlbDirty = false; c.mmTlbInFlight++; }
                 IOLockUnlock(fLock);
                 flushAndReleaseRetireList(overflowRetire, boundGfxVmid, boundMmVmid, nullptr);
-                flushedAny = true;
                 IOLockLock(fLock);
-                if (!c.active) { IOLockUnlock(fLock); return kIOReturnNotOpen; }
+                if (c.active && c.clientEpoch == origEpoch) {
+                    if (boundGfxVmid != 0u && c.gfxTlbInFlight > 0u) c.gfxTlbInFlight--;
+                    if (boundMmVmid != 0u && c.mmTlbInFlight > 0u)   c.mmTlbInFlight--;
+                }
+                if (!c.active || c.clientEpoch != origEpoch) { IOLockUnlock(fLock); return kIOReturnNotOpen; }
+            } else if (rem == prevRem && rem > 0) {
+                break;
             }
         }
-        c.vmGen = ++fNextVmGen;
-        if (c.mmhubBound) c.mmTlbDirty = true;
         if (c.lastGfxSeq > c.pendingRetire.retireGfxSeq) c.pendingRetire.retireGfxSeq = c.lastGfxSeq;
         if (c.lastCompSeq > c.pendingRetire.retireCompSeq) c.pendingRetire.retireCompSeq = c.lastCompSeq;
         if (c.lastVcnSeq > c.pendingRetire.retireVcnSeq) c.pendingRetire.retireVcnSeq = c.lastVcnSeq;
-        if (tlbDeferEnabled || (fKmd && fKmd->isSleeping())) {
-            if (c.tlbDirty) fTlbCoalesced++;
-            else            fTlbDeferred++;
+        if (__atomic_load_n(&tlbDeferEnabled, __ATOMIC_RELAXED) || (fKmd && fKmd->isSleeping())) {
+            if (wasDirtyBefore) __atomic_fetch_add(&fTlbCoalesced, 1u, __ATOMIC_RELAXED);
+            else                __atomic_fetch_add(&fTlbDeferred, 1u, __ATOMIC_RELAXED);
             c.tlbDirty = true;
             IOLockUnlock(fLock);
             return kIOReturnSuccess;
         }
-        if (!flushedAny && (boundGfxVmid >= kFirstVmid || c.pendingRetire.count > 0u)) {
+        boundGfxVmid = (c.boundVmid >= kFirstVmid && fVmidOwner[c.boundVmid - kFirstVmid] == clientId)
+                           ? c.boundVmid : 0u;
+        boundMmVmid  = (c.mmhubBound && c.boundMmVmid >= kMmFirstVmid &&
+                        fMmVmidOwner[c.boundMmVmid - kMmFirstVmid] == clientId)
+                           ? c.boundMmVmid : 0u;
+        if ((c.tlbDirty && boundGfxVmid >= kFirstVmid) ||
+            (c.mmTlbDirty && boundMmVmid >= kMmFirstVmid) ||
+            c.pendingRetire.count > 0u) {
             PtRetireList immRetire = c.pendingRetire;
             c.pendingRetire = {};
-            c.tlbDirty = false;
-            if (boundMmVmid != 0u) c.mmTlbDirty = false;
+            const uint64_t flushEpoch = c.clientEpoch;
+            if (boundGfxVmid != 0u) { c.tlbDirty = false; c.gfxTlbInFlight++; }
+            if (boundMmVmid != 0u)  { c.mmTlbDirty = false; c.mmTlbInFlight++; }
             IOLockUnlock(fLock);
-            if (immRetire.count > 0u)
+            if (immRetire.count > 0u) {
                 flushAndReleaseRetireList(immRetire, boundGfxVmid, boundMmVmid, nullptr);
-            else if (boundGfxVmid >= kFirstVmid)
-                flushGfxhubTlbEng17(boundGfxVmid);
+            } else {
+                if (boundGfxVmid >= kFirstVmid)
+                    flushGfxhubTlbEng17(boundGfxVmid);
+                if (boundMmVmid >= kMmFirstVmid)
+                    flushMmhubTlbEng17(boundMmVmid);
+            }
+            endTlbFlushInFlight(clientId, flushEpoch, boundGfxVmid != 0u, boundMmVmid != 0u);
             return kIOReturnSuccess;
         }
         IOLockUnlock(fLock);
@@ -1494,7 +1580,13 @@ IOReturn GpuVmManager::mapVa(uint32_t clientId, const NinpiaVmMapIn &req, bool s
         uint64_t rbVa = req.gpu_va;
         uint64_t rbRem = mappedBytes;
         while (rbRem > 0) {
+            const uint64_t prevRem = rbRem;
             unmapRangeLocked(c, rbVa, rbRem, c.pendingRetire);
+            c.tlbDirty = true;
+            if (c.mmhubBound) c.mmTlbDirty = true;
+            c.vmGen = ++fNextVmGen;
+            c.pendingRetire.tlbFlushed = false;
+            c.pendingRetire.mmTlbFlushed = false;
             if (rbRem > 0 && c.pendingRetire.count > 0u) {
                 PtRetireList ov = c.pendingRetire;
                 c.pendingRetire = {};
@@ -1503,15 +1595,24 @@ IOReturn GpuVmManager::mapVa(uint32_t clientId, const NinpiaVmMapIn &req, bool s
                 const uint32_t bm = (c.mmhubBound && c.boundMmVmid >= kMmFirstVmid &&
                                      fMmVmidOwner[c.boundMmVmid - kMmFirstVmid] == clientId)
                                         ? c.boundMmVmid : 0u;
+                if (bg != 0u) { c.tlbDirty = false; c.gfxTlbInFlight++; }
+                if (bm != 0u) { c.mmTlbDirty = false; c.mmTlbInFlight++; }
                 IOLockUnlock(fLock);
                 flushAndReleaseRetireList(ov, bg, bm, nullptr);
                 IOLockLock(fLock);
-                if (!c.active) return;
-            } else if (rbRem > 0) {
+                if (c.active && c.clientEpoch == origEpoch) {
+                    if (bg != 0u && c.gfxTlbInFlight > 0u) c.gfxTlbInFlight--;
+                    if (bm != 0u && c.mmTlbInFlight > 0u)  c.mmTlbInFlight--;
+                }
+                if (!c.active || c.clientEpoch != origEpoch) return;
+            } else if (rbRem == prevRem && rbRem > 0) {
                 break;
             }
         }
         c.tlbDirty = true;
+        if (c.mmhubBound) c.mmTlbDirty = true;
+        c.pendingRetire.tlbFlushed = false;
+        c.pendingRetire.mmTlbFlushed = false;
         c.vmGen = ++fNextVmGen;
     };
 
@@ -1553,9 +1654,10 @@ IOReturn GpuVmManager::mapVa(uint32_t clientId, const NinpiaVmMapIn &req, bool s
                                           ? (batchPages - done)
                                           : static_cast<uint32_t>(segPages64);
             const auto step = nextLeafFragStep(va + (static_cast<uint64_t>(done) << 12), pa,
-                                               batchPages - done, segPages, vmFragEnabled != 0);
+                                               batchPages - done, segPages,
+                                               __atomic_load_n(&vmFragEnabled, __ATOMIC_RELAXED) != 0);
             const uint64_t fragMask = static_cast<uint64_t>(step.fragBits) << ninpia::regs::kPteFragShift;
-            if (step.fragBits > 0) fFragPages += step.pages;
+            if (step.fragBits > 0) __atomic_fetch_add(&fFragPages, step.pages, __ATOMIC_RELAXED);
             for (uint32_t k = 0; k < step.pages; k++) {
                 if (!(leaf.entries[il + done + k] & ninpia::regs::kPteValid))
                     leaf.liveCount++;
@@ -1586,17 +1688,20 @@ IOReturn GpuVmManager::mapVa(uint32_t clientId, const NinpiaVmMapIn &req, bool s
     if (c.mmhubBound)
         c.mmTlbDirty = true;
 
-    if (tlbDeferEnabled || (fKmd && fKmd->isSleeping())) {
+    if (__atomic_load_n(&tlbDeferEnabled, __ATOMIC_RELAXED) || (fKmd && fKmd->isSleeping())) {
         if (c.tlbDirty)
-            fTlbCoalesced++;
+            __atomic_fetch_add(&fTlbCoalesced, 1u, __ATOMIC_RELAXED);
         else
-            fTlbDeferred++;
+            __atomic_fetch_add(&fTlbDeferred, 1u, __ATOMIC_RELAXED);
         c.tlbDirty = true;
     } else if (c.boundVmid >= kFirstVmid && fVmidOwner[c.boundVmid - kFirstVmid] == clientId) {
         const uint32_t vmid = c.boundVmid;
+        const uint64_t flushEpoch = c.clientEpoch;
         c.tlbDirty = false;
+        c.gfxTlbInFlight++;
         IOLockUnlock(fLock);
         flushGfxhubTlbEng17(vmid);
+        endTlbFlushInFlight(clientId, flushEpoch, true, false);
         return kIOReturnSuccess;
     }
     IOLockUnlock(fLock);
@@ -1633,7 +1738,8 @@ void GpuVmManager::programGfxVmidRoot(uint32_t vmid, uint64_t rootPhys, bool all
 }
 
 void GpuVmManager::programMmVmidRoot(uint32_t vmid, uint64_t rootPhys, bool allowDuringWake) {
-    if (!fKmd || !fKmd->hasMmio() || !fMmhubOn || vmid < kMmFirstVmid || vmid >= kMmFirstVmid + kMmNumVmids)
+    if (!fKmd || !fKmd->hasMmio() || !__atomic_load_n(&fMmhubOn, __ATOMIC_ACQUIRE) ||
+        vmid < kMmFirstVmid || vmid >= kMmFirstVmid + kMmNumVmids)
         return;
     if (!allowDuringWake && fKmd->isSleeping())
         return;
@@ -1674,14 +1780,14 @@ void GpuVmManager::flushGfxhubTlbEng17(uint32_t vmid, bool allowDuringWake) {
             IODelay(step);
             us += step;
         }
-        fTlbFlushes++;
+        __atomic_fetch_add(&fTlbFlushes, 1u, __ATOMIC_RELAXED);
         if (fTlbLock) IOLockUnlock(fTlbLock);
     }
     __atomic_fetch_sub(&fVmHwActive, 1, __ATOMIC_ACQ_REL);
 }
 
 void GpuVmManager::flushMmhubTlbEng17(uint32_t vmid, bool allowDuringWake) {
-    if (!fKmd || !fKmd->hasMmio() || !fMmhubOn) return;
+    if (!fKmd || !fKmd->hasMmio() || !__atomic_load_n(&fMmhubOn, __ATOMIC_ACQUIRE)) return;
     if (!allowDuringWake && fKmd->isSleeping()) return;
     __atomic_fetch_add(&fVmHwActive, 1, __ATOMIC_ACQ_REL);
     if (!allowDuringWake && fKmd->isSleeping()) {
@@ -1789,15 +1895,18 @@ IOReturn GpuVmManager::tryBindClientVmid(uint32_t clientId, bool needMmhub,
     const bool retireReady = canReleaseRetiredMemory3(
         c.pendingRetire.retireGfxSeq, c.pendingRetire.retireCompSeq, c.pendingRetire.retireVcnSeq,
         gfxRetiredNow, compRetiredNow, vcnRetiredNow);
+    const uint64_t flushEpoch = c.clientEpoch;
     uint32_t peerVmidToFlush = 0u;
     if (needMmhub) {
         c.mmhubBound = true;
         c.mmTlbDirty = false;
+        c.mmTlbInFlight++;
         const uint32_t gfxVmid = (c.boundVmid >= kFirstVmid && fVmidOwner[c.boundVmid - kFirstVmid] == clientId)
                                      ? c.boundVmid : 0u;
         if (c.pendingRetire.count > 0u && retireReady) {
-            if (gfxVmid != 0u && (c.tlbDirty || !c.pendingRetire.tlbFlushed)) {
+            if (gfxVmid != 0u && (c.tlbDirty || c.gfxTlbInFlight > 0u || !c.pendingRetire.tlbFlushed)) {
                 c.tlbDirty = false;
+                c.gfxTlbInFlight++;
                 peerVmidToFlush = gfxVmid;
             }
             toRelease = c.pendingRetire;
@@ -1807,12 +1916,14 @@ IOReturn GpuVmManager::tryBindClientVmid(uint32_t clientId, bool needMmhub,
         }
     } else {
         c.tlbDirty = false;
+        c.gfxTlbInFlight++;
         const uint32_t mmVmid = (c.mmhubBound && c.boundMmVmid >= kMmFirstVmid &&
                                  fMmVmidOwner[c.boundMmVmid - kMmFirstVmid] == clientId)
                                     ? c.boundMmVmid : 0u;
         if (c.pendingRetire.count > 0u && retireReady) {
-            if (mmVmid != 0u && (c.mmTlbDirty || !c.pendingRetire.mmTlbFlushed)) {
+            if (mmVmid != 0u && (c.mmTlbDirty || c.mmTlbInFlight > 0u || !c.pendingRetire.mmTlbFlushed)) {
                 c.mmTlbDirty = false;
+                c.mmTlbInFlight++;
                 peerVmidToFlush = mmVmid;
             }
             toRelease = c.pendingRetire;
@@ -1828,6 +1939,7 @@ IOReturn GpuVmManager::tryBindClientVmid(uint32_t clientId, bool needMmhub,
         flushMmhubTlbEng17(vmid);
         if (peerVmidToFlush != 0u)
             flushGfxhubTlbEng17(peerVmidToFlush);
+        endTlbFlushInFlight(clientId, flushEpoch, peerVmidToFlush != 0u, true);
     } else {
         /* Note: caller (RingScheduler::submitIbs) already holds fQueueLock; monotonic 64-bit
          * vmGen = ++fNextVmGen above guarantees Compute MEC emits an in-ring ENG1 VM flush
@@ -1838,6 +1950,7 @@ IOReturn GpuVmManager::tryBindClientVmid(uint32_t clientId, bool needMmhub,
         flushGfxhubTlbEng17(vmid);
         if (peerVmidToFlush != 0u)
             flushMmhubTlbEng17(peerVmidToFlush);
+        endTlbFlushInFlight(clientId, flushEpoch, true, peerVmidToFlush != 0u);
     }
     if (toRelease.count > 0u) {
         if (deferredReleaseOut && deferredReleaseOut->count == 0u)
@@ -1857,28 +1970,36 @@ void GpuVmManager::flushTlbIfDirty(uint32_t clientId, uint32_t vmid, bool isMmhu
     if (!fLock || clientId == 0 || clientId >= kMaxClients) return;
     bool needFlush = false;
     uint32_t peerVmidToFlush = 0u;
+    uint64_t flushEpoch = 0ull;
     PtRetireList toRelease{};
     IOLockLock(fLock);
     if (fClients[clientId].active) {
         ClientVm &c = fClients[clientId];
+        flushEpoch = c.clientEpoch;
         const bool retireReady = canReleaseRetiredMemory3(
             c.pendingRetire.retireGfxSeq, c.pendingRetire.retireCompSeq, c.pendingRetire.retireVcnSeq,
             gfxRetiredNow, compRetiredNow, vcnRetiredNow);
+        const bool effGfxDirty   = c.tlbDirty || (c.gfxTlbInFlight > 0u);
+        const bool effMmDirty    = c.mmTlbDirty || (c.mmTlbInFlight > 0u);
+        const bool effGfxFlushed = c.pendingRetire.tlbFlushed && (c.gfxTlbInFlight == 0u);
+        const bool effMmFlushed  = c.pendingRetire.mmTlbFlushed && (c.mmTlbInFlight == 0u);
         if (isMmhub && c.boundMmVmid == vmid) {
             const uint32_t gfxVmid = (c.boundVmid >= kFirstVmid && fVmidOwner[c.boundVmid - kFirstVmid] == clientId)
                                          ? c.boundVmid : 0u;
             const auto act = decideDualHubSubmitTlbAction(
-                c.mmTlbDirty, gfxVmid != 0u, c.tlbDirty,
+                effMmDirty, gfxVmid != 0u, effGfxDirty,
                 c.pendingRetire.count > 0u, retireReady,
-                c.pendingRetire.mmTlbFlushed, c.pendingRetire.tlbFlushed);
+                effMmFlushed, effGfxFlushed);
             if (act.flushPrimary) {
                 c.mmTlbDirty = false;
+                c.mmTlbInFlight++;
                 if (c.pendingRetire.count > 0u && !act.drainRetire)
                     c.pendingRetire.mmTlbFlushed = true;
                 needFlush = true;
             }
             if (act.flushOther && gfxVmid != 0u) {
                 c.tlbDirty = false;
+                c.gfxTlbInFlight++;
                 peerVmidToFlush = gfxVmid;
             }
             if (act.drainRetire) {
@@ -1890,17 +2011,19 @@ void GpuVmManager::flushTlbIfDirty(uint32_t clientId, uint32_t vmid, bool isMmhu
                                      fMmVmidOwner[c.boundMmVmid - kMmFirstVmid] == clientId)
                                         ? c.boundMmVmid : 0u;
             const auto act = decideDualHubSubmitTlbAction(
-                c.tlbDirty, mmVmid != 0u, c.mmTlbDirty,
+                effGfxDirty, mmVmid != 0u, effMmDirty,
                 c.pendingRetire.count > 0u, retireReady,
-                c.pendingRetire.tlbFlushed, c.pendingRetire.mmTlbFlushed);
+                effGfxFlushed, effMmFlushed);
             if (act.flushPrimary) {
                 c.tlbDirty = false;
+                c.gfxTlbInFlight++;
                 if (c.pendingRetire.count > 0u && !act.drainRetire)
                     c.pendingRetire.tlbFlushed = true;
                 needFlush = true;
             }
             if (act.flushOther && mmVmid != 0u) {
                 c.mmTlbDirty = false;
+                c.mmTlbInFlight++;
                 peerVmidToFlush = mmVmid;
             }
             if (act.drainRetire) {
@@ -1917,6 +2040,11 @@ void GpuVmManager::flushTlbIfDirty(uint32_t clientId, uint32_t vmid, bool isMmhu
     if (peerVmidToFlush != 0u) {
         if (isMmhub) flushGfxhubTlbEng17(peerVmidToFlush);
         else         flushMmhubTlbEng17(peerVmidToFlush);
+    }
+    if (needFlush || peerVmidToFlush != 0u) {
+        const bool didGfx = isMmhub ? (peerVmidToFlush != 0u) : needFlush;
+        const bool didMm  = isMmhub ? needFlush : (peerVmidToFlush != 0u);
+        endTlbFlushInFlight(clientId, flushEpoch, didGfx, didMm);
     }
     if (toRelease.count > 0u) {
         if (deferredReleaseOut && deferredReleaseOut->count == 0u)
@@ -1964,7 +2092,7 @@ void GpuVmManager::invalidateAllVmids() {
 void GpuVmManager::resetMmhubStateAfterWake() {
     if (!fLock) return;
     IOLockLock(fLock);
-    fMmhubOn = false;
+    __atomic_store_n(&fMmhubOn, false, __ATOMIC_RELEASE);
     fMmSavedValid = false;
     for (uint32_t i = 0; i < kMmNumVmids; i++) fMmVmidOwner[i] = 0u;
     for (uint32_t c = 1; c < kMaxClients; c++) {
@@ -1986,19 +2114,37 @@ uint32_t GpuVmManager::rebindActiveGfxVmidsAfterWake(bool hadVcnOff, bool forceR
     ScopedGfxAwake awake(fKmd->pm());
     for (uint32_t i = 0; i < kNumVmids; i++) {
         uint64_t rootPhys = 0ull;
+        uint64_t wakeEpoch = 0ull;
+        uint32_t wakeCid = 0u;
+        uint32_t mmVmidToFlush = 0u;
         bool isActive = false;
         fWakeRetire.count = 0u;
 
         IOLockLock(fLock);
         const uint32_t cid = fVmidOwner[i];
         if (cid > 0u && cid < kMaxClients && fClients[cid].active && fClients[cid].rootPtIdx > 0u) {
-            rootPhys = fPtPool[fClients[cid].rootPtIdx].phys;
+            ClientVm &c = fClients[cid];
+            rootPhys = fPtPool[c.rootPtIdx].phys;
+            wakeCid = cid;
+            wakeEpoch = c.clientEpoch;
             isActive = true;
-            fClients[cid].tlbDirty = false;
-            fClients[cid].vmGen = ++fNextVmGen;
-            if (fClients[cid].pendingRetire.count > 0u) {
-                fWakeRetire = fClients[cid].pendingRetire;
-                fClients[cid].pendingRetire = {};
+            c.tlbDirty = false;
+            c.gfxTlbInFlight++;
+            c.vmGen = ++fNextVmGen;
+            if (c.pendingRetire.count > 0u) {
+                fWakeRetire = c.pendingRetire;
+                c.pendingRetire = {};
+            }
+            /* P0-1: When VCN/MMHUB survived S0i3 in DPG-idle (!hadVcnOff), also flush any live
+             * MMHUB VMID before unwiring fWakeRetire so MMHUB TLB never retains stale PTEs! */
+            if (!hadVcnOff && c.mmhubBound && c.boundMmVmid >= kMmFirstVmid &&
+                c.boundMmVmid < kMmFirstVmid + kMmNumVmids &&
+                fMmVmidOwner[c.boundMmVmid - kMmFirstVmid] == cid &&
+                (c.mmTlbDirty || c.mmTlbInFlight > 0u ||
+                 (fWakeRetire.count > 0u && !fWakeRetire.mmTlbFlushed))) {
+                c.mmTlbDirty = false;
+                c.mmTlbInFlight++;
+                mmVmidToFlush = c.boundMmVmid;
             }
         }
         IOLockUnlock(fLock);
@@ -2017,6 +2163,9 @@ uint32_t GpuVmManager::rebindActiveGfxVmidsAfterWake(bool hadVcnOff, bool forceR
             rebound++;
         }
         flushGfxhubTlbEng17(vmid, /*allowDuringWake=*/true);
+        if (mmVmidToFlush != 0u)
+            flushMmhubTlbEng17(mmVmidToFlush, /*allowDuringWake=*/true);
+        endTlbFlushInFlight(wakeCid, wakeEpoch, true, mmVmidToFlush != 0u);
         releaseRetireList(fWakeRetire);
     }
     return rebound;
@@ -2051,24 +2200,52 @@ void GpuVmManager::configureMmhubVm(bool enable) {
     };
 
     if (!enable) {
-        const bool wasOn = fMmhubOn;
-        if (wasOn && fMmSavedValid && !fKmd->isSleeping()) {
+        bool doRestore = false;
+        uint32_t savedSnap[10]{};
+        if (fLock) IOLockLock(fLock);
+        const bool wasOn = __atomic_load_n(&fMmhubOn, __ATOMIC_ACQUIRE);
+        if (wasOn && fMmSavedValid) {
+            doRestore = true;
+            for (uint32_t i = 0; i < 10u; i++) savedSnap[i] = fMmSaved[i];
+        }
+        /* Detach all MMHUB bindings BEFORE wiping hardware VMID contexts (P0-5) */
+        for (uint32_t i = 0; i < kMmNumVmids; i++) fMmVmidOwner[i] = 0u;
+        for (uint32_t c = 1; c < kMaxClients; c++) {
+            fClients[c].boundMmVmid = 0u;
+            fClients[c].mmhubBound = false;
+            fClients[c].mmTlbDirty = true;
+            fClients[c].pendingRetire.mmTlbFlushed = false;
+        }
+        fMmSavedValid = false;
+        if (fLock) IOLockUnlock(fLock);
+
+        if (doRestore && !fKmd->isSleeping()) {
             for (uint32_t c = 1u; c < 16u; c++)
                 fKmd->wreg(ninpia::regs::kMmVmCtx0Cntl + c, 0u);
             for (uint32_t i = 0; i < 10u; i++)
-                fKmd->wreg(kMmSaveRegs[i], fMmSaved[i]);
+                fKmd->wreg(kMmSaveRegs[i], savedSnap[i]);
             fKmd->wreg(ninpia::regs::kMmVmL2Cntl2, 0x00000003u);
             flushMmhubTlbEng17(0u);
         }
-        resetMmhubStateAfterWake();
+        __atomic_store_n(&fMmhubOn, false, __ATOMIC_RELEASE);
         return;
     }
 
     if (fKmd->isSleeping()) return;
-    if (!fMmSavedValid) {
+    bool needSave = false;
+    if (fLock) IOLockLock(fLock);
+    needSave = !fMmSavedValid;
+    if (fLock) IOLockUnlock(fLock);
+    if (needSave) {
+        uint32_t snap[10]{};
         for (uint32_t i = 0; i < 10u; i++)
-            fMmSaved[i] = fKmd->rreg(kMmSaveRegs[i]);
-        fMmSavedValid = true;
+            snap[i] = fKmd->rreg(kMmSaveRegs[i]);
+        if (fLock) IOLockLock(fLock);
+        if (!fMmSavedValid) {
+            for (uint32_t i = 0; i < 10u; i++) fMmSaved[i] = snap[i];
+            fMmSavedValid = true;
+        }
+        if (fLock) IOLockUnlock(fLock);
     }
 
     /* Full clean-room MMHUB 3.0.1 GART/VM enable (MIT mmhub_v3_0_1):
@@ -2105,10 +2282,8 @@ void GpuVmManager::configureMmhubVm(bool enable) {
     fKmd->wreg(ninpia::regs::kMmVmL2Cntl2, 0x00000003u);
     fKmd->wreg(ninpia::regs::kMmVmMxL1TlbCntl, 0x00001859u);
 
-    fMmhubOn = true;
-    flushMmhubTlbEng17(0u);
-
-    /* Re-program any active MMHUB VMID bindings so cached clients never point at wiped contexts. */
+    /* P0-5: Re-program every active MMHUB VMID context BEFORE publishing fMmhubOn = true
+     * so concurrent submitIbs(VCN) can never observe fMmhubOn==true on a wiped CNTL=0 context! */
     uint64_t mmRoots[kMmNumVmids]{};
     IOLockLock(fLock);
     for (uint32_t i = 0; i < kMmNumVmids; i++) {
@@ -2120,8 +2295,17 @@ void GpuVmManager::configureMmhubVm(bool enable) {
     for (uint32_t i = 0; i < kMmNumVmids; i++) {
         if (mmRoots[i] != 0ull) {
             const uint32_t vmid = kMmFirstVmid + i;
-            programMmVmidRoot(vmid, mmRoots[i]);
-            flushMmhubTlbEng17(vmid);
+            const uint64_t baseAddr = (mmRoots[i] & 0x0000FFFFFFFFF000ull) | ninpia::regs::kPdeSysFlags;
+            fKmd->wreg(ninpia::regs::kMmVmCtx0BaseLo + vmid * 2u, static_cast<uint32_t>(baseAddr));
+            fKmd->wreg(ninpia::regs::kMmVmCtx0BaseLo + vmid * 2u + 1u, static_cast<uint32_t>(baseAddr >> 32));
+            fKmd->wreg(ninpia::regs::kMmVmCtx0Cntl + vmid, ninpia::regs::kGcVmCtxCntlDefault);
+        }
+    }
+    __atomic_store_n(&fMmhubOn, true, __ATOMIC_RELEASE);
+    flushMmhubTlbEng17(0u);
+    for (uint32_t i = 0; i < kMmNumVmids; i++) {
+        if (mmRoots[i] != 0ull) {
+            flushMmhubTlbEng17(kMmFirstVmid + i);
         }
     }
 }

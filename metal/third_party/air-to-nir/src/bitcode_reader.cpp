@@ -179,10 +179,20 @@ struct Record {
     size_t blob_len = 0;
 };
 
+constexpr size_t kMaxRecordVals = 262144u;
+constexpr size_t kMaxAbbrevOps = 1024u;
+constexpr size_t kMaxAbbrevsPerBlock = 4096u;
+constexpr uint32_t kMaxBlockDepth = 64u;
+constexpr size_t kMaxTypes = 262144u;
+constexpr size_t kMaxMetadata = 1048576u;
+
 class BitReader {
 public:
     BitReader(const uint8_t *data, size_t size)
-        : data_(data), size_(size), bitpos_(0), nbits_(size * 8) {}
+        : data_(data),
+          size_(size > (std::numeric_limits<size_t>::max() / 8u) ? 0u : size),
+          bitpos_(0),
+          nbits_(size_ * 8u) {}
 
     size_t bitpos() const { return bitpos_; }
     size_t nbits() const { return nbits_; }
@@ -288,11 +298,15 @@ public:
                 err = "truncated top-level subblock header";
                 return false;
             }
-            const size_t end_pos = br_.bitpos() + static_cast<size_t>(slen) * 32u;
-            if (end_pos > br_.nbits()) {
+            if (saw < 2u || saw > 32u) {
+                err = "invalid top-level subblock abbrev width";
+                return false;
+            }
+            if (slen > (br_.nbits() - br_.bitpos()) / 32u) {
                 err = "top-level subblock exceeds bitstream size";
                 return false;
             }
+            const size_t end_pos = br_.bitpos() + static_cast<size_t>(slen) * 32u;
             if (sid == BLK_STRTAB) {
                 if (!parse_strtab_block(static_cast<unsigned>(saw), end_pos, err)) return false;
             }
@@ -314,11 +328,15 @@ public:
                 err = "truncated subblock header";
                 return false;
             }
-            const size_t end_pos = br_.bitpos() + static_cast<size_t>(slen) * 32u;
-            if (end_pos > br_.nbits()) {
+            if (saw < 2u || saw > 32u) {
+                err = "invalid subblock abbrev width";
+                return false;
+            }
+            if (slen > (br_.nbits() - br_.bitpos()) / 32u) {
                 err = "subblock exceeds bitstream size";
                 return false;
             }
+            const size_t end_pos = br_.bitpos() + static_cast<size_t>(slen) * 32u;
             if (sid == BLK_MODULE) {
                 if (!parse_module_block(static_cast<unsigned>(saw), end_pos, err)) return false;
             } else {
@@ -358,10 +376,11 @@ private:
     std::vector<PendingOldMdValue> pending_old_md_values_;
     uint32_t mod_version_ = 0;
     size_t next_fn_body_idx_ = 0;
+    uint32_t block_depth_ = 0;
 
     bool parse_abbrev_def(AbbrevDef &def, std::string &err) {
         uint64_t num_ops = 0;
-        if (!br_.read_vbr(5, num_ops) || num_ops > 1024) {
+        if (!br_.read_vbr(5, num_ops) || num_ops == 0 || num_ops > kMaxAbbrevOps) {
             err = "invalid abbrev op count";
             return false;
         }
@@ -379,6 +398,8 @@ private:
                 if (enc == 1 || enc == 2) {
                     uint64_t data = 0;
                     if (!br_.read_vbr(5, data)) { err = "truncated abbrev width"; return false; }
+                    if (enc == 1 && data > 64u) { err = "invalid Fixed abbrev width"; return false; }
+                    if (enc == 2 && (data < 2u || data > 32u)) { err = "invalid Vbr abbrev width"; return false; }
                     def.ops.push_back({enc == 1 ? AbbrevOp::Fixed : AbbrevOp::Vbr, data});
                 } else if (enc == 3) {
                     def.ops.push_back({AbbrevOp::Array, 0});
@@ -393,6 +414,15 @@ private:
             }
         }
         return true;
+    }
+
+    static size_t abbrev_scalar_min_bits(const AbbrevOp &op) {
+        switch (op.kind) {
+            case AbbrevOp::Fixed: return static_cast<size_t>(op.val);
+            case AbbrevOp::Vbr:   return static_cast<size_t>(op.val);
+            case AbbrevOp::Char6: return 6u;
+            default:              return 0u;
+        }
     }
 
     bool read_abbrev_scalar(const AbbrevOp &op, uint64_t &out) {
@@ -417,6 +447,17 @@ private:
                 uint64_t n = 0;
                 if (!br_.read_vbr(6, n)) { err = "truncated Array len"; return false; }
                 const AbbrevOp &el = def.ops[i + 1];
+                if (el.kind == AbbrevOp::Array || el.kind == AbbrevOp::Blob) {
+                    err = "nested Array/Blob abbrev";
+                    return false;
+                }
+                const size_t min_bits = abbrev_scalar_min_bits(el);
+                const size_t rem_bits = br_.nbits() - br_.bitpos();
+                const size_t max_from_bits = (min_bits > 0u) ? (rem_bits / min_bits) : 4096u;
+                if (n > max_from_bits || n > kMaxRecordVals || rec.vals.size() > kMaxRecordVals - n) {
+                    err = "Array abbrev length exceeds bitstream/safety bounds";
+                    return false;
+                }
                 rec.vals.reserve(rec.vals.size() + static_cast<size_t>(n));
                 for (uint64_t k = 0; k < n; ++k) {
                     uint64_t v = 0;
@@ -428,6 +469,10 @@ private:
             } else if (op.kind == AbbrevOp::Blob) {
                 uint64_t n = 0;
                 if (!br_.read_vbr(6, n)) { err = "truncated Blob len"; return false; }
+                if (n > (br_.nbits() - br_.bitpos()) / 8u) {
+                    err = "Blob len exceeds bitstream size";
+                    return false;
+                }
                 if (!br_.read_blob(static_cast<size_t>(n), rec.blob_ptr)) {
                     err = "truncated Blob payload";
                     return false;
@@ -438,7 +483,13 @@ private:
                 uint64_t v = 0;
                 if (!read_abbrev_scalar(op, v)) { err = "truncated abbrev scalar"; return false; }
                 if (!got_code) { rec.code = static_cast<uint32_t>(v); got_code = true; }
-                else rec.vals.push_back(v);
+                else {
+                    if (rec.vals.size() >= kMaxRecordVals) {
+                        err = "record operand count exceeds safety limit";
+                        return false;
+                    }
+                    rec.vals.push_back(v);
+                }
                 i += 1;
             }
         }
@@ -449,6 +500,11 @@ private:
         uint64_t code = 0, nops = 0;
         if (!br_.read_vbr(6, code) || !br_.read_vbr(6, nops)) {
             err = "truncated unabbrev record";
+            return false;
+        }
+        const size_t max_from_bits = (br_.nbits() - br_.bitpos()) / 6u;
+        if (nops > max_from_bits || nops > kMaxRecordVals) {
+            err = "unabbrev operand count exceeds bitstream/safety bounds";
             return false;
         }
         rec.code = static_cast<uint32_t>(code);
@@ -467,6 +523,20 @@ private:
     template <typename SubblockFn, typename RecordFn>
     bool walk_block(uint32_t bid, unsigned abbrev_w, size_t end_pos,
                     SubblockFn &&on_subblock, RecordFn &&on_record, std::string &err) {
+        if (block_depth_ >= kMaxBlockDepth) {
+            err = "block nesting depth exceeds safety limit";
+            return false;
+        }
+        if (abbrev_w < 2u || abbrev_w > 32u) {
+            err = "invalid block abbrev width";
+            return false;
+        }
+        struct DepthGuard {
+            uint32_t &d;
+            explicit DepthGuard(uint32_t &r) : d(r) { ++d; }
+            ~DepthGuard() { --d; }
+        } guard(block_depth_);
+
         std::vector<AbbrevDef> local_abbrevs;
         auto it = blockinfo_abbrevs_.find(bid);
         if (it != blockinfo_abbrevs_.end()) local_abbrevs = it->second;
@@ -484,24 +554,27 @@ private:
                     err = "truncated nested subblock header";
                     return false;
                 }
-                const size_t sub_end = br_.bitpos() + static_cast<size_t>(slen) * 32u;
-                if (sub_end > end_pos) {
+                if (saw < 2u || saw > 32u) {
+                    err = "invalid nested subblock abbrev width";
+                    return false;
+                }
+                if (br_.bitpos() > end_pos || slen > (end_pos - br_.bitpos()) / 32u) {
                     err = "nested subblock overflows parent block";
                     return false;
                 }
+                const size_t sub_end = br_.bitpos() + static_cast<size_t>(slen) * 32u;
                 if (!on_subblock(static_cast<uint32_t>(sid), static_cast<unsigned>(saw), sub_end, err)) {
                     return false;
                 }
                 br_.seek_bits(sub_end);
             } else if (aid == 2) {
+                if (local_abbrevs.size() >= kMaxAbbrevsPerBlock) {
+                    err = "abbrev table exceeds safety limit";
+                    return false;
+                }
                 AbbrevDef def;
                 if (!parse_abbrev_def(def, err)) return false;
-                if (bid == BLK_BLOCKINFO) {
-                    // Caller handles BLOCKINFO separately
-                    local_abbrevs.push_back(std::move(def));
-                } else {
-                    local_abbrevs.push_back(std::move(def));
-                }
+                local_abbrevs.push_back(std::move(def));
             } else if (aid == 3) {
                 if (!read_unabbrev_record(rec, err)) return false;
                 if (!on_record(rec, err)) return false;
@@ -519,6 +592,10 @@ private:
     }
 
     bool parse_blockinfo_block(unsigned abbrev_w, size_t end_pos, std::string &err) {
+        if (abbrev_w < 2u || abbrev_w > 32u) {
+            err = "invalid BLOCKINFO abbrev width";
+            return false;
+        }
         uint32_t cur_bid = 0;
         Record rec;
         while (br_.bitpos() < end_pos) {
@@ -528,9 +605,14 @@ private:
                 if (!br_.align32()) return false;
                 return true;
             } else if (aid == 2) {
+                auto &vec = blockinfo_abbrevs_[cur_bid];
+                if (vec.size() >= kMaxAbbrevsPerBlock) {
+                    err = "BLOCKINFO abbrev count exceeds safety limit";
+                    return false;
+                }
                 AbbrevDef def;
                 if (!parse_abbrev_def(def, err)) return false;
-                blockinfo_abbrevs_[cur_bid].push_back(std::move(def));
+                vec.push_back(std::move(def));
             } else if (aid == 3) {
                 if (!read_unabbrev_record(rec, err)) return false;
                 if (rec.code == 1 && !rec.vals.empty()) {
@@ -600,9 +682,17 @@ private:
             BLK_TYPE_NEW, abbrev_w, end_pos,
             [&](uint32_t, unsigned, size_t, std::string &) { return true; },
             [&](const Record &rec, std::string &e) {
+                if (rec.code != TYPE_NUMENTRY && rec.code != TYPE_STRUCT_NAME &&
+                    mod_.types.size() >= kMaxTypes) {
+                    e = "TYPE_BLOCK exceeds safety limit";
+                    return false;
+                }
                 switch (rec.code) {
                     case TYPE_NUMENTRY:
-                        if (!rec.vals.empty()) mod_.types.reserve(static_cast<size_t>(rec.vals[0]) + 16);
+                        if (!rec.vals.empty()) {
+                            const size_t cap = static_cast<size_t>(std::min<uint64_t>(rec.vals[0], 65536u));
+                            mod_.types.reserve(cap + 16u);
+                        }
                         return true;
                     case TYPE_VOID:
                         mod_.types.push_back(make_type(TypeKind::Void));
@@ -637,7 +727,10 @@ private:
                         return true;
                     }
                     case TYPE_INTEGER: {
-                        if (rec.vals.empty()) { e = "TYPE_INTEGER missing width"; return false; }
+                        if (rec.vals.empty() || rec.vals[0] == 0 || rec.vals[0] > (1u << 23)) {
+                            e = "TYPE_INTEGER invalid width";
+                            return false;
+                        }
                         AirType t;
                         t.kind = TypeKind::Integer;
                         t.bit_width = static_cast<uint32_t>(rec.vals[0]);
@@ -934,6 +1027,12 @@ private:
                             e = "MD_STRINGS offset exceeds blob length";
                             return false;
                         }
+                        const size_t max_strings = (static_cast<size_t>(str_data_off) * 8u) / 6u;
+                        if (num_strings > max_strings || num_strings > kMaxMetadata ||
+                            mod_.metadata.size() > kMaxMetadata - num_strings) {
+                            e = "MD_STRINGS count exceeds blob/safety limit";
+                            return false;
+                        }
                         BitReader lbr(rec.blob_ptr, static_cast<size_t>(str_data_off));
                         size_t cur_off = static_cast<size_t>(str_data_off);
                         for (uint64_t i = 0; i < num_strings; ++i) {
@@ -1145,7 +1244,11 @@ private:
                 const uint32_t cur_vid = cur_next_vid();
                 switch (rec.code) {
                     case FN_DECLAREBLOCKS: {
-                        if (rec.vals.empty() || rec.vals[0] > 65536) {
+                        if (!fn->blocks.empty()) {
+                            e = "duplicate FN_DECLAREBLOCKS record";
+                            return false;
+                        }
+                        if (rec.vals.empty() || rec.vals[0] == 0 || rec.vals[0] > 65536) {
                             e = "invalid FN_DECLAREBLOCKS count";
                             return false;
                         }
@@ -1394,11 +1497,22 @@ private:
                             ptr_tid = op0_tid;
                         }
                         const uint32_t align_enc = static_cast<uint32_t>((align_flags & 0x1Fu) | ((align_flags >> 3) & 0xFFE0u));
+                        uint32_t decoded_align = 0u;
+                        if (align_enc == 0u) {
+                            decoded_align = 0u;
+                        } else if (align_enc <= 30u) {
+                            decoded_align = 1u << (align_enc - 1u);
+                        } else if (align_enc <= 33u) {
+                            decoded_align = 0u;
+                        } else {
+                            e = "INST_ALLOCA invalid alignment encoding";
+                            return false;
+                        }
                         AirInst inst;
                         inst.kind = InstKind::Alloca;
                         inst.type_id = ptr_tid;
                         inst.aux_type_id = alloc_tid;
-                        inst.alignment = align_enc ? (1u << (align_enc - 1u)) : 0;
+                        inst.alignment = decoded_align;
                         inst.operands = {size_val};
                         return emit_inst(std::move(inst), true, false);
                     }
@@ -1599,7 +1713,8 @@ private:
                         inst.type_id = static_cast<uint32_t>(rec.vals[0]);
                         for (size_t i = 1; i + 1 < rec.vals.size(); i += 2) {
                             const int64_t rel = decode_svbr(rec.vals[i]);
-                            const uint32_t val_id = static_cast<uint32_t>(static_cast<int64_t>(cur_vid) - rel);
+                            const uint32_t val_id = static_cast<uint32_t>(
+                                static_cast<uint64_t>(cur_vid) - static_cast<uint64_t>(rel));
                             const uint32_t bb_idx = static_cast<uint32_t>(rec.vals[i + 1]);
                             inst.phi.push_back({val_id, bb_idx});
                         }
@@ -1872,7 +1987,18 @@ private:
                         gv.addr_space = addr_space;
                         gv.is_const = is_const;
                         gv.init_val_id = init_id;
-                        gv.alignment = align_enc ? (1u << (align_enc - 1u)) : 0;
+                        uint32_t gv_align = 0u;
+                        if (align_enc == 0u) {
+                            gv_align = 0u;
+                        } else if (align_enc <= 30u) {
+                            gv_align = 1u << (align_enc - 1u);
+                        } else if (align_enc <= 33u) {
+                            gv_align = 0u;
+                        } else {
+                            e = "GLOBALVAR invalid alignment encoding";
+                            return false;
+                        }
+                        gv.alignment = gv_align;
                         if (sec_idx > 0 && sec_idx <= mod_.sections.size()) {
                             gv.section = mod_.sections[sec_idx - 1];
                         }
@@ -1940,6 +2066,7 @@ const AirInst *AirFunction::get_inst(uint32_t val_id) const {
     const auto &ref = local_values[lidx];
     if (ref.kind != ValueKind::Instruction || ref.index >= inst_locs.size()) return nullptr;
     const auto [bb, ii] = inst_locs[ref.index];
+    if (bb >= blocks.size() || ii >= blocks[bb].insts.size()) return nullptr;
     return &blocks[bb].insts[ii];
 }
 
@@ -2178,6 +2305,264 @@ uint32_t AirModule::struct_field_offset(uint32_t struct_tid, uint32_t field_idx)
     return off;
 }
 
+static bool has_non_ptr_type_cycle(const std::vector<AirType> &types, uint32_t id,
+                                   std::vector<uint8_t> &state) {
+    if (id >= types.size()) return false;
+    if (state[id] == 1u) return true;
+    if (state[id] == 2u) return false;
+    state[id] = 1u;
+    const AirType &t = types[id];
+    bool cyc = false;
+    if (t.kind == TypeKind::Array || t.kind == TypeKind::Vector) {
+        cyc = has_non_ptr_type_cycle(types, t.elem_type, state);
+    } else if (t.kind == TypeKind::Struct) {
+        for (uint32_t fid : t.fields) {
+            if (has_non_ptr_type_cycle(types, fid, state)) {
+                cyc = true;
+                break;
+            }
+        }
+    }
+    state[id] = 2u;
+    return cyc;
+}
+
+bool validate_air_module(const AirModule &mod, std::string &err) {
+    const size_t ntypes = mod.types.size();
+    if (ntypes == 0u) {
+        if (!mod.globals.empty() || !mod.functions.empty() ||
+            !mod.constants.empty() || !mod.values.empty()) {
+            err = "AirModule has entities with empty type table";
+            return false;
+        }
+        return true;
+    }
+
+    for (size_t i = 0; i < ntypes; ++i) {
+        const AirType &t = mod.types[i];
+        if (t.elem_type >= ntypes) {
+            err = "AirType has out-of-range elem_type ID";
+            return false;
+        }
+        switch (t.kind) {
+            case TypeKind::Pointer:
+                if (!t.is_opaque_ptr && t.elem_type >= ntypes) {
+                    err = "Pointer type has out-of-range pointee type ID";
+                    return false;
+                }
+                break;
+            case TypeKind::Array:
+                if (t.elem_type >= ntypes) {
+                    err = "Array type has out-of-range element type ID";
+                    return false;
+                }
+                break;
+            case TypeKind::Vector:
+                if (t.elem_type >= ntypes || t.count == 0u || t.count > 1024u) {
+                    err = "Vector type has invalid element type ID or lane count";
+                    return false;
+                }
+                break;
+            case TypeKind::Struct:
+                for (uint32_t fid : t.fields) {
+                    if (fid >= ntypes) {
+                        err = "Struct type has out-of-range field type ID";
+                        return false;
+                    }
+                }
+                break;
+            case TypeKind::Function:
+                if (t.elem_type >= ntypes) {
+                    err = "Function type has out-of-range return type ID";
+                    return false;
+                }
+                for (uint32_t fid : t.fields) {
+                    if (fid >= ntypes) {
+                        err = "Function type has out-of-range param type ID";
+                        return false;
+                    }
+                }
+                break;
+            default:
+                break;
+        }
+    }
+
+    std::vector<uint8_t> cyc_state(ntypes, 0u);
+    for (size_t i = 0; i < ntypes; ++i) {
+        if (cyc_state[i] == 0u && has_non_ptr_type_cycle(mod.types, static_cast<uint32_t>(i), cyc_state)) {
+            err = "cyclic non-pointer aggregate type in AirModule";
+            return false;
+        }
+    }
+
+    for (const auto &gv : mod.globals) {
+        if (gv.ptr_type_id >= ntypes || gv.value_type_id >= ntypes) {
+            err = "GlobalVar has out-of-range type ID";
+            return false;
+        }
+    }
+
+    for (const auto &c : mod.constants) {
+        if (c.type_id >= ntypes) {
+            err = "Constant has out-of-range type ID";
+            return false;
+        }
+    }
+
+    for (const auto &vr : mod.values) {
+        if (vr.type_id >= ntypes) {
+            err = "Module ValueRef has out-of-range type ID";
+            return false;
+        }
+        if (vr.kind == ValueKind::GlobalVar && vr.index >= mod.globals.size()) {
+            err = "Module ValueRef global index out of range";
+            return false;
+        }
+        if (vr.kind == ValueKind::Function && vr.index >= mod.functions.size()) {
+            err = "Module ValueRef function index out of range";
+            return false;
+        }
+        if (vr.kind >= ValueKind::ConstNull && vr.kind <= ValueKind::ConstInlineAsm &&
+            vr.index >= mod.constants.size()) {
+            err = "Module ValueRef constant index out of range";
+            return false;
+        }
+    }
+
+    for (const auto &fn : mod.functions) {
+        if (fn.func_type_id >= ntypes || fn.ptr_type_id >= ntypes) {
+            err = "Function has out-of-range type ID";
+            return false;
+        }
+        if (fn.arg_value_ids.size() != fn.arg_type_ids.size()) {
+            err = "Function arg value/type vector size mismatch";
+            return false;
+        }
+        for (uint32_t atid : fn.arg_type_ids) {
+            if (atid >= ntypes) {
+                err = "Function argument has out-of-range type ID";
+                return false;
+            }
+        }
+        for (const auto &lc : fn.local_constants) {
+            if (lc.type_id >= ntypes) {
+                err = "Local constant has out-of-range type ID";
+                return false;
+            }
+        }
+        for (const auto &lv : fn.local_values) {
+            if (lv.type_id >= ntypes) {
+                err = "Local ValueRef has out-of-range type ID";
+                return false;
+            }
+            if (lv.kind == ValueKind::Instruction && lv.index >= fn.inst_locs.size()) {
+                err = "Local ValueRef instruction index out of range";
+                return false;
+            }
+            if (lv.kind >= ValueKind::ConstNull && lv.kind <= ValueKind::ConstInlineAsm &&
+                lv.index >= fn.local_constants.size()) {
+                err = "Local ValueRef constant index out of range";
+                return false;
+            }
+        }
+        const size_t nbbs = fn.blocks.size();
+        for (const auto &[bb, ii] : fn.inst_locs) {
+            if (bb >= nbbs || ii >= fn.blocks[bb].insts.size()) {
+                err = "Function inst_locs entry out of range";
+                return false;
+            }
+        }
+        for (const auto &bb : fn.blocks) {
+            for (size_t inst_i = 0; inst_i < bb.insts.size(); ++inst_i) {
+                const auto &inst = bb.insts[inst_i];
+                if (inst.type_id >= ntypes) {
+                    err = "Instruction has out-of-range type ID";
+                    return false;
+                }
+                const bool is_term = (inst.kind == InstKind::Ret ||
+                                      inst.kind == InstKind::Br ||
+                                      inst.kind == InstKind::Switch ||
+                                      inst.kind == InstKind::Unreachable);
+                if (is_term && inst_i + 1u < bb.insts.size()) {
+                    err = "Terminator instruction in middle of basic block";
+                    return false;
+                }
+                size_t min_ops = 0u;
+                switch (inst.kind) {
+                    case InstKind::BinOp:
+                    case InstKind::Cmp:
+                    case InstKind::ExtractElement:
+                    case InstKind::InsertValue:
+                    case InstKind::Store:
+                    case InstKind::AtomicRmw:
+                        min_ops = 2u;
+                        break;
+                    case InstKind::Select:
+                    case InstKind::InsertElement:
+                    case InstKind::ShuffleVector:
+                    case InstKind::CmpXchg:
+                        min_ops = 3u;
+                        break;
+                    case InstKind::UnOp:
+                    case InstKind::Cast:
+                    case InstKind::ExtractValue:
+                    case InstKind::Alloca:
+                    case InstKind::Load:
+                    case InstKind::Gep:
+                    case InstKind::Switch:
+                        min_ops = 1u;
+                        break;
+                    default:
+                        min_ops = 0u;
+                        break;
+                }
+                if (inst.operands.size() < min_ops) {
+                    err = "Instruction missing required operands";
+                    return false;
+                }
+                if ((inst.kind == InstKind::Alloca || inst.kind == InstKind::Gep ||
+                     inst.kind == InstKind::Call) &&
+                    inst.aux_type_id >= ntypes) {
+                    err = "Instruction aux_type_id out of range";
+                    return false;
+                }
+                if (inst.kind == InstKind::CmpXchg) {
+                    const AirType &rt = mod.types[inst.type_id];
+                    if (rt.kind != TypeKind::Struct || rt.fields.size() < 2u) {
+                        err = "CmpXchg result type must be 2-field struct";
+                        return false;
+                    }
+                } else if (inst.kind == InstKind::Br) {
+                    if (inst.br_true_bb >= nbbs || (inst.br_is_cond && inst.br_false_bb >= nbbs)) {
+                        err = "Branch target basic block out of range";
+                        return false;
+                    }
+                } else if (inst.kind == InstKind::Switch) {
+                    if (inst.br_false_bb >= nbbs) {
+                        err = "Switch default basic block out of range";
+                        return false;
+                    }
+                    for (const auto &sc : inst.sw_cases) {
+                        if (sc.bb_idx >= nbbs) {
+                            err = "Switch case basic block out of range";
+                            return false;
+                        }
+                    }
+                } else if (inst.kind == InstKind::Phi) {
+                    for (const auto &pi : inst.phi) {
+                        if (pi.bb_idx >= nbbs) {
+                            err = "Phi incoming basic block out of range";
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
 bool parse_air_bitcode(const uint8_t *data, size_t size, AirModule &out, std::string &err) {
     out = AirModule{};
     const uint8_t *bc_ptr = nullptr;
@@ -2187,6 +2572,7 @@ bool parse_air_bitcode(const uint8_t *data, size_t size, AirModule &out, std::st
     }
     BitcodeParser parser(bc_ptr, bc_size, out);
     if (!parser.run(err)) return false;
+    if (!validate_air_module(out, err)) return false;
     out.precompute_type_layouts();
     return true;
 }
