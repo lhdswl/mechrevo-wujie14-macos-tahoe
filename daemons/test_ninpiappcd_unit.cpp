@@ -18,11 +18,11 @@ int main() {
     assert(evalBootBurst(1060, 1000) == false);
     assert(evalBootBurst(999, 1000) == false);
 
-    // 1b. Post-S0i3 wake burst window (0..14s -> true, >=15s or unset -> false)
+    // 1b. Post-S0i3 wake burst window (0..29s -> true, >=30s or unset -> false)
     assert(evalWakeBurst(2000, 0) == false);
     assert(evalWakeBurst(2000, 2000) == true);
-    assert(evalWakeBurst(2014, 2000) == true);
-    assert(evalWakeBurst(2015, 2000) == false);
+    assert(evalWakeBurst(2029, 2000) == true);
+    assert(evalWakeBurst(2030, 2000) == false);
     assert(evalWakeBurst(1999, 2000) == false);
 
     // 2. Virtual E-Core cluster selector parsing
@@ -185,6 +185,16 @@ int main() {
     assert(!evalVcnWatchdogTrigger(vstreak, vrec, 130, true));  // cooldown <60s
     assert(evalVcnWatchdogTrigger(vstreak, vrec, 170, true));   // >=60s -> recover again
 
-    printf("PASS: test_ninpiappcd_unit (all power/CLPC/GPU/RSMU/S0i3/ZC/VCN policy assertions passed)\n");
+    // 9. Issue #11 & #13: repair-all respects ctl/drr=0 and ctl/sleep-mode=shallow/display
+    auto rp_def = evalRepairAllPlan("auto", true, 48, "s0i3", true);
+    assert(rp_def.fb_drr == 1 && rp_def.drr_idle_hz == 48 && rp_def.dcn_s0i3 == 127);
+    auto rp_fixed_ext = evalRepairAllPlan("0", true, 60, "s0i3", true);
+    assert(rp_fixed_ext.fb_drr == 0 && rp_fixed_ext.drr_idle_hz == 60 && rp_fixed_ext.dcn_s0i3 == 127);
+    auto rp_novrr = evalRepairAllPlan("auto", false, 60, "shallow", true);
+    assert(rp_novrr.fb_drr == 0 && rp_novrr.dcn_s0i3 == 0);
+    auto rp_disp = evalRepairAllPlan("1", false, 60, "display", true);
+    assert(rp_disp.fb_drr == 1 && rp_disp.dcn_s0i3 == 0);
+
+    printf("PASS: test_ninpiappcd_unit (all power/CLPC/GPU/RSMU/S0i3/ZC/VCN/repair policy assertions passed)\n");
     return 0;
 }

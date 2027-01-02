@@ -52,7 +52,7 @@ clang -arch x86_64 -mmacosx-version-min=15.0 -std=c11 -O1 -g -fsanitize=address,
     "${ROOT}/vcn/test_vcn_dpb_bounds_unit.c" -o "${TMP_OUT}/test_ninpia_vcn_unit"
 "${TMP_OUT}/test_ninpia_vcn_unit"
 
-echo "=== [4/6] NinpiaMTLDriver 13 host unit tests (12 ASan+UBSan + linked .o ABI/KMD smoke) ==="
+echo "=== [4/6] NinpiaMTLDriver 14 host unit tests (13 ASan+UBSan + linked .o ABI/KMD smoke) ==="
 make -C "${ROOT}/metal" -j"$(sysctl -n hw.ncpu)" test-unit
 
 echo "=== [5/6] Kext KPI resolution vs macOS Tahoe KernelCollections & syntax/plist lint ==="

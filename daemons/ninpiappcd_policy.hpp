@@ -162,13 +162,13 @@ static inline bool evalBootBurst(int64_t now_epoch, int64_t boot_epoch) {
     return (up >= 0 && up < 60);
 }
 
-/* 15-second post-S0i3 wake burst window on Battery so WindowServer LockScreen shaders,
- * CoreWiFi re-association, and interactive password/app resume run at full burst clocks
- * before settling into the 15 W White-Mac quiet wall. */
+/* 30-second post-S0i3 wake burst window on Battery: spans 3s edp-on + 4s Wi-Fi + 12s RSMU
+ * wake_defer (4x3s ticks) + ~15s LockScreen/CoreDisplay/app resume storm so post-wake never
+ * hits the 15 W quiet wall early, then smoothly settles back to 15 W. */
 static inline bool evalWakeBurst(int64_t now_epoch, int64_t last_wake_epoch) {
     if (last_wake_epoch <= 0) return false;
     int64_t dt = now_epoch - last_wake_epoch;
-    return (dt >= 0 && dt < 15);
+    return (dt >= 0 && dt < 30);
 }
 
 static inline EcoreConfig parseEcoreConfig(const std::string &sel,
@@ -613,6 +613,34 @@ static inline bool evalVcnWatchdogTrigger(int &streak,
         return true;
     }
     return false;
+}
+
+struct RepairAllPlan {
+    int fb_drr = 1;
+    int drr_idle_hz = 48;
+    int dcn_s0i3 = 127;
+};
+
+/* Issue #11 & #13: repair-all must respect user ctl/drr=0 (fixed-refresh external
+ * displays) and ctl/sleep-mode=shallow|display (dcn_s0i3=0) instead of hardcoding
+ * fb_drr=1 / dcn_s0i3=127. Caller also invalidates last_drr_cfg & last_sleep_mode. */
+static inline RepairAllPlan evalRepairAllPlan(const std::string &drr_req,
+                                              bool panel_vrr_ok,
+                                              int panel_vrr_min_hz,
+                                              const std::string &sleep_req,
+                                              bool has_s0i3_kmd) {
+    RepairAllPlan rp{};
+    rp.drr_idle_hz = (panel_vrr_min_hz >= 48 && panel_vrr_min_hz <= 120) ? panel_vrr_min_hz : 48;
+    if (drr_req == "0") {
+        rp.fb_drr = 0;
+    } else if (drr_req == "1") {
+        rp.fb_drr = 1;
+    } else {
+        rp.fb_drr = panel_vrr_ok ? 1 : 0;
+    }
+    SleepPlan sp = evalSleepPlan(sleep_req, has_s0i3_kmd);
+    rp.dcn_s0i3 = sp.dcn_s0i3;
+    return rp;
 }
 
 } // namespace ninpia::ppcd

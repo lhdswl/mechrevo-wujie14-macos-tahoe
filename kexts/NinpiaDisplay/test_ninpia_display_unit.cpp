@@ -637,6 +637,46 @@ int main() {
         assert(!canCommitZcAfterPrepare(false, 3u, 3u, 2560u, 1600u, 2560u * 4u, bytes2560, 3360u, 2100u));
     }
 
-    std::printf("PASS: test_ninpia_display_unit (DRR v2.1 + VBL relax, MPCC OGAM v2 + MPC_OUT0_CSC, ZC VMID15, HW-Latched VSYNC + OTG Phase-Lock, BLON gate, PSR1 gate, Zero-Flash Wake/SurfSkip, AppleBacklightDisplay, WSAA/Sync, DSCL0 64p Universal HiDPI Scaler, Dynamic Native Panel + >=2GB VRAM, Wake Idempotency + Mode-Switch VMID15 Sync)\n");
+    /* 19. Hardware DCN OTG VBLANK Interrupt & Watchdog Fallback State Machine (Wave 3) */
+    {
+        /* All gates healthy -> arm HW VBL */
+        assert(shouldArmHwVbl(true, true, true, true, false, false, kWakeCurtainOff, false, true));
+        /* Any single safety gate off MUST disarm HW VBL */
+        assert(!shouldArmHwVbl(false, true,  true,  true,  false, false, kWakeCurtainOff,      false, true));
+        assert(!shouldArmHwVbl(true,  false, true,  true,  false, false, kWakeCurtainOff,      false, true));
+        assert(!shouldArmHwVbl(true,  true,  false, true,  false, false, kWakeCurtainOff,      false, true));
+        assert(!shouldArmHwVbl(true,  true,  true,  false, false, false, kWakeCurtainOff,      false, true));
+        assert(!shouldArmHwVbl(true,  true,  true,  true,  true,  false, kWakeCurtainOff,      false, true)); /* darkPower */
+        assert(!shouldArmHwVbl(true,  true,  true,  true,  false, true,  kWakeCurtainOff,      false, true)); /* stopping */
+        assert(!shouldArmHwVbl(true,  true,  true,  true,  false, false, kWakeCurtainFull,     false, true)); /* curtain=1 */
+        assert(!shouldArmHwVbl(true,  true,  true,  true,  false, false, kWakeCurtainBlonOnly, false, true)); /* curtain=2 */
+        assert(!shouldArmHwVbl(true,  true,  true,  true,  false, false, kWakeCurtainOff,      true,  true)); /* Battery 20Hz vbl_relax! */
+        assert(!shouldArmHwVbl(true,  true,  true,  true,  false, false, kWakeCurtainOff,      false, false)); /* no VBL listener */
+
+        /* Watchdog stall detection (> 60 ms silence triggers seamless SW fallback) */
+        const uint64_t t0 = 10000000000ull;
+        assert(!isHwVblStalled(false, t0 + 100000000ull, t0));
+        assert(!isHwVblStalled(true,  t0 + 50000000ull,  t0)); /* 50 ms OK */
+        assert(!isHwVblStalled(true,  t0 + kHwVblStaleNs, t0)); /* exact boundary OK */
+        assert(isHwVblStalled(true,   t0 + kHwVblStaleNs + 1ull, t0)); /* >60 ms stalled! */
+        assert(selectHwVblWatchdogNs(false) == kHwVblFirstProofNs); /* 80 ms initial proof */
+        assert(selectHwVblWatchdogNs(true)  == kHwVblWatchdogNs);   /* 250 ms steady-state */
+    }
+
+    /* 20. Issue #12 (DCN VM L1 TLB 0x3B03 teardown) & Issue #8 (Shutdown/Restart VMID15 drain) */
+    {
+        assert(!shouldReturnToHomeLinear(false, false, false, false));
+        assert(shouldReturnToHomeLinear(true,  false, false, false));
+        assert(shouldReturnToHomeLinear(false, true,  false, false));
+        assert(shouldReturnToHomeLinear(false, false, true,  false)); /* lingering 0x3B03!=0 forces returnToHome */
+        assert(shouldReturnToHomeLinear(false, false, false, true));
+
+        assert(isShutdownPowerSpecifier(kPowerMsgWillPowerOff));
+        assert(isShutdownPowerSpecifier(kPowerMsgWillRestart));
+        assert(!isShutdownPowerSpecifier(0xe0000280u)); /* kIOMessageSystemWillSleep is NOT shutdown */
+        assert(!isShutdownPowerSpecifier(0u));
+    }
+
+    std::printf("PASS: test_ninpia_display_unit (DRR v2.1 + VBL relax + HW DCN VBL Watchdog, MPCC OGAM v2 + MPC_OUT0_CSC, ZC VMID15 + L1 TLB/Shutdown Drain, HW-Latched VSYNC + OTG Phase-Lock, BLON gate, PSR1 gate, Zero-Flash Wake/SurfSkip, AppleBacklightDisplay, WSAA/Sync, DSCL0 64p Universal HiDPI Scaler, Dynamic Native Panel + >=2GB VRAM, Wake Idempotency + Mode-Switch VMID15 Sync)\n");
     return 0;
 }

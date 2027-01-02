@@ -21,9 +21,9 @@ namespace ninpia::kmd {
 class GpuVmManager {
 public:
     static constexpr uint32_t kMaxClients     = 64u;
-    static constexpr uint32_t kMaxPtPages     = 4096u;
-    static constexpr uint32_t kPtHashSize     = 8192u; /* Power-of-2 open-addressed PA->idx hash (load <= 0.5) */
-    static constexpr uint32_t kPtCacheCap     = 512u;  /* Persistent 4 KiB PT free-pool (2 MiB wired RAM) */
+    static constexpr uint32_t kDefaultPtPages = 16384u;
+    static constexpr uint32_t kDefaultPtHash  = 32768u;
+    static constexpr uint32_t kDefaultPtCache = 1024u;
     static constexpr uint64_t kMaxRetireBytes = 128ull << 20; /* 128 MiB deferred-BO cap */
     static constexpr uint32_t kFirstVmid      = 8u;
     static constexpr uint32_t kNumVmids       = 8u;  /* GFXHUB VMIDs 8..15 */
@@ -41,6 +41,8 @@ public:
         uint64_t retireCompSeq{0};
         uint64_t retireVcnSeq{0};
         uint32_t count{0};
+        bool     tlbFlushed{false};
+        bool     mmTlbFlushed{false};
     };
 
     enum SeqQueue : uint8_t {
@@ -90,8 +92,10 @@ public:
     /* Diagnostics */
     UmaPools umaPools() const;
     uint64_t gttUsedBytes() const { return fWiredBytes; }
+    uint64_t hostImportBytes() const { return fHostImportBytes; }
     uint64_t ptUsedCount() const { return fPtUsed; }
-    uint64_t ptCapCount() const { return kMaxPtPages; }
+    uint64_t ptCapCount() const { return fPtCap; }
+    uint64_t ptSweptCount() const { return fPtSwept; }
     uint32_t tlbFlushes() const { return fTlbFlushes; }
     uint32_t tlbDeferred() const { return fTlbDeferred; }
     uint32_t tlbCoalesced() const { return fTlbCoalesced; }
@@ -140,6 +144,9 @@ private:
         uint64_t  phys{0};
         uint32_t  liveCount{0};
         uint32_t  ownerClient{0};
+        uint16_t  parentIdx{0};
+        uint16_t  parentSlot{0};
+        uint8_t   level{0}; /* 3=PDB2 root, 2=PDB1, 1=PDB0, 0=leaf PTB */
         bool      inUse{false};
     };
 
@@ -170,7 +177,8 @@ private:
     void ptHashInsertLocked(uint64_t pa, uint16_t idx);
     void ptHashRemoveLocked(uint64_t pa, uint16_t idx);
     int  ptHashFindLocked(uint64_t pa) const;
-    int  allocPtPage(uint32_t ownerClient);
+    uint32_t sweepEmptyPtsLocked(uint32_t maxReclaim, uint32_t protectA = 0u, uint32_t protectB = 0u);
+    int  allocPtPage(uint32_t ownerClient, uint32_t protectA = 0u, uint32_t protectB = 0u);
     void freePtPage(int idx);
     void detachPtPageLocked(int idx, PtRetireList &retire);
     void waitClientSeqs(uint64_t gfxSeq, uint64_t compSeq, uint64_t vcnSeq, uint64_t timeoutNs) const;
@@ -190,11 +198,16 @@ private:
     IOLock    *fMmTlbLock{nullptr};
     mutable volatile int32_t fVmHwActive{0};
     ClientVm   fClients[kMaxClients]{};
-    PtNode     fPtPool[kMaxPtPages]{};
-    uint16_t   fPtHash[kPtHashSize]{};
-    CachedPt   fPtFreeCache[kPtCacheCap]{};
+    PtNode    *fPtPool{nullptr};
+    uint16_t  *fPtHash{nullptr};
+    CachedPt  *fPtFreeCache{nullptr};
+    uint32_t   fPtCap{kDefaultPtPages};
+    uint32_t   fPtHashSize{kDefaultPtHash};
+    uint32_t   fPtReclaimWatermark{12288u};
+    uint32_t   fPtCacheCap{kDefaultPtCache};
     uint32_t   fPtFreeCount{0};
     uint32_t   fNextPtCursor{1};
+    uint32_t   fSweepPtCursor{1};
     PtRetireList fWakeRetire{};
     uint32_t   fVmidOwner[kNumVmids]{};
     uint32_t   fNextVmidRr{0};
@@ -209,8 +222,10 @@ private:
     uint32_t fMmSaved[10]{};
 
     uint64_t fWiredBytes{0};
+    uint64_t fHostImportBytes{0};
     uint64_t fPtUsed{0};
     uint64_t fPtReclaimed{0};
+    uint64_t fPtSwept{0};
     uint64_t fPtCacheHits{0};
     uint64_t fFragPages{0};
     uint64_t fContigOk{0};

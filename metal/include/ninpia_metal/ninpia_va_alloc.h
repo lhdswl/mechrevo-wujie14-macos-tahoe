@@ -54,6 +54,16 @@ void ninpia_va_alloc_destroy(ninpia_va_alloc_t *alloc);
 int ninpia_va_alloc_range(ninpia_va_alloc_t *alloc, uint64_t size, uint64_t align, uint64_t *out_va);
 
 /*
+ * Size-segregated first-fit allocation preferring addresses >= `min_va` (falls back
+ * to full-arena first-fit from `alloc->base` if no extent >= `min_va` satisfies
+ * the request). Keeps small long-lived allocations densely packed at the bottom
+ * of the arena while large/transient buffers & IOSurfaces live above `min_va`
+ * inside the same 1 GiB PDB0 directory.
+ */
+int ninpia_va_alloc_range_from(ninpia_va_alloc_t *alloc, uint64_t size, uint64_t align,
+                               uint64_t min_va, uint64_t *out_va);
+
+/*
  * Return [va, va + size) to the free list, coalescing with adjacent extents.
  * Strictly rejects 0 size, unaligned va/size, out-of-bounds, and any
  * overlap/double-free with EINVAL. Returns ENOMEM if a split node cannot be

@@ -97,6 +97,7 @@ wake_vcn() {
             "${BRINGUP}" vcn "${BASE}/fw" >> "$L" 2>&1 || true
             if [ "$(sysctl -n debug.ninpia_vcn 2>/dev/null || echo 0)" = "1" ] && [ "${MMVM_WAS}" = "1" ]; then
                 sysctl -w debug.ninpia_mmvm=1 >> "$L" 2>&1 || true
+                "$P" vcn-prime >> "$L" 2>&1 || true
             fi
         fi
     fi

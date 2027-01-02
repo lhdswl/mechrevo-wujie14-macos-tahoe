@@ -227,10 +227,10 @@ def check_cli_contracts() -> None:
     dmub_cmds = set(re.findall(r'strcmp\((?:argv\[1\]|cmd),\s*"([^"]+)"\)', dmub_txt))
     s0ixd_flags = set(re.findall(r'strcmp\(argv\[1\],\s*"(--[^"]+)"\)', s0ixd_txt))
 
-    for req in ("info", "regs", "wreg", "smu", "loadfw", "psp-load", "claim"):
+    for req in ("info", "regs", "wreg", "smu", "loadfw", "psp-load", "vcn-prime", "claim"):
         if req not in ctl_cmds:
             err(f"CLI: ninpiactl missing required command '{req}'")
-    for req in ("start", "edpsave", "edpsuspend", "edpclks", "edppwm", "edpvdd", "edpwarmup",
+    for req in ("start", "edpsave", "edpsuspend", "edpclks", "dcfrelax", "edppwm", "edpvdd", "edpwarmup",
                 "edpglobals", "edpdccg", "edptrain", "edpblack", "edppostplane", "edpkick", "edpbl"):
         if req not in dmub_cmds:
             err(f"CLI: ninpiadmub missing required S0i3 command '{req}'")
@@ -388,6 +388,15 @@ def check_safety_and_invariants() -> None:
         err("KMD-MSI GUARD: NinpiaKmdService.cpp must save/restore GPU PCIe MSI capability across deep S0i3")
     if "isMsiProvenSinceWake(" not in rings_txt:
         err("KMD-MSI GUARD: NinpiaRings.cpp::waitSequence() must require post-wake MSI proof via isMsiProvenSinceWake()")
+    if "classifyIhIvDw0(" not in rings_txt or "shouldWakeGpuOnIhDrain(" not in rings_txt:
+        err("HW-VBL MSI-ISOLATION GUARD: NinpiaRings.cpp::drainIhRing() must classify DCN VBL IVs via classifyIhIvDw0/shouldWakeGpuOnIhDrain without advancing fIrqCount")
+    if "encodeOtgVblIrqDisable(" not in smupm_txt:
+        err("HW-VBL S0I3 GUARD: NinpiaSmuPm.cpp::dcnS0i3Sleep() must defensively mask & clear OTG VUPDATE_NO_LOCK IRQs before DCN shutdown")
+    if "shouldArmHwVbl(" not in fb_txt or "isHwVblStalled(" not in fb_txt or "disarmHwVblLocked(" not in fb_txt:
+        err("HW-VBL DISPLAY GUARD: NinpiaFramebuffer.cpp must gate HW VBL via shouldArmHwVbl/isHwVblStalled/disarmHwVblLocked")
+    gpuvm_txt = (ROOT / "kexts/NinpiaKMD/NinpiaGpuVm.cpp").read_text()
+    if "computePtPoolConfig(" not in gpuvm_txt or "sweepEmptyPtsLocked(" not in gpuvm_txt or "decideSubmitTlbAction(" not in gpuvm_txt:
+        err("GPUVM-PT-POOL GUARD: NinpiaGpuVm.cpp must use computePtPoolConfig, sweepEmptyPtsLocked, and decideSubmitTlbAction")
 
     # Metal incremental build hygiene guard: Makefile must include .d files AND zero stale .o files allowed!
     mtl_mk = (ROOT / "metal/Makefile").read_text()
@@ -425,6 +434,28 @@ def check_safety_and_invariants() -> None:
         err("S0IX-FSM-LID GUARD: daemons/ninpia_s0ix_fsm.h must promote DarkWake -> FullWake when saw_lid_closed && lid is now open")
     if "lowpowermode" not in ppcd or "auto-boost" not in ppcd:
         err("LPM/BOOST GUARD: daemons/ninpiappcd.sh must support ctl/lpm and ctl/auto-boost (VCN/heavy-GPU battery boost)")
+    dmub_src = (ROOT / "tools/ninpiadmub.c").read_text()
+    m_edpclks = re.search(r"static int edp_clks\(void\)\s*\{([^}]*)\}", dmub_src, re.S)
+    if not m_edpclks or "vbios_smu_send(0x07, 400);" not in m_edpclks.group(1) or "vbios_smu_send(0x08, 100);" not in m_edpclks.group(1):
+        err("DCFCLK-IDLE GUARD: tools/ninpiadmub.c edp_clks() must set DCFCLK=400 / DeepSleepDCFCLK=100 MHz (matching NinpiaSmuPm dcnS0i3Wake, never 1200/400)")
+    streams_sh = (ROOT / "display/ninpia_streams.sh").read_text()
+    if "dcfrelax" not in streams_sh:
+        err("DCFCLK-EXT-OFF GUARD: display/ninpia_streams.sh must invoke ninpiadmub dcfrelax when only internal eDP is active (m == 1)")
+    boot_sh = (ROOT / "daemons/ninpiaboot.sh").read_text()
+    if "vcn-prime" not in boot_sh or "dcfrelax" not in boot_sh:
+        err("COLD-BOOT-POWER GUARD: daemons/ninpiaboot.sh must invoke ninpiactl vcn-prime and ninpiadmub dcfrelax on cold boot")
+    if 'SLEEP_MODE_REQ' not in boot_sh or '${CTL}/sleep-mode' not in boot_sh:
+        err("ISSUE-13 GUARD: daemons/ninpiaboot.sh must honor ${CTL}/sleep-mode before arming debug.ninpia_pm_dcn_s0i3=127")
+    if "evalRepairAllPlan(" not in ppcd_cpp or "gSt.last_drr_cfg.clear()" not in ppcd_cpp or "gSt.last_sleep_mode.clear()" not in ppcd_cpp:
+        err("ISSUE-11 GUARD: daemons/ninpiappcd.cpp::applyRepair() must honor ctl/drr & ctl/sleep-mode via evalRepairAllPlan() and clear last_drr_cfg + last_sleep_mode")
+    if "shouldReturnToHomeLinear(" not in fb_txt or "kDcnHubp0MxL1TlbCntl + stride, 0u" not in fb_txt:
+        err("ISSUE-12 GUARD: NinpiaFramebuffer.cpp::returnToHomeLocked() must disable HUBP DCN VM L1 TLB (0x3B03=0) and clear DCN_VM_FAULT_CNTL")
+    if "checkZcFaultLocked() || !ensureZcVmReadyLocked()" in fb_txt:
+        err("ISSUE-12 GUARD: NinpiaFramebuffer.cpp::tryPresentSurfaceZeroCopy() must call !ensureZcVmReadyLocked() BEFORE checkZcFaultLocked()")
+    if "void NinpiaAMDFramebuffer::systemWillShutdown(" not in fb_txt or "isShutdownPowerSpecifier(" not in fb_txt:
+        err("ISSUE-8 SHUTDOWN GUARD: NinpiaFramebuffer.cpp must override systemWillShutdown() to drain VMID15 before shutdown/restart")
+    if "gShallowZcWas" not in s0ixd:
+        err("ISSUE-8 SHALLOW GUARD: daemons/ninpias0ixd.c must drain debug.ninpia_fb_zerocopy before shallow sleep and re-arm cleanly after wake")
     obj_dir = ROOT / "build/obj/NinpiaMTLDriver"
     mtl_bin = ROOT / "build/NinpiaMTLDriver.bundle/Contents/MacOS/NinpiaMTLDriver"
     if obj_dir.is_dir():

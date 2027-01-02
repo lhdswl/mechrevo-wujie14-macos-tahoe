@@ -184,6 +184,15 @@ if [[ ! -e "${BASE}/gfxoff-off" ]]; then
     sysctl -w debug.ninpia_pm_gfxoff=1 debug.ninpia_pm_mode=3 debug.ninpia_irq_fence=1 >/dev/null 2>&1 || true
 fi
 
+# Prime VCN 4.0.2 SMU_DPM_IF (releases cold-boot VCLK=2400/DCLK=2057 -> 800/800 MHz) and
+# relax UEFI BIOS GOP DCFCLK/DeepSleepDCFCLK to 400/100 MHz so cold-boot VDDCR_SOC idles ~0.5 W.
+if [[ "$(sysctl -n debug.ninpia_vcn 2>/dev/null || echo 0)" -eq 1 ]]; then
+    "${BIN}/ninpiactl" vcn-prime >/dev/null 2>&1 || true
+fi
+if [[ -x "${BIN}/ninpiadmub" ]]; then
+    "${BIN}/ninpiadmub" dcfrelax >/dev/null 2>&1 || true
+fi
+
 # 7. Fast 15-second WindowServer stability gate (after live frame confirmation) before arming S0i3 DCN
 if [[ "${M2}" -eq 1 ]]; then
     for ((t = 0; t < 15; t += 3)); do
@@ -197,7 +206,14 @@ if [[ "${M2}" -eq 1 ]]; then
     [[ -e "${BASE}/boot-m2" ]] && nvram ninpiafb-boot=1 && nv_commit
 fi
 
-sysctl -w debug.ninpia_pm_dcn_s0i3=127 >/dev/null 2>&1 || true
+# Honor ctl/sleep-mode (Issue #13): only arm DCN S0i3=127 when sleep-mode is s0i3 (or unset);
+# never overwrite shallow/display policy (dcn_s0i3=0) set earlier by ninpiappcd.
+SLEEP_MODE_REQ="$(tr -d '[:space:]' < "${CTL}/sleep-mode" 2>/dev/null || true)"
+if [[ -z "${SLEEP_MODE_REQ}" || "${SLEEP_MODE_REQ}" == "s0i3" ]]; then
+    sysctl -w debug.ninpia_pm_dcn_s0i3=127 >/dev/null 2>&1 || true
+else
+    sysctl -w debug.ninpia_pm_dcn_s0i3=0 >/dev/null 2>&1 || true
+fi
 rm -f "${MARK}"
 sync
 echo "=== [$(date '+%Y-%m-%d %H:%M:%S')] ninpiaboot finished cleanly (iop_ok=$(sysctl -n debug.ninpia_disp_iop_ok 2>/dev/null || echo 0)) ==="

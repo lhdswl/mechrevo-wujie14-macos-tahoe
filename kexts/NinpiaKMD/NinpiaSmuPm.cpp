@@ -827,6 +827,19 @@ void SmuPmEngine::dcnS0i3Sleep() {
     fSavedDispClkZeroed = false;
     if (mask == 0u) return;
 
+    /* Defensively mask & W1C-clear all 4 OTG VUPDATE_NO_LOCK IRQs before shutting down DCN
+     * so no pending OTG interrupt can block SMU DISPLAY idlemask bit 5 during S0i3. */
+    for (uint32_t h = 0u; h < 4u; h++) {
+        const uint32_t reg = ninpia::regs::kDcnOtg0GlobalSyncStatus + h * ninpia::regs::kDcnOtgStride;
+        const uint32_t cur = fKmd->rreg(reg);
+        if (cur != 0xFFFFFFFFu &&
+            (cur & (ninpia::regs::kDcnOtgVupdateNoLockIntEn |
+                    ninpia::regs::kDcnOtgVupdateNoLockOccurred |
+                    ninpia::regs::kDcnOtgVupdateNoLockIntSts)) != 0u) {
+            fKmd->wreg(reg, encodeOtgVblIrqDisable(cur));
+        }
+    }
+
     uint32_t rcPacked = 0u, resp = 0u, out = 0u;
     if (mask & 0x01u) {
         fSavedHubp0Cntl = fKmd->rreg(ninpia::regs::kDcnHubp0Cntl);

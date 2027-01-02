@@ -14,6 +14,7 @@
 #include <IOKit/IOLocks.h>
 #include <kern/thread_call.h>
 #include "ninpia/NinpiaAmdRegs.h"
+#include "ninpia/NinpiaDisplayLink.h"
 #include "ninpia/NinpiaExtFbAbi.h"
 #include "NinpiaDisplayPolicies.hpp"
 #include "NinpiaScaleTables.hpp"
@@ -77,6 +78,7 @@ public:
     IOReturn unregisterInterrupt(void *interruptRef) override;
     IOReturn setInterruptState(void *interruptRef, UInt32 state) override;
     IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) override;
+    void     systemWillShutdown(IOOptionBits specifier) override;
     IOReturn doI2CRequest(UInt32 bus, IOI2CBusTiming *timing, IOI2CRequest *request) override;
 
     /* Clean-room scanout & display control hooks used by NinpiaAccelerator & NinpiaBacklight */
@@ -139,6 +141,12 @@ public:
     bool     vblRelaxed() const { return __atomic_load_n(&fVblRelaxed, __ATOMIC_ACQUIRE); }
     uint32_t vblRelaxEnters() const { return fVblRelaxEnters; }
     uint32_t vblRelaxExits() const { return fVblRelaxExits; }
+    bool     hwVblArmed() const { return __atomic_load_n(&fHwVblArmed, __ATOMIC_ACQUIRE); }
+    uint64_t hwVblIrqs() const { return __atomic_load_n(&fHwVblIrqs, __ATOMIC_RELAXED); }
+    uint32_t hwVblFallbacks() const { return fHwVblFallbacks; }
+    IOPCIDevice *pciDevice() const { return fPci; }
+    void     syncHwVblSysctlChanged(bool enable);
+    static void onKmdHwVbl(uint32_t headMask);
     bool     cscActive() const { return fCscActive; }
     bool     cscBankB() const { return fCscBankB; }
     uint32_t cscApplies() const { return fCscApplies; }
@@ -224,6 +232,10 @@ private:
     void     completeWakeReveal(bool timedOut);
     void     startVblTimer();
     void     stopVblTimer();
+    void     deliverVblInterrupts();
+    bool     armHwVblLocked(uint64_t nowNs);
+    void     disarmHwVblLocked();
+    static void onHwVblDispatch(thread_call_param_t p0, thread_call_param_t p1);
     static void onVblTimer(thread_call_param_t p0, thread_call_param_t p1);
     static void onHoldTimeout(thread_call_param_t p0, thread_call_param_t p1);
     static void onRevealTimeout(thread_call_param_t p0, thread_call_param_t p1);
@@ -265,6 +277,7 @@ private:
     NinpiaBacklight *fBacklight{nullptr};
     IONotifier      *fFbNotify{nullptr};
     thread_call_t    fVblCall{nullptr};
+    thread_call_t    fHwVblCall{nullptr};
     thread_call_t    fHoldCall{nullptr};
     thread_call_t    fRevealCall{nullptr};
     thread_call_t    fBlSaveCall{nullptr};
@@ -338,6 +351,12 @@ private:
     uint32_t fDrrApplies{0}, fDrrDrops{0}, fDrrSnaps{0};
     uint32_t fVblRelaxEnters{0}, fVblRelaxExits{0};
     uint32_t fVblPhaseLocks{0};
+    volatile bool     fHwVblArmed{false};
+    uint64_t          fHwVblArmNs{0};
+    volatile uint64_t fLastHwVblAbs{0};
+    volatile uint64_t fHwVblIrqs{0};
+    uint32_t          fHwVblFallbacks{0};
+    volatile int32_t  fVblSlotEnabledCount{0};
 
     /* MPC_OUT0_CSC zero-FPU hardware 3x4 color matrix state */
     bool     fCscBankB{false};

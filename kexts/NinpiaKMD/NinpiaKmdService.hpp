@@ -20,7 +20,7 @@
 #include "ninpia/NinpiaDisplayLink.h"
 #include "NinpiaKmdPolicies.hpp"
 
-static constexpr uint32_t kNinpiaKmdBuild = 112u;
+static constexpr uint32_t kNinpiaKmdBuild = 113u;
 
 namespace ninpia::kmd {
 class GpuVmManager;
@@ -75,6 +75,8 @@ public:
 
     static NinpiaKMD *instance();
     static int openProxyUserClient(void *owningTask, void **outUserClient);
+    static int registerHwVblCallback(NinpiaHwVblFn cb, int queryOnly);
+    static int controlHwVblIrq(uint32_t head, int enable);
 
 private:
     void readFbLayout();

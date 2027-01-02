@@ -38,6 +38,21 @@ bool GpuVmManager::init() {
     fTlbLock = IOLockAlloc();
     fMmTlbLock = IOLockAlloc();
     if (!fLock || !fTlbLock || !fMmTlbLock) return false;
+
+    const PtPoolConfig ptCfg = computePtPoolConfig(umaPools().gttCap);
+    fPtCap = ptCfg.maxPtPages;
+    fPtHashSize = ptCfg.hashSize;
+    fPtReclaimWatermark = ptCfg.reclaimWatermark;
+    fPtCacheCap = ptCfg.cacheCap;
+
+    fPtPool = static_cast<PtNode *>(IOMallocZero(sizeof(PtNode) * fPtCap));
+    fPtHash = static_cast<uint16_t *>(IOMallocZero(sizeof(uint16_t) * fPtHashSize));
+    fPtFreeCache = static_cast<CachedPt *>(IOMallocZero(sizeof(CachedPt) * fPtCacheCap));
+    if (!fPtPool || !fPtHash || !fPtFreeCache) {
+        teardown();
+        return false;
+    }
+
     fFaultPage = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
         kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous, 4096u, 0x0000FFFFFFFFF000ull);
     if (fFaultPage) {
@@ -55,7 +70,15 @@ void GpuVmManager::teardown() {
     if (fLock) IOLockLock(fLock);
     for (uint32_t i = 0; i < kMaxClients; i++) {
         if (fClients[i].active) {
-            releaseRetireList(fClients[i].pendingRetire);
+            PtRetireList &pr = fClients[i].pendingRetire;
+            for (uint32_t r = 0; r < pr.count; r++) {
+                if (pr.bufs[r]) {
+                    pr.bufs[r]->complete();
+                    pr.bufs[r]->release();
+                    pr.bufs[r] = nullptr;
+                }
+            }
+            pr = {};
             if (fClients[i].bos) {
                 for (uint32_t h = 0; h < NINPIA_MAX_BOS; h++) {
                     if (fClients[i].bos[h].inUse && fClients[i].bos[h].mem) {
@@ -69,25 +92,38 @@ void GpuVmManager::teardown() {
             fClients[i].active = false;
         }
     }
-    for (uint32_t i = 0; i < kMaxPtPages; i++) {
-        if (fPtPool[i].inUse) {
-            if (fPtPool[i].buf) {
-                fPtPool[i].buf->complete();
-                fPtPool[i].buf->release();
+    if (fPtPool) {
+        for (uint32_t i = 0; i < fPtCap; i++) {
+            if (fPtPool[i].inUse) {
+                if (fPtPool[i].buf) {
+                    fPtPool[i].buf->complete();
+                    fPtPool[i].buf->release();
+                }
+                fPtPool[i] = {};
             }
-            fPtPool[i] = {};
         }
+        IOFree(fPtPool, sizeof(PtNode) * fPtCap);
+        fPtPool = nullptr;
     }
-    bzero(fPtHash, sizeof(fPtHash));
-    for (uint32_t i = 0; i < fPtFreeCount; i++) {
-        if (fPtFreeCache[i].buf) {
-            fPtFreeCache[i].buf->complete();
-            fPtFreeCache[i].buf->release();
+    if (fPtHash) {
+        IOFree(fPtHash, sizeof(uint16_t) * fPtHashSize);
+        fPtHash = nullptr;
+    }
+    if (fPtFreeCache) {
+        for (uint32_t i = 0; i < fPtFreeCount; i++) {
+            if (fPtFreeCache[i].buf) {
+                fPtFreeCache[i].buf->complete();
+                fPtFreeCache[i].buf->release();
+            }
+            fPtFreeCache[i] = {};
         }
-        fPtFreeCache[i] = {};
+        IOFree(fPtFreeCache, sizeof(CachedPt) * fPtCacheCap);
+        fPtFreeCache = nullptr;
     }
     fPtFreeCount = 0;
     fPtUsed = 0;
+    fWiredBytes = 0;
+    fHostImportBytes = 0;
     if (fLock) IOLockUnlock(fLock);
 
     if (fFaultPage) {
@@ -110,9 +146,10 @@ void GpuVmManager::teardown() {
 }
 
 void GpuVmManager::ptHashInsertLocked(uint64_t pa, uint16_t idx) {
-    uint32_t b = ptHashBucket(pa, kPtHashSize);
-    for (uint32_t n = 0; n < kPtHashSize; n++) {
-        const uint32_t pos = (b + n) & (kPtHashSize - 1u);
+    if (!fPtHash || fPtHashSize == 0u) return;
+    uint32_t b = ptHashBucket(pa, fPtHashSize);
+    for (uint32_t n = 0; n < fPtHashSize; n++) {
+        const uint32_t pos = (b + n) & (fPtHashSize - 1u);
         if (fPtHash[pos] == 0u) {
             fPtHash[pos] = idx;
             return;
@@ -121,25 +158,26 @@ void GpuVmManager::ptHashInsertLocked(uint64_t pa, uint16_t idx) {
 }
 
 void GpuVmManager::ptHashRemoveLocked(uint64_t pa, uint16_t idx) {
-    uint32_t b = ptHashBucket(pa, kPtHashSize);
-    for (uint32_t n = 0; n < kPtHashSize; n++) {
-        const uint32_t pos = (b + n) & (kPtHashSize - 1u);
+    if (!fPtHash || !fPtPool || fPtHashSize == 0u) return;
+    uint32_t b = ptHashBucket(pa, fPtHashSize);
+    for (uint32_t n = 0; n < fPtHashSize; n++) {
+        const uint32_t pos = (b + n) & (fPtHashSize - 1u);
         if (fPtHash[pos] == 0u)
             return;
         if (fPtHash[pos] == idx) {
             /* Backward-shift deletion preserves open-addressed probe invariants with zero tombstones */
             uint32_t hole = pos;
-            uint32_t cur = (hole + 1u) & (kPtHashSize - 1u);
+            uint32_t cur = (hole + 1u) & (fPtHashSize - 1u);
             while (fPtHash[cur] != 0u) {
                 const uint16_t moved = fPtHash[cur];
-                const uint32_t ideal = ptHashBucket(fPtPool[moved].phys, kPtHashSize);
-                const uint32_t distCur = (cur - ideal) & (kPtHashSize - 1u);
-                const uint32_t distHole = (hole - ideal) & (kPtHashSize - 1u);
+                const uint32_t ideal = ptHashBucket(fPtPool[moved].phys, fPtHashSize);
+                const uint32_t distCur = (cur - ideal) & (fPtHashSize - 1u);
+                const uint32_t distHole = (hole - ideal) & (fPtHashSize - 1u);
                 if (distHole < distCur) {
                     fPtHash[hole] = moved;
                     hole = cur;
                 }
-                cur = (cur + 1u) & (kPtHashSize - 1u);
+                cur = (cur + 1u) & (fPtHashSize - 1u);
             }
             fPtHash[hole] = 0u;
             return;
@@ -148,27 +186,105 @@ void GpuVmManager::ptHashRemoveLocked(uint64_t pa, uint16_t idx) {
 }
 
 int GpuVmManager::ptHashFindLocked(uint64_t pa) const {
-    const uint32_t b = ptHashBucket(pa, kPtHashSize);
-    for (uint32_t n = 0; n < kPtHashSize; n++) {
-        const uint32_t pos = (b + n) & (kPtHashSize - 1u);
+    if (!fPtHash || !fPtPool || fPtHashSize == 0u) return 0;
+    const uint32_t b = ptHashBucket(pa, fPtHashSize);
+    for (uint32_t n = 0; n < fPtHashSize; n++) {
+        const uint32_t pos = (b + n) & (fPtHashSize - 1u);
         const uint16_t idx = fPtHash[pos];
         if (idx == 0u)
             return 0;
-        if (idx < kMaxPtPages && fPtPool[idx].inUse && fPtPool[idx].phys == pa)
+        if (idx < fPtCap && fPtPool[idx].inUse && fPtPool[idx].phys == pa)
             return static_cast<int>(idx);
     }
     return 0;
 }
 
-int GpuVmManager::allocPtPage(uint32_t ownerClient) {
-    uint32_t slot = 0u;
-    for (uint32_t n = 0; n < kMaxPtPages - 1u; n++) {
-        const uint32_t cand = 1u + ((fNextPtCursor - 1u + n) % (kMaxPtPages - 1u));
-        if (!fPtPool[cand].inUse) {
-            slot = cand;
-            fNextPtCursor = (cand + 1u < kMaxPtPages) ? (cand + 1u) : 1u;
-            break;
+uint32_t GpuVmManager::sweepEmptyPtsLocked(uint32_t maxReclaim, uint32_t protectA, uint32_t protectB) {
+    if (!fPtPool || fPtCap <= 1u || maxReclaim == 0u)
+        return 0u;
+    uint32_t reclaimed = 0u;
+    const uint32_t span = fPtCap - 1u;
+    const uint32_t start = (fSweepPtCursor >= 1u && fSweepPtCursor < fPtCap) ? fSweepPtCursor : 1u;
+    uint32_t visited = 0u;
+    for (; visited < span && reclaimed < maxReclaim; visited++) {
+        const uint32_t idx = 1u + ((start - 1u + visited) % span);
+        const PtNode &leaf = fPtPool[idx];
+        if (!leaf.inUse || leaf.level >= 3u || leaf.liveCount != 0u)
+            continue;
+        if (idx == protectA || idx == protectB)
+            continue;
+        const uint32_t cid = leaf.ownerClient;
+        if (cid == 0u || cid >= kMaxClients)
+            continue;
+        ClientVm &c = fClients[cid];
+        if (!c.active || c.closing || c.pendingRetire.count + 3u > PtRetireList::kCap)
+            continue;
+        const uint32_t p0 = leaf.parentIdx;
+        const uint32_t s0 = leaf.parentSlot;
+        if (p0 == 0u || p0 >= fPtCap || s0 >= 512u || !fPtPool[p0].inUse || fPtPool[p0].ownerClient != cid)
+            continue;
+        const uint64_t p0Ent = fPtPool[p0].entries[s0];
+        if (!(p0Ent & ninpia::regs::kPteValid) || ((p0Ent & 0x0000FFFFFFFFF000ull) != leaf.phys))
+            continue;
+
+        if (c.lastGfxSeq > c.pendingRetire.retireGfxSeq) c.pendingRetire.retireGfxSeq = c.lastGfxSeq;
+        if (c.lastCompSeq > c.pendingRetire.retireCompSeq) c.pendingRetire.retireCompSeq = c.lastCompSeq;
+        if (c.lastVcnSeq > c.pendingRetire.retireVcnSeq) c.pendingRetire.retireVcnSeq = c.lastVcnSeq;
+        c.tlbDirty = true;
+        if (c.mmhubBound) c.mmTlbDirty = true;
+        c.vmGen = ++fNextVmGen;
+
+        /* Unlink empty leaf PT and optionally cascade upward to empty PDB0/PDB1 (never root or protected). */
+        uint32_t cur = idx;
+        for (uint32_t depth = 0u; depth < 3u; depth++) {
+            const uint32_t pIdx = fPtPool[cur].parentIdx;
+            const uint32_t pSlot = fPtPool[cur].parentSlot;
+            if (pIdx == 0u || pIdx >= fPtCap || pSlot >= 512u || !fPtPool[pIdx].inUse || fPtPool[pIdx].ownerClient != cid)
+                break;
+            const uint64_t ent = fPtPool[pIdx].entries[pSlot];
+            if (!(ent & ninpia::regs::kPteValid) || ((ent & 0x0000FFFFFFFFF000ull) != fPtPool[cur].phys))
+                break;
+            fPtPool[pIdx].entries[pSlot] = 0ull;
+            if (fPtPool[pIdx].liveCount > 0u) fPtPool[pIdx].liveCount--;
+            clflushRange(&fPtPool[pIdx].entries[pSlot], sizeof(uint64_t));
+            detachPtPageLocked(static_cast<int>(cur), c.pendingRetire);
+            reclaimed++;
+            fPtSwept++;
+            if (fPtPool[pIdx].liveCount != 0u || fPtPool[pIdx].level >= 3u ||
+                pIdx == protectA || pIdx == protectB) {
+                break;
+            }
+            cur = pIdx;
         }
+    }
+    fSweepPtCursor = 1u + ((start - 1u + visited) % span);
+    return reclaimed;
+}
+
+int GpuVmManager::allocPtPage(uint32_t ownerClient, uint32_t protectA, uint32_t protectB) {
+    if (!fPtPool || !fPtHash || !fPtFreeCache || fPtCap <= 1u)
+        return -1;
+    /* Proactively sweep zombie empty leaf PTs accumulated below watermark once pressure rises */
+    if (fPtUsed >= fPtReclaimWatermark && fPtFreeCount == 0u) {
+        (void)sweepEmptyPtsLocked(8u, protectA, protectB);
+    }
+
+    auto findSlot = [&]() -> uint32_t {
+        for (uint32_t n = 0; n < fPtCap - 1u; n++) {
+            const uint32_t cand = 1u + ((fNextPtCursor - 1u + n) % (fPtCap - 1u));
+            if (!fPtPool[cand].inUse) {
+                fNextPtCursor = (cand + 1u < fPtCap) ? (cand + 1u) : 1u;
+                return cand;
+            }
+        }
+        return 0u;
+    };
+
+    uint32_t slot = findSlot();
+    if (slot == 0u) {
+        /* Last-resort retroactive sweep before failing with kIOReturnNoMemory */
+        if (sweepEmptyPtsLocked(64u, protectA, protectB) > 0u)
+            slot = findSlot();
     }
     if (slot == 0u)
         return -1;
@@ -177,7 +293,7 @@ int GpuVmManager::allocPtPage(uint32_t ownerClient) {
     if (fPtFreeCount > 0u) {
         const CachedPt cp = fPtFreeCache[--fPtFreeCount];
         fPtFreeCache[fPtFreeCount] = {};
-        fPtPool[slot] = {cp.buf, cp.entries, cp.phys, 0u, ownerClient, true};
+        fPtPool[slot] = {cp.buf, cp.entries, cp.phys, 0u, ownerClient, 0u, 0u, 0u, true};
         ptHashInsertLocked(cp.phys, static_cast<uint16_t>(slot));
         fPtUsed++;
         fPtCacheHits++;
@@ -193,14 +309,14 @@ int GpuVmManager::allocPtPage(uint32_t ownerClient) {
     clflushRange(va, 4096u);
     IOByteCount segLen = 0;
     const uint64_t pa = b->getPhysicalSegment(0, &segLen);
-    fPtPool[slot] = {b, static_cast<uint64_t *>(va), pa, 0u, ownerClient, true};
+    fPtPool[slot] = {b, static_cast<uint64_t *>(va), pa, 0u, ownerClient, 0u, 0u, 0u, true};
     ptHashInsertLocked(pa, static_cast<uint16_t>(slot));
     fPtUsed++;
     return static_cast<int>(slot);
 }
 
 void GpuVmManager::freePtPage(int idx) {
-    if (idx <= 0 || idx >= static_cast<int>(kMaxPtPages) || !fPtPool[idx].inUse)
+    if (!fPtPool || idx <= 0 || idx >= static_cast<int>(fPtCap) || !fPtPool[idx].inUse)
         return;
     const uint64_t pa = fPtPool[idx].phys;
     IOBufferMemoryDescriptor *buf = fPtPool[idx].buf;
@@ -210,7 +326,7 @@ void GpuVmManager::freePtPage(int idx) {
     if (fPtUsed > 0) fPtUsed--;
     fPtReclaimed++;
     if (buf) {
-        if (fPtFreeCount < kPtCacheCap && entries && pa != 0ull) {
+        if (fPtFreeCache && fPtFreeCount < fPtCacheCap && entries && pa != 0ull) {
             bzero(entries, 4096u);
             clflushRange(entries, 4096u);
             fPtFreeCache[fPtFreeCount++] = {buf, entries, pa};
@@ -222,7 +338,7 @@ void GpuVmManager::freePtPage(int idx) {
 }
 
 void GpuVmManager::detachPtPageLocked(int idx, PtRetireList &retire) {
-    if (idx <= 0 || idx >= static_cast<int>(kMaxPtPages) || !fPtPool[idx].inUse)
+    if (!fPtPool || idx <= 0 || idx >= static_cast<int>(fPtCap) || !fPtPool[idx].inUse)
         return;
     const uint64_t pa = fPtPool[idx].phys;
     IOBufferMemoryDescriptor *buf = fPtPool[idx].buf;
@@ -237,6 +353,8 @@ void GpuVmManager::detachPtPageLocked(int idx, PtRetireList &retire) {
             retire.ptPhys[s] = pa;
             retire.isPt[s] = true;
             retire.totalBytes += 4096ull;
+            retire.tlbFlushed = false;
+            retire.mmTlbFlushed = false;
         } else {
             buf->complete();
             buf->release();
@@ -263,6 +381,8 @@ void GpuVmManager::releaseRetireList(PtRetireList &retire) {
         retire.retireGfxSeq = 0ull;
         retire.retireCompSeq = 0ull;
         retire.retireVcnSeq = 0ull;
+        retire.tlbFlushed = false;
+        retire.mmTlbFlushed = false;
         return;
     }
     CachedPt recycled[PtRetireList::kCap]{};
@@ -290,7 +410,7 @@ void GpuVmManager::releaseRetireList(PtRetireList &retire) {
         if (fLock) {
             IOLockLock(fLock);
             uint32_t pushed = 0u;
-            while (pushed < recCnt && fPtFreeCount < kPtCacheCap) {
+            while (fPtFreeCache && pushed < recCnt && fPtFreeCount < fPtCacheCap) {
                 fPtFreeCache[fPtFreeCount++] = recycled[pushed++];
             }
             dropIdx = pushed;
@@ -308,6 +428,8 @@ void GpuVmManager::releaseRetireList(PtRetireList &retire) {
     retire.retireGfxSeq = 0ull;
     retire.retireCompSeq = 0ull;
     retire.retireVcnSeq = 0ull;
+    retire.tlbFlushed = false;
+    retire.mmTlbFlushed = false;
 }
 
 void GpuVmManager::flushAndReleaseRetireList(PtRetireList &retire, uint32_t gfxVmid,
@@ -350,6 +472,9 @@ uint32_t GpuVmManager::createClient() {
                 IOLockUnlock(fLock);
                 return 0u;
             }
+            fPtPool[root].level = 3u;
+            fPtPool[root].parentIdx = 0u;
+            fPtPool[root].parentSlot = 0u;
             fClients[i] = {};
             fClients[i].active = true;
             fClients[i].rootPtIdx = static_cast<uint32_t>(root);
@@ -456,8 +581,12 @@ void GpuVmManager::destroyClient(uint32_t clientId) {
         if (c.bos) {
             for (uint32_t h = 1; h < NINPIA_MAX_BOS; h++) {
                 if (c.bos[h].inUse && c.bos[h].mem) {
-                    if (!c.bos[h].hostImported && fWiredBytes >= c.bos[h].size)
+                    if (c.bos[h].hostImported) {
+                        if (fHostImportBytes >= c.bos[h].size)
+                            fHostImportBytes -= c.bos[h].size;
+                    } else if (fWiredBytes >= c.bos[h].size) {
                         fWiredBytes -= c.bos[h].size;
+                    }
                     c.bos[h].mem->complete();
                     c.bos[h].mem->release();
                 }
@@ -466,9 +595,11 @@ void GpuVmManager::destroyClient(uint32_t clientId) {
             c.bos = nullptr;
         }
         /* Reclaim EVERY page-table page (PDB2/PDB1/PDB0/leaf) owned by this client */
-        for (uint32_t p = 1; p < kMaxPtPages; p++) {
-            if (fPtPool[p].inUse && fPtPool[p].ownerClient == clientId)
-                freePtPage(static_cast<int>(p));
+        if (fPtPool) {
+            for (uint32_t p = 1; p < fPtCap; p++) {
+                if (fPtPool[p].inUse && fPtPool[p].ownerClient == clientId)
+                    freePtPage(static_cast<int>(p));
+            }
         }
         c.rootPtIdx = 0;
         c.active = false;
@@ -637,6 +768,7 @@ IOReturn GpuVmManager::importHostBo(uint32_t clientId, task_t task, uint64_t hos
             c.bos[h].hostImported = true;
             c.bos[h].readOnly = readOnly;
             c.bos[h].inUse = true;
+            fHostImportBytes += alignedSize;
             c.nextBoCursor = (h + 1u < NINPIA_MAX_BOS) ? (h + 1u) : 1u;
             handle = h;
             break;
@@ -691,7 +823,7 @@ void GpuVmManager::unmapRangeLocked(ClientVm &c, uint64_t &gpuVa, uint64_t &remB
                 }
             }
             clflushRange(&leaf.entries[fStart], static_cast<size_t>(fEnd - fStart) * sizeof(uint64_t));
-            if (leaf.liveCount == 0u && p0 > 0 && shouldReclaimEmptyPt(fPtUsed)) {
+            if (leaf.liveCount == 0u && p0 > 0 && shouldReclaimEmptyPt(fPtUsed, fPtReclaimWatermark)) {
                 if (c.lastGfxSeq > retire.retireGfxSeq) retire.retireGfxSeq = c.lastGfxSeq;
                 if (c.lastCompSeq > retire.retireCompSeq) retire.retireCompSeq = c.lastCompSeq;
                 if (c.lastVcnSeq > retire.retireVcnSeq) retire.retireVcnSeq = c.lastVcnSeq;
@@ -750,8 +882,12 @@ IOReturn GpuVmManager::freeBo(uint32_t clientId, uint32_t handle) {
         hasUntracked = c.bos[handle].hasUntrackedMaps;
         md = c.bos[handle].mem;
         const uint64_t boBytes = c.bos[handle].size;
-        if (!c.bos[handle].hostImported && fWiredBytes >= boBytes)
+        if (c.bos[handle].hostImported) {
+            if (fHostImportBytes >= boBytes)
+                fHostImportBytes -= boBytes;
+        } else if (fWiredBytes >= boBytes) {
             fWiredBytes -= boBytes;
+        }
         c.bos[handle] = {};
         if (handle < c.nextBoCursor)
             c.nextBoCursor = handle;
@@ -846,6 +982,8 @@ IOReturn GpuVmManager::freeBo(uint32_t clientId, uint32_t handle) {
                 c.pendingRetire.ptPhys[s] = 0ull;
                 c.pendingRetire.isPt[s] = false;
                 c.pendingRetire.totalBytes += mdBytes;
+                c.pendingRetire.tlbFlushed = false;
+                c.pendingRetire.mmTlbFlushed = false;
                 mdDeferred = true;
             } else if (!sleeping) {
                 needImmediateFlush = true;
@@ -991,8 +1129,12 @@ IOReturn GpuVmManager::freeBoBatch(uint32_t clientId, const uint32_t *handles, u
             mdWasMapped[nDetached] = (mcnt > 0u) || c.bos[h].everMapped;
             mdUntracked[nDetached] = c.bos[h].hasUntrackedMaps;
             mdMapCount[nDetached] = mcnt;
-            if (!c.bos[h].hostImported && fWiredBytes >= c.bos[h].size)
+            if (c.bos[h].hostImported) {
+                if (fHostImportBytes >= c.bos[h].size)
+                    fHostImportBytes -= c.bos[h].size;
+            } else if (fWiredBytes >= c.bos[h].size) {
                 fWiredBytes -= c.bos[h].size;
+            }
             c.bos[h] = {};
             if (h < c.nextBoCursor) c.nextBoCursor = h;
             nDetached++;
@@ -1070,6 +1212,8 @@ IOReturn GpuVmManager::freeBoBatch(uint32_t clientId, const uint32_t *handles, u
             c.pendingRetire.ptPhys[s] = 0ull;
             c.pendingRetire.isPt[s] = false;
             c.pendingRetire.totalBytes += mdBytes[i];
+            c.pendingRetire.tlbFlushed = false;
+            c.pendingRetire.mmTlbFlushed = false;
         } else {
             if (!sleeping) needImmediateFlush = true;
             else           c.tlbDirty = true;
@@ -1301,7 +1445,8 @@ IOReturn GpuVmManager::mapVa(uint32_t clientId, const NinpiaVmMapIn &req, bool s
         (readOnly ? ninpia::regs::kPteSysRoFlags : ninpia::regs::kPteSysRwFlags) |
         ((req.flags & NINPIA_VM_F_EXECUTABLE) ? ninpia::regs::kPteExecutable : 0ull);
 
-    auto ensureChild = [&](uint32_t parentIdx, uint32_t slot, bool create) -> int {
+    auto ensureChild = [&](uint32_t parentIdx, uint32_t slot, bool create,
+                           uint32_t protectA, uint32_t protectB) -> int {
         PtNode &pn = fPtPool[parentIdx];
         uint64_t ent = pn.entries[slot];
         if (ent & ninpia::regs::kPteValid) {
@@ -1310,11 +1455,15 @@ IOReturn GpuVmManager::mapVa(uint32_t clientId, const NinpiaVmMapIn &req, bool s
             return (found > 0) ? found : -1;
         }
         if (!create) return 0;
-        int child = allocPtPage(clientId);
+        const uint8_t childLevel = (pn.level > 0u) ? static_cast<uint8_t>(pn.level - 1u) : 0u;
+        int child = allocPtPage(clientId, protectA, protectB);
         if (child < 0) return -1;
-        pn.entries[slot] = (fPtPool[child].phys & 0x0000FFFFFFFFF000ull) | ninpia::regs::kPdeSysFlags;
-        pn.liveCount++;
-        clflushRange(&pn.entries[slot], sizeof(uint64_t));
+        fPtPool[child].parentIdx = static_cast<uint16_t>(parentIdx);
+        fPtPool[child].parentSlot = static_cast<uint16_t>(slot);
+        fPtPool[child].level = childLevel;
+        fPtPool[parentIdx].entries[slot] = (fPtPool[child].phys & 0x0000FFFFFFFFF000ull) | ninpia::regs::kPdeSysFlags;
+        fPtPool[parentIdx].liveCount++;
+        clflushRange(&fPtPool[parentIdx].entries[slot], sizeof(uint64_t));
         return child;
     };
 
@@ -1354,11 +1503,11 @@ IOReturn GpuVmManager::mapVa(uint32_t clientId, const NinpiaVmMapIn &req, bool s
         const uint64_t remPages = rem >> 12;
         const uint32_t batchPages = (remPages > leafRoom) ? leafRoom : static_cast<uint32_t>(remPages);
 
-        int p1 = ensureChild(c.rootPtIdx, i2, true);
+        int p1 = ensureChild(c.rootPtIdx, i2, true, 0u, 0u);
         if (p1 < 0) { rollbackMapped(va - req.gpu_va); IOLockUnlock(fLock); return kIOReturnNoMemory; }
-        int p0 = ensureChild(static_cast<uint32_t>(p1), i1, true);
+        int p0 = ensureChild(static_cast<uint32_t>(p1), i1, true, static_cast<uint32_t>(p1), 0u);
         if (p0 < 0) { rollbackMapped(va - req.gpu_va); IOLockUnlock(fLock); return kIOReturnNoMemory; }
-        int pt = ensureChild(static_cast<uint32_t>(p0), i0, true);
+        int pt = ensureChild(static_cast<uint32_t>(p0), i0, true, static_cast<uint32_t>(p0), static_cast<uint32_t>(p1));
         if (pt < 0) { rollbackMapped(va - req.gpu_va); IOLockUnlock(fLock); return kIOReturnNoMemory; }
 
         PtNode &leaf = fPtPool[pt];
@@ -1624,12 +1773,16 @@ IOReturn GpuVmManager::tryBindClientVmid(uint32_t clientId, bool needMmhub,
         if (c.boundVmid == 0u && c.pendingRetire.count > 0u && retireReady) {
             toRelease = c.pendingRetire;
             c.pendingRetire = {};
+        } else if (c.pendingRetire.count > 0u) {
+            c.pendingRetire.mmTlbFlushed = true;
         }
     } else {
         c.tlbDirty = false;
         if (c.pendingRetire.count > 0u && retireReady) {
             toRelease = c.pendingRetire;
             c.pendingRetire = {};
+        } else if (c.pendingRetire.count > 0u) {
+            c.pendingRetire.tlbFlushed = true;
         }
     }
     IOLockUnlock(fLock);
@@ -1640,7 +1793,9 @@ IOReturn GpuVmManager::tryBindClientVmid(uint32_t clientId, bool needMmhub,
     } else {
         /* Note: caller (RingScheduler::submitIbs) already holds fQueueLock; monotonic 64-bit
          * vmGen = ++fNextVmGen above guarantees Compute MEC emits an in-ring ENG1 VM flush
-         * without re-entering fQueueLock via invalidateVmidSeen(). */
+         * without re-entering fQueueLock via invalidateVmidSeen().
+         * Hold a single ScopedGfxAwake across root program + ENG17 flush to avoid double SMU bounce. */
+        ScopedGfxAwake awake(fKmd ? fKmd->pm() : nullptr);
         programGfxVmidRoot(vmid, rootPhys);
         flushGfxhubTlbEng17(vmid);
     }
@@ -1660,7 +1815,7 @@ void GpuVmManager::flushTlbIfDirty(uint32_t clientId, uint32_t vmid, bool isMmhu
                                    uint64_t gfxRetiredNow, uint64_t compRetiredNow, uint64_t vcnRetiredNow,
                                    PtRetireList *deferredReleaseOut) {
     if (!fLock || clientId == 0 || clientId >= kMaxClients) return;
-    bool dirty = false;
+    bool needFlush = false;
     PtRetireList toRelease{};
     IOLockLock(fLock);
     if (fClients[clientId].active) {
@@ -1668,34 +1823,43 @@ void GpuVmManager::flushTlbIfDirty(uint32_t clientId, uint32_t vmid, bool isMmhu
         const bool retireReady = canReleaseRetiredMemory3(
             c.pendingRetire.retireGfxSeq, c.pendingRetire.retireCompSeq, c.pendingRetire.retireVcnSeq,
             gfxRetiredNow, compRetiredNow, vcnRetiredNow);
-        if (isMmhub && c.boundMmVmid == vmid &&
-            (c.mmTlbDirty || (c.boundVmid == 0u && c.pendingRetire.count > 0u && retireReady))) {
-            c.mmTlbDirty = false;
-            if (c.boundVmid == 0u && c.pendingRetire.count > 0u && retireReady) {
+        if (isMmhub && c.boundMmVmid == vmid) {
+            const bool canDrain = (c.boundVmid == 0u && c.pendingRetire.count > 0u);
+            const auto act = decideSubmitTlbAction(c.mmTlbDirty, canDrain, retireReady, c.pendingRetire.mmTlbFlushed);
+            if (act.needHwFlush) {
+                c.mmTlbDirty = false;
+                if (c.pendingRetire.count > 0u && !act.drainRetire)
+                    c.pendingRetire.mmTlbFlushed = true;
+                needFlush = true;
+            }
+            if (act.drainRetire) {
                 toRelease = c.pendingRetire;
                 c.pendingRetire = {};
             }
-            dirty = true;
-        } else if (!isMmhub && c.boundVmid == vmid &&
-                   (c.tlbDirty || (c.pendingRetire.count > 0u && retireReady))) {
-            c.tlbDirty = false;
-            if (c.pendingRetire.count > 0u && retireReady) {
+        } else if (!isMmhub && c.boundVmid == vmid) {
+            const auto act = decideSubmitTlbAction(c.tlbDirty, c.pendingRetire.count > 0u, retireReady, c.pendingRetire.tlbFlushed);
+            if (act.needHwFlush) {
+                c.tlbDirty = false;
+                if (c.pendingRetire.count > 0u && !act.drainRetire)
+                    c.pendingRetire.tlbFlushed = true;
+                needFlush = true;
+            }
+            if (act.drainRetire) {
                 toRelease = c.pendingRetire;
                 c.pendingRetire = {};
             }
-            dirty = true;
         }
     }
     IOLockUnlock(fLock);
-    if (dirty) {
+    if (needFlush) {
         if (isMmhub) flushMmhubTlbEng17(vmid);
         else         flushGfxhubTlbEng17(vmid);
-        if (toRelease.count > 0u) {
-            if (deferredReleaseOut && deferredReleaseOut->count == 0u)
-                *deferredReleaseOut = toRelease;
-            else
-                releaseRetireList(toRelease);
-        }
+    }
+    if (toRelease.count > 0u) {
+        if (deferredReleaseOut && deferredReleaseOut->count == 0u)
+            *deferredReleaseOut = toRelease;
+        else
+            releaseRetireList(toRelease);
     }
 }
 
@@ -1728,6 +1892,8 @@ void GpuVmManager::invalidateAllVmids() {
         fClients[i].mmhubBound = false;
         fClients[i].tlbDirty = true;
         fClients[i].mmTlbDirty = true;
+        fClients[i].pendingRetire.tlbFlushed = false;
+        fClients[i].pendingRetire.mmTlbFlushed = false;
     }
     IOLockUnlock(fLock);
 }
@@ -1742,6 +1908,7 @@ void GpuVmManager::resetMmhubStateAfterWake() {
         fClients[c].boundMmVmid = 0u;
         fClients[c].mmhubBound = false;
         fClients[c].mmTlbDirty = true;
+        fClients[c].pendingRetire.mmTlbFlushed = false;
     }
     IOLockUnlock(fLock);
 }

@@ -172,22 +172,31 @@ apply_repair() {
                 status="启动或唤醒未完成，跳过修复 (${ts})"
             else
                 rm -f /Library/GPUBundles/ninpiava-off /Library/GPUBundles/ninpiava-no-enc "${BASE}/zerocopy-off"
+                rep_drr_req="$(read_ctl drr auto)"
                 rep_drr=1
-                if [[ -s "${BASE}/display/edp_link_host.txt" ]] && grep -q '^vrr_ok 0$' "${BASE}/display/edp_link_host.txt" 2>/dev/null; then
+                if [[ "${rep_drr_req}" == "0" ]]; then
                     rep_drr=0
+                elif [[ "${rep_drr_req}" != "1" && -s "${BASE}/display/edp_link_host.txt" ]] && grep -q '^vrr_ok 0$' "${BASE}/display/edp_link_host.txt" 2>/dev/null; then
+                    rep_drr=0
+                fi
+                rep_sleep_req="$(read_ctl sleep-mode s0i3)"
+                rep_dcn_s0i3=127
+                if [[ -n "${rep_sleep_req}" && "${rep_sleep_req}" != "s0i3" ]]; then
+                    rep_dcn_s0i3=0
                 fi
                 sysctl -w debug.ninpia_fb_zc_faults=0 debug.ninpia_fb_zerocopy=1 "debug.ninpia_fb_drr=${rep_drr}" \
                     debug.ninpia_fb_gamma=1 debug.ninpia_hevc_boardid=1 debug.ninpia_av1_cap=1 \
-                    debug.ninpia_pm_dcn_s0i3=127 >/dev/null 2>&1 || true
-                # Refresh current-tick ZC fault variable so section 6 does not undo repair-all on the same tick!
+                    "debug.ninpia_pm_dcn_s0i3=${rep_dcn_s0i3}" >/dev/null 2>&1 || true
+                # Refresh current-tick ZC fault variable & invalidate cached DRR/sleep keys (Issue #11)
                 zc_flt=0
                 last_zc="1"
                 zc_auto_done=1
+                last_drr_cfg=""
+                last_sleep_mode=""
                 if vcn_needs_hw_recover; then
                     recover_vcn_hw || true
                 fi
-                rm -rf /Library/Caches/com.apple.iconservices.store 2>/dev/null || true
-                killall -9 iconservicesagent 2>/dev/null || true
+                # Preserve warm iconservices.store during general repair-all (explicit repair-icons wipes it).
                 status="一键自检修复完成 (${ts})"
             fi
             ;;

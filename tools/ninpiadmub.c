@@ -447,14 +447,20 @@ static int edp_clks(void) {
    vbios_smu_send(0x12, 0);     // SetDisplayIdleOptimizations(0)
    vbios_smu_send(0x17, 1);     // SetDtbClk(1 -> 600 MHz)
    vbios_smu_send(0x09, 540);   // SetPhyclkVoltageByFreq(540 MHz for HBR2 5.40 Gbps)
-   vbios_smu_send(0x07, 1200);  // SetHardMinDcfclkByFreq(1200 MHz; SMU clamps to max DPM 960 MHz)
-   vbios_smu_send(0x08, 400);   // SetMinDeepSleepDcfclk(400 MHz)
+   vbios_smu_send(0x07, 400);   // SetHardMinDcfclkByFreq(400 MHz -> 25.6 GB/s SDP, matches NinpiaSmuPm dcnS0i3Wake)
+   vbios_smu_send(0x08, 100);   // SetMinDeepSleepDcfclk(100 MHz; avoids pinning FCLK=1599 / SOCCLK=1028 MHz)
    vbios_smu_send(0x04, 738);   // SetDispclkFreq(738 MHz >= 689 MHz pixel clock)
    vbios_smu_send(0x06, 738);   // SetDppclkFreq(738 MHz)
    vbios_smu_send(0x0a, 0);     // GetFclkFrequency (telemetry)
    vbios_smu_send(0x13, 0);     // GetDprefclkFreq (telemetry)
    vbios_smu_send(0x14, 0);     // GetDtbclkFreq (telemetry)
    return 0;
+}
+
+static int dcf_relax(void) {
+   int r1 = vbios_smu_send(0x07, 400); // SetHardMinDcfclkByFreq(400 MHz single-eDP floor)
+   int r2 = vbios_smu_send(0x08, 100); // SetMinDeepSleepDcfclk(100 MHz)
+   return (r1 == 0 && r2 == 0) ? 0 : 1;
 }
 
 static int hdmi_pclk(uint32_t mhz) {
@@ -2169,6 +2175,7 @@ int main(int argc, char **argv) {
    if (!strcmp(argv[1], "dptrain")) return dp_train(argc > 2 ? atoi(argv[2]) : 0, argc > 3 ? (int)strtoul(argv[3], 0, 0) : 0);
    if (!strcmp(argv[1], "dpoff")) { aux_init(); if (rd(dp_hpd_reg()) & 0x10) dpcd_wr1(0x600, 2); return tx_cmd(0, 0, 0, 0); }
    if (!strcmp(argv[1], "edpclks")) return edp_clks();
+   if (!strcmp(argv[1], "dcfrelax")) return dcf_relax();
    if (!strcmp(argv[1], "hdmipclk") && argc >= 3) return hdmi_pclk((uint32_t)strtoul(argv[2], NULL, 0));
    if (!strcmp(argv[1], "edpsave") && argc >= 3) return edp_save(argv[2]);
    if (!strcmp(argv[1], "edpcapture")) return edp_capture_plans(argc > 2 ? argv[2] : "/Users/Shared/ninpia/display");

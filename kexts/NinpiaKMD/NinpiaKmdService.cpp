@@ -182,13 +182,14 @@ static int irqCtlSysctl SYSCTL_HANDLER_ARGS {
 static int irqStatSysctl SYSCTL_HANDLER_ARGS {
     (void)oidp; (void)arg1; (void)arg2;
     NinpiaKMD *k = NinpiaKMD::instance();
-    char buf[192];
-    int n = snprintf(buf, sizeof(buf), "active=%d irqs=%llu ovf=%llu fallback_us=%d comp_irq=%d",
+    char buf[224];
+    int n = snprintf(buf, sizeof(buf), "active=%d irqs=%llu ovf=%llu fallback_us=%d comp_irq=%d dcn_vbl=%llu",
                      (k && k->rings() && k->rings()->irqFenceActive()) ? 1 : 0,
                      (k && k->rings()) ? static_cast<unsigned long long>(k->rings()->irqCount()) : 0ull,
                      (k && k->rings()) ? static_cast<unsigned long long>(k->rings()->irqOverflows()) : 0ull,
                      (k && k->rings()) ? k->rings()->irqFallbackUs : 0,
-                     (k && k->rings() && k->rings()->compIrqProven()) ? 1 : 0);
+                     (k && k->rings() && k->rings()->compIrqProven()) ? 1 : 0,
+                     (k && k->rings()) ? static_cast<unsigned long long>(k->rings()->dcnVblIrqs()) : 0ull);
     return SYSCTL_OUT(req, buf, static_cast<size_t>(n > 0 ? n : 0) + 1);
 }
 
@@ -220,18 +221,21 @@ static int hangStatSysctl SYSCTL_HANDLER_ARGS {
 static int vmDiagSysctl SYSCTL_HANDLER_ARGS {
     (void)oidp; (void)arg1; (void)arg2;
     NinpiaKMD *k = NinpiaKMD::instance();
-    char buf[352];
+    char buf[448];
     if (!k || !k->vm()) {
         snprintf(buf, sizeof(buf), "vm=none");
     } else {
         auto *v = k->vm();
         const auto pools = v->umaPools();
         snprintf(buf, sizeof(buf),
-                 "pt_used=%llu pt_reclaimed=%llu pt_hits=%llu wired_mb=%llu uma_mb=%llu maxbo_mb=%llu wired_cap_hit=%llu frag_en=%d frag_pages=%llu contig_en=%d contig_ok=%llu contig_fb=%llu flushes=%u defer=%u coal=%u vm_batch=%llu/%llu bo_nomem=%llu bo_nores=%llu",
+                 "pt_used=%llu pt_cap=%llu pt_reclaimed=%llu pt_swept=%llu pt_hits=%llu wired_mb=%llu host_mb=%llu uma_mb=%llu maxbo_mb=%llu wired_cap_hit=%llu frag_en=%d frag_pages=%llu contig_en=%d contig_ok=%llu contig_fb=%llu flushes=%u defer=%u coal=%u vm_batch=%llu/%llu bo_nomem=%llu bo_nores=%llu",
                  static_cast<unsigned long long>(v->ptUsedCount()),
+                 static_cast<unsigned long long>(v->ptCapCount()),
                  static_cast<unsigned long long>(v->ptReclaimed()),
+                 static_cast<unsigned long long>(v->ptSweptCount()),
                  static_cast<unsigned long long>(v->ptCacheHits()),
                  static_cast<unsigned long long>(v->gttUsedBytes() >> 20),
+                 static_cast<unsigned long long>(v->hostImportBytes() >> 20),
                  static_cast<unsigned long long>(pools.gttCap >> 20),
                  static_cast<unsigned long long>(pools.gttMaxBo >> 20),
                  static_cast<unsigned long long>(v->wiredCapHits()),
@@ -586,6 +590,10 @@ bool NinpiaKMD::start(IOService *provider) {
     }
     setProperty(NINPIA_PROP_PROXY_OPEN_CB,
                 reinterpret_cast<uint64_t>(&NinpiaKMD::openProxyUserClient), 64);
+    setProperty(NINPIA_PROP_VBL_REG_CB,
+                reinterpret_cast<uint64_t>(&NinpiaKMD::registerHwVblCallback), 64);
+    setProperty(NINPIA_PROP_VBL_CTL_CB,
+                reinterpret_cast<uint64_t>(&NinpiaKMD::controlHwVblIrq), 64);
     if (fDoorbell)
         setProperty("ninpia-db-phys", static_cast<uint64_t>(fDoorbell->getPhysicalAddress()), 64);
 
@@ -1090,4 +1098,18 @@ int NinpiaKMD::openProxyUserClient(void *owningTask, void **outUserClient) {
     }
     *outUserClient = uc;
     return kIOReturnSuccess;
+}
+
+int NinpiaKMD::registerHwVblCallback(NinpiaHwVblFn cb, int queryOnly) {
+    NinpiaKMD *kmd = instance();
+    if (!kmd || kmd->isInactive() || !kmd->rings())
+        return -1;
+    return kmd->rings()->registerHwVblCallback(cb, queryOnly != 0);
+}
+
+int NinpiaKMD::controlHwVblIrq(uint32_t head, int enable) {
+    NinpiaKMD *kmd = instance();
+    if (!kmd || kmd->isInactive() || !kmd->rings())
+        return -1;
+    return kmd->rings()->setDcnVblIrqEnabled(head, enable != 0);
 }

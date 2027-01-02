@@ -15,6 +15,7 @@
 #include <kern/thread_call.h>
 #include <stdint.h>
 #include "ninpia/NinpiaKmdAbi.h"
+#include "ninpia/NinpiaDisplayLink.h"
 #include "NinpiaKmdPolicies.hpp"
 
 class NinpiaKMD;
@@ -64,6 +65,10 @@ public:
     /* IH v6.0 MSI fence interrupts & True S0i3 sleep/wake queue management */
     IOReturn setIrqFenceEnabled(bool enable);
     bool     irqFenceActive() const { return fIhActive; }
+    int      registerHwVblCallback(NinpiaHwVblFn cb, bool queryOnly);
+    int      setDcnVblIrqEnabled(uint32_t head, bool enable);
+    uint64_t dcnVblIrqs() const { return __atomic_load_n(&fDcnVblIrqs, __ATOMIC_RELAXED); }
+    uint32_t dcnVblArmMask() const { return __atomic_load_n(&fDcnVblArmMask, __ATOMIC_ACQUIRE); }
     void     drainForSleep(uint32_t timeoutMs, bool *hadIrqOut);
     void     nudgeDoorbellsOnWake();
     bool     probeQueueWake(uint32_t qIdx, int maxWaitMs);
@@ -173,6 +178,10 @@ private:
     volatile uint64_t fWakeIrqBase{0};
     volatile uint64_t fIrqOverflows{0};
     volatile uint64_t fIrqEpoch{0};
+    volatile uint64_t fDcnVblIrqs{0};
+    volatile uint32_t fDcnVblArmMask{0};
+    volatile NinpiaHwVblFn fHwVblCb{nullptr};
+    volatile int32_t  fHwVblInFlight{0};
     volatile uint64_t fCompSubmits{0};
     volatile bool     fCompIrqProven{false};
     volatile bool     fCompSoloPending{false};

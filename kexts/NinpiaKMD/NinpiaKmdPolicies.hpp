@@ -292,6 +292,44 @@ static inline int clampIhFallbackUs(int reqUs) {
     return reqUs;
 }
 
+/* OSSSYS IH v6.0 32-byte IV classification for DCN 3.1.4 OTG0..3 VUPDATE_NO_LOCK:
+ * SOC21_IH_CLIENTID_DCN == 0x04; src_id 0x57..0x5A map to heads 0..3.
+ * CRITICAL MSI-PROOF ISOLATION: DCN VBL IVs MUST NOT increment GC/Comp0 fIrqCount or wake
+ * GPU fence waiters, otherwise 120 Hz display VBLs falsely prove dead GPU EOP MSIs after S0i3! */
+struct IhIvClass {
+    bool     isDcnVbl;
+    uint32_t dcnHead;
+};
+
+static inline IhIvClass classifyIhIvDw0(uint32_t dw0) {
+    const uint32_t clientId = dw0 & 0xFFu;
+    const uint32_t srcId    = (dw0 >> 8) & 0xFFu;
+    if (clientId == 0x04u && srcId >= 0x57u && srcId <= 0x5Au) {
+        return IhIvClass{true, srcId - 0x57u};
+    }
+    return IhIvClass{false, 0u};
+}
+
+static inline bool shouldWakeGpuOnIhDrain(bool sawNonDcnIv, bool sawOverflow,
+                                          bool sawEmptyPass, uint32_t dcnVblMask) {
+    return sawNonDcnIv || sawOverflow || (sawEmptyPass && dcnVblMask == 0u);
+}
+
+/* Safe RMW encoders for OTG[h]_OTG_GLOBAL_SYNC_STATUS (0x5049 + h*0x80):
+ * strips all W1C clear bits (0x00410410) before toggling VUPDATE_NO_LOCK_INT_EN (bit 12)
+ * or asserting VUPDATE_NO_LOCK_EVENT_CLEAR (bit 16). */
+static inline uint32_t encodeOtgVblIrqAck(uint32_t cur) {
+    return (cur & ~0x00410410u) | (1u << 16);
+}
+
+static inline uint32_t encodeOtgVblIrqEnable(uint32_t cur) {
+    return (cur & ~0x00410410u) | (1u << 12);
+}
+
+static inline uint32_t encodeOtgVblIrqDisable(uint32_t cur) {
+    return (cur & ~(0x00410410u | (1u << 12))) | (1u << 16);
+}
+
 /* ---- 6. Multi-Client VMID Eviction Victim Selection ---- */
 struct VmidSlotPick {
     bool     ready;   /* true = slot is empty or retired and can be claimed now; false = wait on waitSeq */
@@ -642,11 +680,47 @@ static inline VcnBoostDecision evalVcnBoostStep(int pmVcnBoost,
     return {kVcnBoostNoop, 0u, 0u, false};
 }
 
-/* ---- 11c. Lazy Empty-PT Retention Policy (eliminates ~48-100 PT reclaims/s desktop VA churn) ---- */
-static constexpr uint32_t kPtReclaimWatermark = 3328u; /* out of 4096 max PTs (13 MiB wired ceiling, 768 PTs = 1.5 GiB headroom) */
+/* ---- 11c. RAM-Scaled PT Pool, Lazy Empty-PT Retention & TLB Submit Policy ---- */
+static constexpr uint32_t kPtReclaimWatermark = 3328u; /* legacy 4096-pool default */
+
+struct PtPoolConfig {
+    uint32_t maxPtPages;
+    uint32_t hashSize;
+    uint32_t reclaimWatermark;
+    uint32_t cacheCap;
+};
+
+/* Scale GPUVM PT pool capacity to match dynamic UMA/GTT budget (1 leaf PT = 2 MiB VA):
+ *   - <= 12 GiB GTT (16 GiB RAM) -> 16,384 PTs (32 GiB VA ceiling, ~704 KiB metadata, hash 32768)
+ *   -  > 12 GiB GTT (>=32 GiB RAM) -> 32,768 PTs (64 GiB VA ceiling, ~1.4 MiB metadata, hash 65536)
+ * uint16_t hash table indices support up to 65,535 PT slots cleanly (slot 0 reserved). */
+static inline PtPoolConfig computePtPoolConfig(uint64_t gttCapBytes) {
+    if (gttCapBytes > (12ull << 30)) {
+        return PtPoolConfig{32768u, 65536u, 24576u, 1024u};
+    }
+    return PtPoolConfig{16384u, 32768u, 12288u, 1024u};
+}
 
 static inline bool shouldReclaimEmptyPt(uint64_t ptUsed, uint64_t watermark = kPtReclaimWatermark) {
     return ptUsed >= watermark;
+}
+
+struct SubmitTlbAction {
+    bool needHwFlush;
+    bool drainRetire;
+};
+
+/* Avoid redundant second ENG17 hardware TLB flush when pendingRetire was already covered by
+ * an earlier flush on a previous submission and only waited for GPU sequence retirement. */
+static inline SubmitTlbAction decideSubmitTlbAction(bool tlbDirty, bool hasPendingRetire,
+                                                    bool retireReady, bool retireTlbFlushed) {
+    if (tlbDirty) {
+        return SubmitTlbAction{true, hasPendingRetire && retireReady};
+    }
+    if (hasPendingRetire && retireReady) {
+        return SubmitTlbAction{!retireTlbFlushed, true};
+    }
+    return SubmitTlbAction{false, false};
 }
 
 /* ---- 12. Batch GPUVM Map/Unmap/BO-Free Validation (Build 109, Selector 14) ---- */

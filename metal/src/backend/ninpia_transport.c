@@ -143,8 +143,19 @@ static int map_bo_va(ninpia_dev_t *dev, ninpia_bo_t *bo, uint32_t alloc_flags,
         effective_va_flags |= NINPIA_AMDGPU_VM_PAGE_EXECUTABLE;
     }
 
+    /* Size-segregated VA locality inside high_va (same 1 GiB PDB0 #0, zero extra upper PTs):
+     *   - Small BOs (<= 512 KiB) & 2 MiB-aligned long-lived slabs pack densely in [base..base+64 MiB)
+     *   - Large/transient BOs & IOSurfaces (> 512 KiB, align < 2 MiB) live in [base+64 MiB..)
+     * Prevents small permanent BOs from wedging into freed large IOSurface 2 MiB leaf PTs. */
     uint64_t raw_va = 0;
-    int rc = ninpia_va_alloc_range(arena, bo->size, align, &raw_va);
+    int rc = 0;
+    if (!use_low && bo->size > (512ull << 10) && align < (2ull << 20) &&
+        arena->size > (128ull << 20)) {
+        rc = ninpia_va_alloc_range_from(arena, bo->size, align,
+                                        arena->base + (64ull << 20), &raw_va);
+    } else {
+        rc = ninpia_va_alloc_range(arena, bo->size, align, &raw_va);
+    }
     if (rc != 0) {
         return rc;
     }

@@ -342,6 +342,11 @@ private var gLastValidBattWatts: Double = 0
 private var gLastValidBattTs: TimeInterval = 0
 private var gLastBattExternal: Bool? = nil
 private var gLastMinBattEpoch: Int64 = 0
+private var gLastBattRawMv: Int64 = 0
+private var gLastBattRawInst: Int64 = 0
+private var gLastBattRawAvg: Int64 = 0
+private var gLastBattChangeTs: TimeInterval = 0
+private var gBattRawChangedPostEvent: Bool = false
 
 func readBattery(into t: inout Telemetry, minBattEpoch: Int64 = 0) {
     if let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
@@ -374,6 +379,11 @@ func readBattery(into t: inout Telemetry, minBattEpoch: Int64 = 0) {
         gLastMinBattEpoch = minBattEpoch
         gLastValidBattWatts = 0
         gLastValidBattTs = 0
+        gLastBattRawMv = 0
+        gLastBattRawInst = 0
+        gLastBattRawAvg = 0
+        gLastBattChangeTs = 0
+        gBattRawChangedPostEvent = false
     }
 
     let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
@@ -407,17 +417,33 @@ func readBattery(into t: inout Telemetry, minBattEpoch: Int64 = 0) {
     t.battUpdateEpoch = updEpoch
     let nowEpoch = Int64(Date().timeIntervalSince1970)
 
-    // WUJIE 14 EC updates AppleSmartBattery once every ~60s:
+    let nowTs = ProcessInfo.processInfo.systemUptime
+    if mv != gLastBattRawMv || instMa != gLastBattRawInst || avgMa != gLastBattRawAvg {
+        if gLastBattRawMv != 0 || gLastBattRawInst != 0 || gLastBattRawAvg != 0 {
+            gBattRawChangedPostEvent = true
+        }
+        gLastBattRawMv = mv
+        gLastBattRawInst = instMa
+        gLastBattRawAvg = avgMa
+        gLastBattChangeTs = nowTs
+    }
+
+    // WUJIE 14 EC updates UpdateTime once every ~60-90s (while InstantAmperage/Amperage
+    // may refresh earlier):
     //  - Reject 0 or 0xF800 (-2048 mA fake ~24.9 W) glitches.
     //  - On Battery, strictly reject positive (stale AC charging) current and pre-wake /
-    //    pre-unplug / wake-inrush (< +5s) or ancient (> 75s) samples so the menu bar never
-    //    freezes on a bogus 17.2W wake spike or 31.6W stale charging reading for 60s.
+    //    pre-unplug / wake-inrush (< +5s) samples; relax stale cutoff to 180s (or recent
+    //    raw mV/mA movement) so steady-state reads never suffer a 75s cliff jump back to APU W.
+    //  - On Battery discharge, prefer EC smoothed Amperage over spiky 1s InstantAmperage so
+    //    short bursts never pin the menu bar at a bogus high peak for 60s.
     let ecFreshForBatt: Bool
     if t.battExternal {
         ecFreshForBatt = true
     } else if updEpoch > 0 {
-        let pastEvent = (minBattEpoch == 0) || (updEpoch >= minBattEpoch + 5)
-        let notAncient = (nowEpoch - updEpoch) <= 75
+        let pastEvent = (minBattEpoch == 0) || (updEpoch >= minBattEpoch + 5) ||
+                        (gBattRawChangedPostEvent && (nowEpoch - minBattEpoch) >= 10)
+        let recentMove = (gLastBattChangeTs > 0) && ((nowTs - gLastBattChangeTs) <= 180.0)
+        let notAncient = ((nowEpoch - updEpoch) <= 180) || recentMove
         ecFreshForBatt = pastEvent && notAncient
     } else {
         ecFreshForBatt = (minBattEpoch == 0) || ((nowEpoch - minBattEpoch) >= 15)
@@ -425,18 +451,18 @@ func readBattery(into t: inout Telemetry, minBattEpoch: Int64 = 0) {
 
     let instBad = (instMa == 0) || (!t.battExternal && (instMa == -2048 || instMa > 0))
     let avgBad  = (avgMa  == 0) || (!t.battExternal && (avgMa  == -2048 || avgMa  > 0))
-    let nowTs = ProcessInfo.processInfo.systemUptime
-    if ecFreshForBatt && !instBad {
-        t.battWatts = Double(mv) * Double(instMa) / 1_000_000.0
+    let primaryMa: Int64?
+    if t.battExternal {
+        primaryMa = !instBad ? instMa : (!avgBad ? avgMa : nil)
+    } else {
+        primaryMa = !avgBad ? avgMa : (!instBad ? instMa : nil)
+    }
+    if ecFreshForBatt, let ma = primaryMa {
+        t.battWatts = Double(mv) * Double(ma) / 1_000_000.0
         t.battWattsFresh = true
         gLastValidBattWatts = t.battWatts
         gLastValidBattTs = nowTs
-    } else if ecFreshForBatt && !avgBad {
-        t.battWatts = Double(mv) * Double(avgMa) / 1_000_000.0
-        t.battWattsFresh = true
-        gLastValidBattWatts = t.battWatts
-        gLastValidBattTs = nowTs
-    } else if ecFreshForBatt && !t.battExternal && gLastValidBattWatts <= -0.5 && (nowTs - gLastValidBattTs) <= 45.0 {
+    } else if ecFreshForBatt && !t.battExternal && gLastValidBattWatts <= -0.5 && (nowTs - gLastValidBattTs) <= 120.0 {
         t.battWatts = gLastValidBattWatts
         t.battWattsFresh = true
     } else {
@@ -2541,12 +2567,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var sleepItems: [String: NSMenuItem] = [:]
 
     private var styleItems: [TitleStyle: NSMenuItem] = [:]
+    private var barPowerApuItem: NSMenuItem!
     private var vcnBadgeItem: NSMenuItem!
     private var loginItem: NSMenuItem!
 
     private var titleStyle: TitleStyle {
         get { TitleStyle(rawValue: UserDefaults.standard.integer(forKey: "titleStyleV2")) ?? .powerAndBattery }
         set { UserDefaults.standard.set(newValue.rawValue, forKey: "titleStyleV2") }
+    }
+
+    private var preferApuPowerInBar: Bool {
+        get { UserDefaults.standard.bool(forKey: "preferApuPowerInBarV1") }
+        set { UserDefaults.standard.set(newValue, forKey: "preferApuPowerInBarV1") }
     }
 
     private var showVcnBadge: Bool {
@@ -3115,6 +3147,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             styleItems[st] = item
         }
         styleSub.addItem(.separator())
+        barPowerApuItem = NSMenuItem(title: "电池时顶部显示实时 APU 整芯功耗（关闭=整机放电）", action: #selector(toggleBarPowerSource), keyEquivalent: "")
+        barPowerApuItem.target = self
+        styleSub.addItem(barPowerApuItem)
         vcnBadgeItem = NSMenuItem(title: "硬解/硬编活跃时自动显示 🎬 徽标", action: #selector(toggleVcnBadge), keyEquivalent: "")
         vcnBadgeItem.target = self
         styleSub.addItem(vcnBadgeItem)
@@ -3227,9 +3262,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func updateStatusBarTitle() {
         guard let btn = statusItem.button else { return }
         let apuW = Double(latest.apuMw > 0 ? latest.apuMw : latest.socketMw) / 1000.0
-        // On Battery, only show EC total-system discharge when fresh & strictly discharging (<= -0.5W);
-        // during the first ~60s after wake/unplug before EC refreshes, cleanly show live SMU APU watts.
-        let useBattDischarge = (!latest.battExternal && latest.battWattsFresh && latest.battWatts <= -0.5)
+        // On Battery, show smooth EC total-system discharge by default (or live SMU APU watts when
+        // user enables preferApuPowerInBar); during the first ~10s after wake/unplug before EC
+        // refreshes, cleanly fall back to live SMU APU watts.
+        let useBattDischarge = (!preferApuPowerInBar && !latest.battExternal && latest.battWattsFresh && latest.battWatts <= -0.5)
         var liveW = useBattDischarge ? abs(latest.battWatts) : apuW
         // On Battery when menu & HUD are closed and VCN is idle, apply a 0.2W deadband so tiny
         // SMU noise never triggers redundant menu-bar WindowServer redraws that reset 20 Hz vbl_relax.
@@ -3536,6 +3572,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for (st, item) in styleItems {
             item.state = (st == titleStyle) ? .on : .off
         }
+        barPowerApuItem.state = preferApuPowerInBar ? .on : .off
         vcnBadgeItem.state = showVcnBadge ? .on : .off
         loginItem.state = FileManager.default.fileExists(atPath: launchAgentPath) ? .on : .off
     }
@@ -3853,6 +3890,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             updateStatusBarTitle()
             updateCheckmarks()
         }
+    }
+
+    @objc private func toggleBarPowerSource() {
+        preferApuPowerInBar.toggle()
+        lastDisplayedStatusW = -1.0
+        updateStatusBarTitle()
+        updateCheckmarks()
     }
 
     @objc private func toggleVcnBadge() {

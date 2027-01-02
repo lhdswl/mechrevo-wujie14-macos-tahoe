@@ -105,7 +105,63 @@ void ninpia_va_alloc_destroy(ninpia_va_alloc_t *alloc) {
     pthread_mutex_destroy(&alloc->lock);
 }
 
-int ninpia_va_alloc_range(ninpia_va_alloc_t *alloc, uint64_t size, uint64_t align, uint64_t *out_va) {
+static int va_alloc_pass_locked(ninpia_va_alloc_t *alloc, uint64_t size, uint64_t align,
+                                uint64_t min_va, uint64_t *out_va) {
+    ninpia_va_extent_t *prev = NULL;
+    ninpia_va_extent_t *cur = alloc->head;
+    while (cur) {
+        uint64_t ext_end = cur->start + cur->size;
+        if (min_va < ext_end) {
+            uint64_t search_start = (cur->start < min_va) ? min_va : cur->start;
+            uint64_t rem = search_start & (align - 1ull);
+            uint64_t align_pad = rem ? (align - rem) : 0ull;
+            uint64_t avail = ext_end - search_start;
+
+            if (align_pad <= avail && size <= avail - align_pad) {
+                uint64_t aligned = search_start + align_pad;
+                uint64_t prefix = aligned - cur->start;
+                uint64_t suffix = ext_end - (aligned + size);
+
+                if (prefix == 0ull && suffix == 0ull) {
+                    if (prev) {
+                        prev->next = cur->next;
+                    } else {
+                        alloc->head = cur->next;
+                    }
+                    va_node_free_locked(alloc, cur);
+                    alloc->num_extents--;
+                } else if (prefix == 0ull) {
+                    cur->start = aligned + size;
+                    cur->size = suffix;
+                } else if (suffix == 0ull) {
+                    cur->size = prefix;
+                } else {
+                    ninpia_va_extent_t *right = va_node_alloc_locked(alloc);
+                    if (!right) {
+                        return ENOMEM;
+                    }
+                    right->start = aligned + size;
+                    right->size = suffix;
+                    right->next = cur->next;
+                    cur->size = prefix;
+                    cur->next = right;
+                    alloc->num_extents++;
+                }
+
+                alloc->free_bytes -= size;
+                *out_va = aligned;
+                return 0;
+            }
+        }
+
+        prev = cur;
+        cur = cur->next;
+    }
+    return ENOMEM;
+}
+
+int ninpia_va_alloc_range_from(ninpia_va_alloc_t *alloc, uint64_t size, uint64_t align,
+                               uint64_t min_va, uint64_t *out_va) {
     if (!alloc || !out_va || size == 0ull || !is_page_aligned(size) || !is_valid_align(align)) {
         return EINVAL;
     }
@@ -120,59 +176,19 @@ int ninpia_va_alloc_range(ninpia_va_alloc_t *alloc, uint64_t size, uint64_t alig
         return ENOMEM;
     }
 
-    ninpia_va_extent_t *prev = NULL;
-    ninpia_va_extent_t *cur = alloc->head;
-    while (cur) {
-        uint64_t rem = cur->start & (align - 1ull);
-        uint64_t pad = rem ? (align - rem) : 0ull;
-
-        if (pad <= cur->size && size <= cur->size - pad) {
-            uint64_t aligned = cur->start + pad;
-            uint64_t suffix = cur->size - pad - size;
-
-            if (pad == 0ull && suffix == 0ull) {
-                /* Exact match: remove extent node */
-                if (prev) {
-                    prev->next = cur->next;
-                } else {
-                    alloc->head = cur->next;
-                }
-                va_node_free_locked(alloc, cur);
-                alloc->num_extents--;
-            } else if (pad == 0ull) {
-                /* Front slice: shrink from start */
-                cur->start = aligned + size;
-                cur->size = suffix;
-            } else if (suffix == 0ull) {
-                /* Back slice: shrink from end */
-                cur->size = pad;
-            } else {
-                /* Middle split: allocate right extent from lock-internal node pool before mutating list */
-                ninpia_va_extent_t *right = va_node_alloc_locked(alloc);
-                if (!right) {
-                    pthread_mutex_unlock(&alloc->lock);
-                    return ENOMEM;
-                }
-                right->start = aligned + size;
-                right->size = suffix;
-                right->next = cur->next;
-                cur->size = pad;
-                cur->next = right;
-                alloc->num_extents++;
-            }
-
-            alloc->free_bytes -= size;
-            *out_va = aligned;
-            pthread_mutex_unlock(&alloc->lock);
-            return 0;
-        }
-
-        prev = cur;
-        cur = cur->next;
+    uint64_t eff_min = (min_va > alloc->base) ? min_va : alloc->base;
+    int rc = va_alloc_pass_locked(alloc, size, align, eff_min, out_va);
+    if (rc == ENOMEM && eff_min > alloc->base) {
+        /* Fallback to lower zone if the preferred upper zone could not fit this request */
+        rc = va_alloc_pass_locked(alloc, size, align, alloc->base, out_va);
     }
 
     pthread_mutex_unlock(&alloc->lock);
-    return ENOMEM;
+    return rc;
+}
+
+int ninpia_va_alloc_range(ninpia_va_alloc_t *alloc, uint64_t size, uint64_t align, uint64_t *out_va) {
+    return ninpia_va_alloc_range_from(alloc, size, align, 0ull, out_va);
 }
 
 int ninpia_va_free_range(ninpia_va_alloc_t *alloc, uint64_t va, uint64_t size) {

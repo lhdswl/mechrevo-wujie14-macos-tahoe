@@ -410,24 +410,32 @@ void promoteIconServices() {
     size_t count = got / sizeof(struct kinfo_proc);
     const auto *procs = reinterpret_cast<const struct kinfo_proc *>(buf.data());
     std::vector<pid_t> prioFast;
+    std::vector<pid_t> thumbFast;
     std::vector<pid_t> secFast;
     for (size_t i = 0; i < count; i++) {
         pid_t pid = procs[i].kp_proc.p_pid;
         if (pid <= 1) continue;
         char full[PROC_PIDPATHINFO_MAXSIZE];
         full[0] = '\0';
-        proc_name(pid, full, sizeof(full));
-        const char *nm = full[0] ? full : procs[i].kp_proc.p_comm;
+        const char *nm = procs[i].kp_proc.p_comm;
+        if (proc_pidpath(pid, full, sizeof(full)) > 0 && full[0] != '\0') {
+            const char *slash = strrchr(full, '/');
+            nm = (slash && slash[1] != '\0') ? (slash + 1) : full;
+        } else if (proc_name(pid, full, sizeof(full)) > 0 && full[0] != '\0') {
+            nm = full;
+        }
         std::string low(nm);
         for (char &ch : low) {
             if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
         }
         const bool isCoreIcon = (low == "iconservicesagent" || low == "iconservicesd");
-        const bool isThumbOrQl = (low == "quicklookuiservice" || low == "quicklookd" ||
-                                  low == "quicklooksatellite" || low == "imagethumbnailextension" ||
-                                  low == "textthumbnailextension" || low == "lsd" ||
-                                  low.find("thumbnailsagent") != std::string::npos);
-        if (!isCoreIcon && !isThumbOrQl) continue;
+        const bool isThumb = (low.find("thumbnailsagent") != std::string::npos ||
+                              low == "imagethumbnailextension" ||
+                              low == "packagethumbnailextension" ||
+                              low == "textthumbnailextension");
+        const bool isQlOrLsd = (low == "quicklookuiservice" || low == "quicklookd" ||
+                                low == "quicklooksatellite" || low == "lsd");
+        if (!isCoreIcon && !isThumb && !isQlOrLsd) continue;
 
         errno = 0;
         int pr = getpriority(PRIO_DARWIN_PROCESS, static_cast<id_t>(pid));
@@ -443,6 +451,8 @@ void promoteIconServices() {
                 (void)setpriority(PRIO_PROCESS, static_cast<id_t>(pid), -4);
             }
             prioFast.push_back(pid);
+        } else if (isThumb) {
+            thumbFast.push_back(pid);
         } else {
             secFast.push_back(pid);
         }
@@ -457,6 +467,7 @@ void promoteIconServices() {
         added++;
     };
     for (pid_t p : prioFast) pushPid(p);
+    for (pid_t p : thumbFast) pushPid(p);
     for (pid_t p : secFast) pushPid(p);
 
     if (csv != lastFastCsv) {
@@ -611,21 +622,27 @@ void applyRepair(const std::string &req, bool edpon_busy, int &zc_flt) {
             unlink(kVcnNoEncMarker);
             unlink(kZeroCopyOff);
             refreshPanelVrrCaps();
+            RepairAllPlan rp = evalRepairAllPlan(readCtl("drr", "auto"), gSt.panel_vrr_ok, gSt.panel_vrr_min_hz,
+                                                 readCtl("sleep-mode", "s0i3"), gSt.has_s0i3_kmd);
             sysctlSetInt("debug.ninpia_fb_zc_faults", 0);
             sysctlSetInt("debug.ninpia_fb_zerocopy", 1);
-            sysctlSetInt("debug.ninpia_fb_drr", gSt.panel_vrr_ok ? 1 : 0);
-            sysctlSetInt("debug.ninpia_fb_drr_idle_hz", gSt.panel_vrr_min_hz);
+            sysctlSetInt("debug.ninpia_fb_drr", rp.fb_drr);
+            sysctlSetInt("debug.ninpia_fb_drr_idle_hz", rp.drr_idle_hz);
             sysctlSetInt("debug.ninpia_fb_gamma", 1);
             sysctlSetInt("debug.ninpia_hevc_boardid", 1);
             sysctlSetInt("debug.ninpia_av1_cap", 1);
-            sysctlSetInt("debug.ninpia_pm_dcn_s0i3", 127);
+            sysctlSetInt("debug.ninpia_pm_dcn_s0i3", rp.dcn_s0i3);
             zc_flt = 0;
             gSt.last_zc = "1";
             gSt.zc_auto_done = true;
+            /* Issue #11: invalidate cached DRR & sleep-mode policy keys so the main loop
+             * re-applies full ctl-driven DRR / sleep parameters cleanly on the next tick. */
+            gSt.last_drr_cfg.clear();
+            gSt.last_sleep_mode.clear();
             if (vcnNeedsHwRecover()) recoverVcnHw();
-            removeDirRecursive("/Library/Caches/com.apple.iconservices.store");
-            const char *ic[] = {"iconservicesagent"};
-            killProcessesByName(ic, 1, SIGKILL);
+            /* Keep warm /Library/Caches/com.apple.iconservices.store intact during general health
+             * repair (use explicit repair-icons to wipe & rebuild); just re-promote icon daemons. */
+            promoteIconServices();
             status = std::string("一键自检修复完成 (") + ts + ")";
         }
     }
@@ -720,7 +737,7 @@ void runPolicyTick(bool from_event) {
     // Event-driven AC/Battery source (zero fork via IOKit PowerSources)
     gSt.is_ac = queryAcPower();
 
-    // 60-second Battery cold-boot burst window + 15-second post-S0i3 wake burst window
+    // 60-second Battery cold-boot burst window + 30-second post-S0i3 wake burst window
     int64_t now_s = static_cast<int64_t>(time(nullptr));
     if (woke) {
         gSt.last_wake_sec = now_s;

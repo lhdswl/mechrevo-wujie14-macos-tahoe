@@ -25,10 +25,15 @@
 #define NINPIA_PROP_SURF_MARK_CB   "ninpia-surf-mark-fn"
 #define NINPIA_PROP_RESUME_DISP_CB "ninpia-resume-disp-fn"
 #define NINPIA_PROP_PROXY_OPEN_CB  "ninpia-proxy-open-fn"
+#define NINPIA_PROP_VBL_REG_CB     "ninpia-vbl-reg-fn"
+#define NINPIA_PROP_VBL_CTL_CB     "ninpia-vbl-ctl-fn"
 
 /* Callback signatures exchanged in-kernel between NinpiaDisplay and NinpiaKMD */
 typedef int (*NinpiaSurfMarkFn)(uint32_t iosurfaceId, uint32_t pending);
 typedef int (*NinpiaResumeDisplayFn)(void);
 typedef int (*NinpiaProxyOpenFn)(void *owningTask, void **outUserClient);
+typedef void (*NinpiaHwVblFn)(uint32_t headMask);
+typedef int (*NinpiaVblRegFn)(NinpiaHwVblFn cb, int queryOnly);
+typedef int (*NinpiaVblCtlFn)(uint32_t head, int enable);
 
 #endif /* NINPIA_DISPLAY_LINK_H */

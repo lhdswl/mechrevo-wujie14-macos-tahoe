@@ -1048,7 +1048,8 @@ static bool ninpia_mtl_is_denied_process(const char *prog)
     sharedCfg.slab_size = kNinpiaSlabSize;
     sharedCfg.max_alloc_size = kNinpiaSlabMaxAlloc;
     sharedCfg.min_align = kNinpiaSlabMinAlign;
-    sharedCfg.slab_align = 65536ull;
+    /* Align 4 MiB slabs to 2 MiB leaf-PT boundaries so each slab uses exactly 2 leaf PTs (not 3). */
+    sharedCfg.slab_align = (2ull << 20);
     sharedCfg.max_slabs = kNinpiaSlabMaxSlabs;
     sharedCfg.max_idle_slabs = kNinpiaSlabMaxIdleSlabs;
     sharedCfg.require_low_va = false;

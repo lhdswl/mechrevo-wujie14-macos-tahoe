@@ -229,6 +229,147 @@ static int cmd_loadfw(io_connect_t conn, int argc, char **argv) {
     return (pout[0] == 0ull) ? 0 : 1;
 }
 
+static void build_vcn_dec_ib(uint32_t *ib, uint64_t msg_va) {
+    const uint32_t pack = 39u; /* 33 + 4 + 2 dwords */
+    ib[0] = 0x10u;
+    ib[1] = 0x30000002u; /* single queue checksum */
+    ib[2] = 0u;
+    ib[3] = pack;
+    ib[4] = 0x10u;
+    ib[5] = 0x30000001u; /* engine info */
+    ib[6] = 0x3u;        /* decode engine */
+    ib[7] = pack * 4u;
+    ib[8] = 33u * 4u + 8u;
+    ib[9] = 0x1u;        /* AMDGPU_VCN_IB_FLAG_DECODE_BUFFER */
+    memset(&ib[10], 0, 33u * sizeof(uint32_t));
+    ib[10] = 0x1u;       /* AMDGPU_VCN_CMD_FLAG_MSG_BUFFER */
+    ib[11] = (uint32_t)(msg_va >> 32);
+    ib[12] = (uint32_t)(msg_va & 0xFFFFFFFFu);
+    uint32_t sum = 0u;
+    for (uint32_t i = 0u; i < pack; i++) sum += ib[4u + i];
+    ib[2] = sum;
+}
+
+static int vcn_submit_wait(io_connect_t conn, uint32_t ctx_id, uint64_t ib_va, uint32_t ib_bytes, uint64_t *seq_out) {
+    struct {
+        struct NinpiaSubmitIn hdr;
+        struct NinpiaIbDesc   ib;
+    } pkt;
+    memset(&pkt, 0, sizeof(pkt));
+    pkt.hdr.abi_version = NINPIA_ABI_MAJOR;
+    pkt.hdr.ctx_id      = ctx_id;
+    pkt.hdr.num_ibs     = 1u;
+    pkt.ib.va_start     = ib_va;
+    pkt.ib.ib_bytes     = ib_bytes;
+    pkt.ib.ip_type      = NINPIA_IP_VCN_UNIFIED;
+    uint64_t seq = 0ull;
+    uint32_t nseq = 1u;
+    kern_return_t kr = IOConnectCallMethod(conn, NINPIA_SEL_SUBMIT, NULL, 0, &pkt, sizeof(pkt), &seq, &nseq, NULL, NULL);
+    if (kr != KERN_SUCCESS) return 1;
+    if (seq_out) *seq_out = seq;
+    uint64_t win[2] = { seq, 2000000000ull };
+    uint64_t wout[3] = {};
+    uint32_t nwout = 3u;
+    kr = IOConnectCallScalarMethod(conn, NINPIA_SEL_WAIT_SEQ, win, 2, wout, &nwout);
+    return (kr == KERN_SUCCESS && nwout >= 1u && wout[0] == 0ull) ? 0 : 1;
+}
+
+/* Prime VCN 4.0.2 firmware SMU_DPM_IF on cold boot via a 1-shot decode CREATE+DESTROY IB
+ * + SMU SetHardMinVcn(0)/SetSoftMinVcn(0), releasing boot P0 (2400/2057 MHz) down to idle 800/800 MHz. */
+static int cmd_vcn_prime(io_connect_t conn) {
+    uint64_t hs[4] = {};
+    uint32_t hsCnt = 4u;
+    if (IOConnectCallScalarMethod(conn, NINPIA_SEL_HANDSHAKE, NULL, 0, hs, &hsCnt) != KERN_SUCCESS) {
+        fprintf(stderr, "vcn-prime: handshake failed\n");
+        return 1;
+    }
+    struct NinpiaDeviceInfo inf;
+    size_t infSz = sizeof(inf);
+    memset(&inf, 0, sizeof(inf));
+    if (IOConnectCallStructMethod(conn, NINPIA_SEL_DEVICE_INFO, NULL, 0, &inf, &infSz) != KERN_SUCCESS ||
+        (inf.flags & NINPIA_DEV_F_VCN_READY) == 0u) {
+        fprintf(stderr, "vcn-prime: VCN not ready (flags=0x%x)\n", inf.flags);
+        return 1;
+    }
+    struct NinpiaCtxCtl cin = { NINPIA_CTX_OP_ALLOC, 0u, 0u, 0 };
+    struct NinpiaCtxCtl cout;
+    size_t csz = sizeof(cout);
+    memset(&cout, 0, sizeof(cout));
+    if (IOConnectCallStructMethod(conn, NINPIA_SEL_CTX_CTL, &cin, sizeof(cin), &cout, &csz) != KERN_SUCCESS ||
+        cout.ctx_id == 0u) {
+        fprintf(stderr, "vcn-prime: ctx alloc failed\n");
+        return 1;
+    }
+    const uint32_t ctx_id = cout.ctx_id;
+
+    struct NinpiaBoAllocIn bin = { 16384ull, 4096ull, NINPIA_DOMAIN_GTT, NINPIA_BO_F_CPU_ACCESS };
+    uint64_t bout[4] = {};
+    uint32_t nbout = 4u;
+    if (IOConnectCallMethod(conn, NINPIA_SEL_BO_ALLOC, NULL, 0, &bin, sizeof(bin), bout, &nbout, NULL, NULL) != KERN_SUCCESS ||
+        bout[0] == 0ull) {
+        fprintf(stderr, "vcn-prime: bo alloc failed\n");
+        return 1;
+    }
+    const uint32_t bo_handle = (uint32_t)bout[0];
+    mach_vm_address_t cpu_addr = 0;
+    mach_vm_size_t cpu_sz = 0;
+    if (IOConnectMapMemory64(conn, bo_handle, mach_task_self(), &cpu_addr, &cpu_sz, kIOMapAnywhere) != KERN_SUCCESS ||
+        !cpu_addr) {
+        uint64_t fin[1] = { bo_handle };
+        (void)IOConnectCallScalarMethod(conn, NINPIA_SEL_BO_FREE, fin, 1, NULL, NULL);
+        fprintf(stderr, "vcn-prime: cpu map failed\n");
+        return 1;
+    }
+    const uint64_t gpu_va = 0x140000000ull; /* 40-bit MMHUB low VA */
+    struct NinpiaVmMapIn vm;
+    memset(&vm, 0, sizeof(vm));
+    vm.handle   = bo_handle;
+    vm.op       = NINPIA_VM_OP_MAP;
+    vm.flags    = NINPIA_VM_F_READABLE | NINPIA_VM_F_WRITEABLE | NINPIA_VM_F_EXECUTABLE;
+    vm.gpu_va   = gpu_va;
+    vm.map_size = 16384ull;
+    int rc = 1;
+    uint64_t s1 = 0ull, s2 = 0ull;
+    if (IOConnectCallStructMethod(conn, NINPIA_SEL_VM_MAP, &vm, sizeof(vm), NULL, NULL) == KERN_SUCCESS) {
+        uint8_t *base = (uint8_t *)(uintptr_t)cpu_addr;
+        memset(base, 0, 16384u);
+        const uint32_t sh = 0x8000CAFEu;
+        const uint32_t c_tpl[14] = {
+            0x28u, 0x38u, 0x1u, 0x0u, sh, 0x0u, 0x1u, 0x28u, 0x10u, 0x0u, 0x7u, 0x0u, 0x780u, 0x440u
+        };
+        const uint32_t d_tpl[6] = { 0x28u, 0x18u, 0x0u, 0x2u, sh, 0x0u };
+        memcpy(base + 0x2000u, c_tpl, sizeof(c_tpl));
+        memcpy(base + 0x3000u, d_tpl, sizeof(d_tpl));
+        build_vcn_dec_ib((uint32_t *)(base + 0x0000u), gpu_va + 0x2000ull);
+        build_vcn_dec_ib((uint32_t *)(base + 0x1000u), gpu_va + 0x3000ull);
+        __sync_synchronize();
+        if (vcn_submit_wait(conn, ctx_id, gpu_va + 0x0000ull, 43u * 4u, &s1) == 0 &&
+            vcn_submit_wait(conn, ctx_id, gpu_va + 0x1000ull, 43u * 4u, &s2) == 0) {
+            rc = 0;
+        }
+        vm.op = NINPIA_VM_OP_UNMAP;
+        (void)IOConnectCallStructMethod(conn, NINPIA_SEL_VM_MAP, &vm, sizeof(vm), NULL, NULL);
+    }
+    (void)IOConnectUnmapMemory64(conn, bo_handle, mach_task_self(), cpu_addr);
+    uint64_t fin[1] = { bo_handle };
+    (void)IOConnectCallScalarMethod(conn, NINPIA_SEL_BO_FREE, fin, 1, NULL, NULL);
+    cin.op = NINPIA_CTX_OP_FREE;
+    cin.ctx_id = ctx_id;
+    csz = sizeof(cout);
+    (void)IOConnectCallStructMethod(conn, NINPIA_SEL_CTX_CTL, &cin, sizeof(cin), &cout, &csz);
+
+    /* Release VCN hard/soft min clocks (best-effort; only root succeeds, harmless otherwise) */
+    uint64_t smuOut[2] = {};
+    uint32_t smuCnt = 2u;
+    uint64_t smu08[2] = { 0x08ull, 0ull };
+    uint64_t smu15[2] = { 0x15ull, 0ull };
+    (void)IOConnectCallScalarMethod(conn, NINPIA_SEL_PRIV_SMU_MSG, smu08, 2, smuOut, &smuCnt);
+    smuCnt = 2u;
+    (void)IOConnectCallScalarMethod(conn, NINPIA_SEL_PRIV_SMU_MSG, smu15, 2, smuOut, &smuCnt);
+    printf("vcn-prime rc=%d seq=%llu,%llu\n", rc, (unsigned long long)s1, (unsigned long long)s2);
+    return rc;
+}
+
 static int cmd_claim(io_connect_t conn, int argc, char **argv) {
     uint64_t val = (argc >= 1) ? parse_u64(argv[0]) : 1ull;
     kern_return_t kr = IOConnectCallScalarMethod(conn, NINPIA_SEL_PRIV_CLAIM_GPU, &val, 1, NULL, NULL);
@@ -250,6 +391,7 @@ static void usage(void) {
             "  psp-load <fw_type> <file> [skip_bytes]    Stage & load IP firmware via PSP (root)\n"
             "  loadfw <file> <skip> <sz> <type> <off>    Stage FW to exact VRAM offset & load via PSP (root)\n"
             "  psp-autoload-rlc                          Trigger PSP AUTOLOAD_RLC (root)\n"
+            "  vcn-prime                                 Prime VCN 4.0.2 DPM idle state via CREATE+DESTROY IB\n"
             "  claim <0|1>                               Publish ninpia-gpu-ready (root)\n");
 }
 
@@ -295,6 +437,8 @@ int main(int argc, char **argv) {
         kern_return_t kr = IOConnectCallScalarMethod(conn, NINPIA_SEL_PRIV_PSP_CTL, in, 2, out, &outCnt);
         printf("psp-autoload-rlc kr=0x%x status=0x%llx us=%llu\n", kr, (unsigned long long)out[0], (unsigned long long)out[1]);
         rc = (kr == KERN_SUCCESS && out[0] == 0) ? 0 : 1;
+    } else if (strcmp(argv[1], "vcn-prime") == 0) {
+        rc = cmd_vcn_prime(conn);
     } else if (strcmp(argv[1], "claim") == 0) {
         rc = cmd_claim(conn, argc - 2, argv + 2);
     } else {

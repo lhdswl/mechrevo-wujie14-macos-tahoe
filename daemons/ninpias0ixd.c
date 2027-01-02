@@ -9,7 +9,8 @@
  *             pauses local.hdmid, runs dmubboot edpsuspend on kIOMessageSystemWillSleep;
  *             waits for NinpiaKMD::setPowerState(1) (debug.ninpia_deep_idle_wakes) and runs
  *             edp-on.sh on kIOMessageSystemHasPoweredOn.
- *   shallow : Mode 2 (0.3s Shallow Deep Idle) — zero pre-sleep teardown; defensive OTG0 check on wake.
+ *   shallow : Mode 2 (0.3s Shallow Deep Idle) — drains VMID15 zero-copy before sleep;
+ *             verifies OTG0 & head0 IOP progress on wake and re-arms zero-copy cleanly.
  *   display : Mode 3 (Display-Only Sleep, disablesleep=1 managed by local.ninpiappcd).
  *
  * Build on WUJIE 14:
@@ -53,6 +54,7 @@ extern char **environ;
 #define TEST_LOCK_FILE "/Users/Shared/ninpia/.run/s0i3-test-active"
 #define HDMID_LOCK_DIR "/Users/Shared/ninpia/.run/hdmid.lock"
 #define HDMI_OFF_FILE  "/Users/Shared/ninpia/display/off"
+#define ZEROCOPY_OFF_FILE "/Users/Shared/ninpia/zerocopy-off"
 #define NINPIACTL_BIN     "/Users/Shared/ninpia/bin/ninpiactl"
 #define NINPIADMUB_BIN   "/Users/Shared/ninpia/bin/ninpiadmub"
 #define EDP_GLOBALS    "/Users/Shared/ninpia/display/edp_globals.txt"
@@ -73,6 +75,7 @@ static int  gSleepEnterSleeps = 0;
 static IOPMAssertionID gPromoteAid = 0;
 static int  gPromoteTicks = 0;
 static int  gZcWas = 1;
+static int  gShallowZcWas = 0;
 static int  gMmvmWas = 1;
 static char gSavedDuty[32] = "0xc0008ca0";
 static uint32_t gSavedLevel = 0;
@@ -939,7 +942,14 @@ static void power_cb(void *refCon, io_service_t service, natural_t msgType, void
                          read_lid_state(), read_wrangler_power_state());
             recover_from_s0i3_sleep("willNotSleep", 1);
         } else {
-            log_msg("willNotSleep: idle (no pending s0i3 sleep)");
+            if (gShallowZcWas == 1 && access(ZEROCOPY_OFF_FILE, F_OK) != 0) {
+                sysctl_set_int("debug.ninpia_fb_zc_faults", 0);
+                sysctl_set_int("debug.ninpia_fb_zerocopy", 1);
+                log_msg("willNotSleep(shallow): aborted sleep -> restored zerocopy=1");
+            } else {
+                log_msg("willNotSleep: idle (no pending s0i3 sleep)");
+            }
+            gShallowZcWas = 0;
         }
         break;
     }
@@ -1035,7 +1045,18 @@ static void power_cb(void *refCon, io_service_t service, natural_t msgType, void
             __atomic_store_n(&gDidS0i3Sleep, 1, __ATOMIC_RELEASE);
             arm_darkwake_timer();
         } else {
-            log_msg_sync("willSleep(mode=%s): fast path, calling IOAllowPowerChange", mode);
+            /* Issue #8/#12: drain VMID15 zero-copy back to VMID=0 + L1 TLB=0 BEFORE shallow
+             * sleep so wake never scans a stale cached slot or latches a DCN VM fault. */
+            const int cur_zc = sysctl_get_int("debug.ninpia_fb_zerocopy", 0);
+            if (cur_zc == 1) {
+                gShallowZcWas = 1;
+                sysctl_set_int("debug.ninpia_fb_zerocopy", 0);
+                usleep(30000);
+            } else {
+                gShallowZcWas = 0;
+            }
+            log_msg_sync("willSleep(mode=%s): shallow drain zc=%d->0, calling IOAllowPowerChange",
+                         mode, gShallowZcWas);
             ninpia_s0ix_fsm_reset_sleep(&gFsm);
             __atomic_store_n(&gDidS0i3Sleep, 0, __ATOMIC_RELEASE);
             disarm_darkwake_timer();
@@ -1058,16 +1079,22 @@ static void power_cb(void *refCon, io_service_t service, natural_t msgType, void
             __atomic_store_n(&gDidS0i3Sleep, 0, __ATOMIC_RELEASE);
             recover_from_s0i3_sleep("poweredOn", 0);
         } else {
+            const int want_shallow_zc = gShallowZcWas;
+            gShallowZcWas = 0;
             char otg0[32];
+            int iop_ok_live = 0;
             if (read_reg_hex("0x5001", otg0, sizeof(otg0)) == 0 && !otg0_hex_is_enabled(otg0)) {
-                log_msg("poweredOn(shallow): OTG0=%s disabled (bit0=0), running fallback edp-on.sh", otg0);
-                char *const edp_argv[] = { "/bin/bash", EDP_ON_SH, gSavedDuty, "1", "1", NULL };
+                log_msg("poweredOn(shallow): OTG0=%s disabled (bit0=0), running fallback edp-on.sh (zc=%d)",
+                        otg0, want_shallow_zc);
+                char *const edp_argv[] = {
+                    "/bin/bash", EDP_ON_SH, gSavedDuty,
+                    (want_shallow_zc && access(ZEROCOPY_OFF_FILE, F_OK) != 0) ? "1" : "0", "1", NULL
+                };
                 (void)run_cmd(edp_argv);
             } else {
-                // Issue #5: Verify head0 IOP frames actually advance after shallow wake.
-                // Even when OTG0 is alive, macOS IOAccelDisplayMachine can leave an open
-                // mode-change nest or cleared enable gate across sleep; replay s0i3 Step 9
-                // (forceWake + NinpiaAccelerator::resumeDisplay + ninpia_userwake) if head0 IOP stalls.
+                // Issue #5/#8: Verify head0 IOP frames actually advance after shallow wake.
+                // Replay s0i3 Step 9 (forceWake + NinpiaAccelerator::resumeDisplay + ninpia_userwake)
+                // with a second escalation pass if head0 IOP stalls after long overnight sleep.
                 const char *iop_key = "debug.ninpia_disp_iop_ok_h0";
                 int64_t iop0 = sysctl_get_i64(iop_key, -1);
                 if (iop0 < 0) {
@@ -1084,27 +1111,45 @@ static void power_cb(void *refCon, io_service_t service, natural_t msgType, void
                     }
                 }
                 if (iop0 >= 0 && iop_now <= iop0) {
-                    log_msg("poweredOn(shallow): OTG0=%s ok but %s stalled at %lld -> recovering via forceWake+resumeDisplay",
-                            otg0[0] ? otg0 : "?", iop_key, (long long)iop0);
-                    sysctl_set_int("debug.ninpia_fb_wake", 1);
-                    sysctl_set_int("debug.ninpia_disp_resume", 1);
-                    if (access(USERWAKE_BIN, X_OK) == 0) {
-                        char *const uw_argv[] = { USERWAKE_BIN, "15", NULL };
-                        (void)run_cmd(uw_argv);
-                    }
                     int64_t iop_after = iop0;
-                    for (int w = 0; w < 30; w++) {
-                        usleep(50000);
-                        iop_after = sysctl_get_i64(iop_key, iop0);
-                        if (iop_after > iop0)
-                            break;
+                    for (int pass = 1; pass <= 2 && iop_after <= iop0; pass++) {
+                        if (pass == 2)
+                            usleep(250000);
+                        log_msg("poweredOn(shallow): OTG0=%s ok but %s stalled at %lld -> pass %d forceWake+resumeDisplay",
+                                otg0[0] ? otg0 : "?", iop_key, (long long)iop0, pass);
+                        sysctl_set_int("debug.ninpia_fb_wake", 1);
+                        if (pass == 2)
+                            usleep(100000);
+                        sysctl_set_int("debug.ninpia_disp_resume", 1);
+                        if (access(USERWAKE_BIN, X_OK) == 0) {
+                            char *const uw_argv[] = { USERWAKE_BIN, "15", NULL };
+                            (void)run_cmd(uw_argv);
+                        }
+                        const int wait_iters = (pass == 1) ? 30 : 40;
+                        for (int w = 0; w < wait_iters; w++) {
+                            usleep(50000);
+                            iop_after = sysctl_get_i64(iop_key, iop0);
+                            if (iop_after > iop0)
+                                break;
+                        }
                     }
+                    iop_ok_live = (iop_after > iop0) ? 1 : 0;
                     log_msg("poweredOn(shallow): recovery result %s %lld->%lld (%s)",
                             iop_key, (long long)iop0, (long long)iop_after,
-                            (iop_after > iop0) ? "RECOVERED" : "STILL_STALLED");
+                            iop_ok_live ? "RECOVERED" : "STILL_STALLED");
                 } else {
+                    iop_ok_live = 1;
                     log_msg("poweredOn(shallow): instant wake ok (OTG0=%s %s=%lld->%lld)",
                             otg0[0] ? otg0 : "?", iop_key, (long long)iop0, (long long)iop_now);
+                }
+                if (iop_ok_live && want_shallow_zc && access(ZEROCOPY_OFF_FILE, F_OK) != 0) {
+                    /* Issue #8/#12: DisplayPipe is live on VMID=0; wait 100 ms to settle, then
+                     * cleanly re-arm DCN VMID15 zero-copy with fresh CTX15 init. */
+                    usleep(100000);
+                    sysctl_set_int("debug.ninpia_fb_zc_faults", 0);
+                    sysctl_set_int("debug.ninpia_fb_zerocopy", 1);
+                    log_msg("poweredOn(shallow): re-armed zerocopy=1 (faults=%d)",
+                            sysctl_get_int("debug.ninpia_fb_zc_faults", -1));
                 }
             }
             if (gHdmidPaused) {

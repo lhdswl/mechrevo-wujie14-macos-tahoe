@@ -192,6 +192,8 @@ static constexpr uint32_t kIhFloodCntl             = kOssSeg0 + 0x00D5u; /* 0x11
 static constexpr uint32_t kIhStormClient           = kOssSeg0 + 0x00DAu; /* 0x117A */
 static constexpr uint32_t kIhMsiStorm              = kOssSeg0 + 0x00F1u; /* 0x1191 */
 static constexpr uint32_t kIhChicken               = kOssSeg0 + 0x018Du; /* 0x122D */
+static constexpr uint32_t kIhClientIdDcn           = 0x04u; /* SOC21_IH_CLIENTID_DCN */
+static constexpr uint32_t kIhSrcIdOtg0VupdateNoLock = 0x57u; /* 0x57..0x5A for OTG0..3 */
 
 /* PSP 13.0.4 (mp_13_0_4_offset.h + kMpSeg1) */
 static constexpr uint32_t kPspC2pMsg58             = kMpSeg1 + 0x007Au; /* 0x1607A */
@@ -266,8 +268,14 @@ static constexpr uint32_t kDcnOtg0VTotalCtrl       = kDcnSeg2 + 0x1B33u; /* 0x4F
 static constexpr uint32_t kDcnOtg0Control          = kDcnSeg2 + 0x1B41u; /* 0x5001 */
 static constexpr uint32_t kDcnOtg0StatusPosition   = kDcnSeg2 + 0x1B4Au; /* 0x500A [15:0]=VPOS, [31:16]=HPOS */
 static constexpr uint32_t kDcnOtg0StatusFrameCount = kDcnSeg2 + 0x1B4Cu; /* 0x500C */
+static constexpr uint32_t kDcnOtg0GlobalSyncStatus = kDcnSeg2 + 0x1B89u; /* 0x5049 */
 static constexpr uint32_t kDcnOtg0MasterUpdateLock = kDcnSeg2 + 0x1B8Au; /* 0x504A */
 static constexpr uint32_t kDcnOtgStride            = 0x0080u;            /* OTG1 - OTG0 */
+static constexpr uint32_t kDcnOtgVupdateNoLockIntEn    = (1u << 12);     /* 0x00001000 */
+static constexpr uint32_t kDcnOtgVupdateNoLockOccurred = (1u << 14);     /* 0x00004000 */
+static constexpr uint32_t kDcnOtgVupdateNoLockIntSts   = (1u << 15);     /* 0x00008000 */
+static constexpr uint32_t kDcnOtgVupdateNoLockEventClr = (1u << 16);     /* 0x00010000 W1C */
+static constexpr uint32_t kDcnOtgSyncAllClearMask      = 0x00410410u;    /* bits 4,10,16,22 W1C */
 
 static constexpr uint32_t kDcnVmFbLocBase          = kDcnSeg2 + 0x0475u; /* 0x3935 */
 static constexpr uint32_t kDcnVmFbLocTop           = kDcnSeg2 + 0x0476u; /* 0x3936 */

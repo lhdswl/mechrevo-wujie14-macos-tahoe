@@ -549,6 +549,70 @@ int main() {
         assert(defaultPhoenixCuTopology(0x15C8u, 0xC1u).activeCu == 4u);
     }
 
-    std::printf("PASS: test_ninpia_kmd_unit (SMU DPM+Race+IdleBackoff+VcnWatchdog, Adaptive GFXOFF, Batch VM sel14, LazyPT, Comp0 Isolation/VMID/MSI/Wake/WrapAlign/Quarantine, PTE_FRAG+Split, Contig Backoff, IH v6.0, VMID Evict, VCN4 DPG/Isolation, GFX11 SQ_CMD/ENG1/S0i3-VMID/CanonVA/IB, CP_DEBUG/MSI/FaultDecode, Dynamic UMA/GTT + >=2GB VRAM + HW CU Fuse Topology)\n");
+    /* 21. RAM-Scaled GPUVM PT Pool Config & Submit TLB Double-Flush Elimination (Build 113) */
+    {
+        /* 16 GiB RAM (12 GiB GTT) -> 16,384 PTs (32 GiB VA ceiling), hash 32768, watermark 12288 */
+        const auto pt16 = computePtPoolConfig(12ull << 30);
+        assert(pt16.maxPtPages == 16384u);
+        assert(pt16.hashSize == 32768u && (pt16.hashSize & (pt16.hashSize - 1u)) == 0u);
+        assert(pt16.maxPtPages <= 65535u); /* Fits uint16_t hash index */
+        assert(pt16.reclaimWatermark == 12288u && pt16.reclaimWatermark < pt16.maxPtPages);
+        assert(pt16.cacheCap == 1024u);
+        assert(!shouldReclaimEmptyPt(12287u, pt16.reclaimWatermark));
+        assert(shouldReclaimEmptyPt(12288u, pt16.reclaimWatermark));
+
+        /* 32 GiB+ RAM (24 GiB GTT) -> 32,768 PTs (64 GiB VA ceiling), hash 65536 */
+        const auto pt32 = computePtPoolConfig(24ull << 30);
+        assert(pt32.maxPtPages == 32768u);
+        assert(pt32.hashSize == 65536u && (pt32.hashSize & (pt32.hashSize - 1u)) == 0u);
+        assert(pt32.maxPtPages <= 65535u);
+        assert(pt32.reclaimWatermark == 24576u);
+
+        /* Submit TLB decision: avoid redundant second ENG17 flush when pendingRetire was already flushed */
+        const auto aDirtyReady = decideSubmitTlbAction(true, true, true, false);
+        assert(aDirtyReady.needHwFlush && aDirtyReady.drainRetire);
+        const auto aDirtyWait = decideSubmitTlbAction(true, true, false, false);
+        assert(aDirtyWait.needHwFlush && !aDirtyWait.drainRetire);
+        /* Next submit: tlbDirty=false, retireReady=true, retireTlbFlushed=true -> drain WITHOUT HW flush! */
+        const auto aAlreadyFlushed = decideSubmitTlbAction(false, true, true, true);
+        assert(!aAlreadyFlushed.needHwFlush && aAlreadyFlushed.drainRetire);
+        /* Safety: if pendingRetire was NOT flushed yet (e.g. post-sleep reset), MUST still HW flush! */
+        const auto aUnflushed = decideSubmitTlbAction(false, true, true, false);
+        assert(aUnflushed.needHwFlush && aUnflushed.drainRetire);
+        /* Nothing dirty and retire not ready -> complete no-op */
+        const auto aNoop = decideSubmitTlbAction(false, true, false, true);
+        assert(!aNoop.needHwFlush && !aNoop.drainRetire);
+    }
+
+    /* 22. OSSSYS IH v6.0 DCN OTG VUPDATE_NO_LOCK Classification & MSI-Proof Isolation (Wave 3) */
+    {
+        /* SOC21_IH_CLIENTID_DCN (0x04) + src_id 0x57..0x5A -> heads 0..3 */
+        for (uint32_t h = 0u; h < 4u; h++) {
+            const uint32_t dw0 = 0x04u | ((0x57u + h) << 8);
+            const auto cls = classifyIhIvDw0(dw0);
+            assert(cls.isDcnVbl && cls.dcnHead == h);
+        }
+        /* Wrong client_id (e.g. 0x06 PCIE0, 0x0A GC, 0x12 VMC) or non-VUPDATE src_id MUST NOT match */
+        assert(!classifyIhIvDw0(0x06u | (0x57u << 8)).isDcnVbl);
+        assert(!classifyIhIvDw0(0x0Au | (0xB5u << 8)).isDcnVbl); /* GC EOP */
+        assert(!classifyIhIvDw0(0x04u | (0x3Cu << 8)).isDcnVbl); /* VSTARTUP */
+        assert(!classifyIhIvDw0(0x04u | (0x5Bu << 8)).isDcnVbl); /* OTG4 out of 4-head range */
+
+        /* Pure DCN VBL IVs MUST NOT wake GPU waiters or advance fIrqCount */
+        assert(!shouldWakeGpuOnIhDrain(false, false, false, 0x1u));
+        assert(!shouldWakeGpuOnIhDrain(false, false, true,  0x1u));
+        /* Non-DCN IVs, overflow, or genuine empty-ring GPU wake MUST wake GPU waiters */
+        assert(shouldWakeGpuOnIhDrain(true,  false, false, 0x1u));
+        assert(shouldWakeGpuOnIhDrain(false, true,  false, 0x1u));
+        assert(shouldWakeGpuOnIhDrain(false, false, true,  0x0u));
+
+        /* OTG_GLOBAL_SYNC_STATUS RMW encoders preserve unrelated bits while stripping W1C clear bits */
+        const uint32_t sample = 0x00411411u; /* VSTARTUP_EN + VUPDATE_NO_LOCK_EN + all W1C bits set */
+        assert(encodeOtgVblIrqAck(sample)     == 0x00011001u); /* preserves bit0 & bit12, sets ONLY bit16 */
+        assert(encodeOtgVblIrqEnable(0x1u)    == 0x00001001u); /* sets bit12, preserves bit0, no W1C */
+        assert(encodeOtgVblIrqDisable(sample) == 0x00010001u); /* clears bit12, sets bit16, preserves bit0 */
+    }
+
+    std::printf("PASS: test_ninpia_kmd_unit (SMU DPM+Race+IdleBackoff+VcnWatchdog, Adaptive GFXOFF, Batch VM sel14, RAM-Scaled PT Pool + TLB Dedup, IH v6.0 DCN VBL Isolation, Comp0 Isolation/VMID/MSI/Wake/WrapAlign/Quarantine, PTE_FRAG+Split, Contig Backoff, VMID Evict, VCN4 DPG/Isolation, GFX11 SQ_CMD/ENG1/S0i3-VMID/CanonVA/IB, CP_DEBUG/MSI/FaultDecode, Dynamic UMA/GTT + >=2GB VRAM + HW CU Fuse Topology)\n");
     return 0;
 }

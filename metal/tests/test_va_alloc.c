@@ -276,11 +276,65 @@ static void test_multithreaded_stress(void) {
     printf("[PASS] test_multithreaded_stress (4 threads x 5000 ops)\n");
 }
 
+static void test_segregated_range_from(void) {
+    ninpia_va_alloc_t a;
+    const uint64_t base = 0xFFFF800000000000ull;
+    const uint64_t split = base + (64ull << 20);
+    const uint64_t arena_sz = 256ull << 20;
+    assert(ninpia_va_alloc_init(&a, base, arena_sz) == 0);
+
+    /* Small permanent BO packs at low end [base .. base+64M) */
+    uint64_t s0 = 0, s1 = 0, slab0 = 0, big0 = 0, big1 = 0;
+    assert(ninpia_va_alloc_range(&a, PAGE, PAGE, &s0) == 0);
+    assert(s0 == base);
+
+    /* Large transient BO (>512 KiB) allocates above split inside the SAME 1 GiB PDB0 */
+    assert(ninpia_va_alloc_range_from(&a, 20ull << 20, K64, split, &big0) == 0);
+    assert(big0 == split);
+    assert((big0 >> 30) == (base >> 30)); /* Same 1 GiB PDB0 directory! */
+
+    /* Another small permanent BO stays in low zone, NEVER wedging into big0's region */
+    assert(ninpia_va_alloc_range(&a, K64, K64, &s1) == 0);
+    assert(s1 == base + K64);
+    assert(s1 + K64 <= split);
+
+    /* 4 MiB slab with 2 MiB alignment lands on exact 2 MiB leaf boundary in low zone */
+    assert(ninpia_va_alloc_range(&a, 4ull << 20, M2, &slab0) == 0);
+    assert(slab0 == base + M2);
+    assert((slab0 & (M2 - 1ull)) == 0ull);
+
+    /* Free big0, allocate another small BO -> still does not touch >= split */
+    assert(ninpia_va_free_range(&a, big0, 20ull << 20) == 0);
+    uint64_t s2 = 0;
+    assert(ninpia_va_alloc_range(&a, PAGE, PAGE, &s2) == 0);
+    assert(s2 == base + PAGE);
+
+    /* Fallback test: fill upper zone [split .. base+256M) completely, then request > split falls back to low zone */
+    assert(ninpia_va_alloc_range_from(&a, 192ull << 20, M2, split, &big1) == 0);
+    assert(big1 == split);
+    uint64_t fb = 0;
+    assert(ninpia_va_alloc_range_from(&a, 8ull << 20, M2, split, &fb) == 0);
+    assert(fb < split);
+    assert((fb & (M2 - 1ull)) == 0ull);
+
+    assert(ninpia_va_free_range(&a, fb, 8ull << 20) == 0);
+    assert(ninpia_va_free_range(&a, big1, 192ull << 20) == 0);
+    assert(ninpia_va_free_range(&a, s2, PAGE) == 0);
+    assert(ninpia_va_free_range(&a, slab0, 4ull << 20) == 0);
+    assert(ninpia_va_free_range(&a, s1, K64) == 0);
+    assert(ninpia_va_free_range(&a, s0, PAGE) == 0);
+    check_stats(&a, 0, arena_sz, 1);
+
+    ninpia_va_alloc_destroy(&a);
+    printf("[PASS] test_segregated_range_from\n");
+}
+
 int main(void) {
     test_abi_and_canonical();
     test_init_and_invalid_args();
     test_alignment_and_splits();
     test_coalescing_and_fragmentation();
+    test_segregated_range_from();
     test_multithreaded_stress();
     printf("ALL TESTS PASSED\n");
     return 0;

@@ -44,6 +44,7 @@ bool RingScheduler::init() {
 
 void RingScheduler::stop() {
     fStop = true;
+    (void)registerHwVblCallback(nullptr, false);
     (void)setIrqFenceEnabled(false);
     if (fHangCall) {
         thread_call_cancel_wait(fHangCall);
@@ -1139,6 +1140,12 @@ uint32_t RingScheduler::longestPendingMs() const {
 void RingScheduler::drainIhRing() {
     if (!__atomic_load_n(&fIhActive, __ATOMIC_ACQUIRE) || !fIhWptrCpu || !fKmd || !fKmd->hasMmio())
         return;
+    uint32_t dcnVblMask = 0u;
+    uint32_t dcnVblCount = 0u;
+    bool sawNonDcnIv = false;
+    bool sawOverflow = false;
+    bool sawEmptyPass = false;
+
     IOLockLock(fIhLock);
     if (!__atomic_load_n(&fIhActive, __ATOMIC_ACQUIRE)) {
         IOLockUnlock(fIhLock);
@@ -1160,30 +1167,147 @@ void RingScheduler::drainIhRing() {
             *fIhWptrCpu = cleanWptr;
             fKmd->wreg(ninpia::regs::kIhRbRptr, fIhRptr);
             __atomic_fetch_add(&fIrqOverflows, 1ull, __ATOMIC_RELAXED);
+            sawOverflow = true;
+            /* Acknowledge any armed level-triggered DCN OTG VBL interrupts so they never stick after overflow */
+            const uint32_t armMask = __atomic_load_n(&fDcnVblArmMask, __ATOMIC_ACQUIRE);
+            if (armMask != 0u) {
+                for (uint32_t h = 0u; h < 4u; h++) {
+                    if ((armMask & (1u << h)) == 0u)
+                        continue;
+                    const uint32_t reg = ninpia::regs::kDcnOtg0GlobalSyncStatus + h * ninpia::regs::kDcnOtgStride;
+                    const uint32_t cur = fKmd->rreg(reg);
+                    if (cur != 0xFFFFFFFFu && (cur & ninpia::regs::kDcnOtgVupdateNoLockIntEn)) {
+                        fKmd->wreg(reg, encodeOtgVblIrqAck(cur));
+                        dcnVblMask |= (1u << h);
+                    }
+                }
+            }
             break;
         }
         if (fIhRptr == cleanWptr) {
-            if (pass == 0)
+            if (pass == 0) {
                 fKmd->wreg(ninpia::regs::kIhRbRptr, fIhRptr);
+                sawEmptyPass = true;
+            }
             break;
+        }
+        uint32_t curRptr = fIhRptr;
+        uint32_t passDcnMask = 0u;
+        uint32_t safety = 0u;
+        while (curRptr != cleanWptr && safety < (kIhRingBytes / kIhIvBytes)) {
+            const uint32_t dw0 = fIhCpu ? *reinterpret_cast<const volatile uint32_t *>(fIhCpu + curRptr) : 0u;
+            const IhIvClass cls = classifyIhIvDw0(dw0);
+            if (cls.isDcnVbl) {
+                passDcnMask |= (1u << cls.dcnHead);
+                dcnVblCount++;
+            } else {
+                sawNonDcnIv = true;
+            }
+            curRptr = ihAdvanceRptr(curRptr);
+            safety++;
+        }
+        if (passDcnMask != 0u) {
+            dcnVblMask |= passDcnMask;
+            for (uint32_t h = 0u; h < 4u; h++) {
+                if ((passDcnMask & (1u << h)) == 0u)
+                    continue;
+                const uint32_t reg = ninpia::regs::kDcnOtg0GlobalSyncStatus + h * ninpia::regs::kDcnOtgStride;
+                const uint32_t cur = fKmd->rreg(reg);
+                if (cur != 0xFFFFFFFFu)
+                    fKmd->wreg(reg, encodeOtgVblIrqAck(cur));
+            }
         }
         fIhRptr = cleanWptr;
         fKmd->wreg(ninpia::regs::kIhRbRptr, fIhRptr);
     }
-    __atomic_fetch_add(&fIrqCount, 1ull, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&fIrqEpoch, 1ull, __ATOMIC_RELEASE);
-    if (__atomic_load_n(&fCompSoloPending, __ATOMIC_ACQUIRE) && fQueues[kQueueCompute].ready) {
-        const uint64_t soloSeq = __atomic_load_n(&fCompSoloSeq, __ATOMIC_ACQUIRE);
-        if (shouldMarkCompIrqProven(true, true, readQueueFence(fQueues[kQueueCompute]), soloSeq)) {
-            __atomic_store_n(&fCompIrqProven, true, __ATOMIC_RELEASE);
-            __atomic_store_n(&fCompSoloPending, false, __ATOMIC_RELEASE);
+
+    if (dcnVblCount > 0u)
+        __atomic_fetch_add(&fDcnVblIrqs, dcnVblCount, __ATOMIC_RELAXED);
+
+    /* MSI-proof isolation: NEVER advance fIrqCount / fCompIrqProven on pure DCN VBL IVs! */
+    const bool wakeGpu = shouldWakeGpuOnIhDrain(sawNonDcnIv, sawOverflow, sawEmptyPass, dcnVblMask);
+    if (wakeGpu) {
+        if (sawNonDcnIv || sawOverflow)
+            __atomic_fetch_add(&fIrqCount, 1ull, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&fIrqEpoch, 1ull, __ATOMIC_RELEASE);
+        if ((sawNonDcnIv || sawOverflow) &&
+            __atomic_load_n(&fCompSoloPending, __ATOMIC_ACQUIRE) && fQueues[kQueueCompute].ready) {
+            const uint64_t soloSeq = __atomic_load_n(&fCompSoloSeq, __ATOMIC_ACQUIRE);
+            if (shouldMarkCompIrqProven(true, true, readQueueFence(fQueues[kQueueCompute]), soloSeq)) {
+                __atomic_store_n(&fCompIrqProven, true, __ATOMIC_RELEASE);
+                __atomic_store_n(&fCompSoloPending, false, __ATOMIC_RELEASE);
+            }
         }
+    }
+    NinpiaHwVblFn vblCb = nullptr;
+    if (dcnVblMask != 0u) {
+        vblCb = __atomic_load_n(&fHwVblCb, __ATOMIC_ACQUIRE);
+        if (vblCb)
+            __atomic_fetch_add(&fHwVblInFlight, 1, __ATOMIC_ACQ_REL);
     }
     IOLockUnlock(fIhLock);
 
-    IOLockLock(fWaitLock);
-    IOLockWakeup(fWaitLock, &fWaitChan, false);
-    IOLockUnlock(fWaitLock);
+    if (vblCb) {
+        vblCb(dcnVblMask);
+        __atomic_fetch_sub(&fHwVblInFlight, 1, __ATOMIC_ACQ_REL);
+    }
+    if (wakeGpu) {
+        IOLockLock(fWaitLock);
+        IOLockWakeup(fWaitLock, &fWaitChan, false);
+        IOLockUnlock(fWaitLock);
+    }
+}
+
+int RingScheduler::registerHwVblCallback(NinpiaHwVblFn cb, bool queryOnly) {
+    if (!queryOnly) {
+        if (fIhLock) IOLockLock(fIhLock);
+        __atomic_store_n(&fHwVblCb, cb, __ATOMIC_RELEASE);
+        if (fIhLock) IOLockUnlock(fIhLock);
+        if (cb == nullptr) {
+            for (int i = 0; i < 200 && __atomic_load_n(&fHwVblInFlight, __ATOMIC_ACQUIRE) != 0; i++)
+                IOSleep(1);
+        }
+    }
+    if (!fKmd || fKmd->isSleeping() || fKmd->isSuspended())
+        return 0;
+    return __atomic_load_n(&fIhActive, __ATOMIC_ACQUIRE) ? 1 : 0;
+}
+
+int RingScheduler::setDcnVblIrqEnabled(uint32_t head, bool enable) {
+    if (head >= 4u || !fIhLock || !fKmd || !fKmd->hasMmio())
+        return -1;
+    IOLockLock(fIhLock);
+    const uint32_t reg = ninpia::regs::kDcnOtg0GlobalSyncStatus + head * ninpia::regs::kDcnOtgStride;
+    if (!enable) {
+        __atomic_fetch_and(&fDcnVblArmMask, ~(1u << head), __ATOMIC_ACQ_REL);
+        if (!fKmd->isSleeping() && !fKmd->isSuspended()) {
+            const uint32_t cur = fKmd->rreg(reg);
+            if (cur != 0xFFFFFFFFu)
+                fKmd->wreg(reg, encodeOtgVblIrqDisable(cur));
+        }
+        IOLockUnlock(fIhLock);
+        return 0;
+    }
+    if (fKmd->isSleeping() || fKmd->isSuspended() || !__atomic_load_n(&fIhActive, __ATOMIC_ACQUIRE)) {
+        IOLockUnlock(fIhLock);
+        return 0;
+    }
+    const uint32_t cur = fKmd->rreg(reg);
+    if (cur == 0xFFFFFFFFu) {
+        IOLockUnlock(fIhLock);
+        return -1;
+    }
+    /* Clear stale event first, then unmask VUPDATE_NO_LOCK_INT_EN (bit 12) under fIhLock */
+    fKmd->wreg(reg, encodeOtgVblIrqAck(cur));
+    const uint32_t cur2 = fKmd->rreg(reg);
+    if (cur2 != 0xFFFFFFFFu) {
+        fKmd->wreg(reg, encodeOtgVblIrqEnable(cur2));
+        __atomic_fetch_or(&fDcnVblArmMask, (1u << head), __ATOMIC_ACQ_REL);
+        IOLockUnlock(fIhLock);
+        return 1;
+    }
+    IOLockUnlock(fIhLock);
+    return -1;
 }
 
 /* Pure-hardware IH v6.0 disable/enable under fIhLock (NEVER touches IOWorkLoop/fIrqSrc,
@@ -1192,7 +1316,17 @@ void RingScheduler::ihDisableHwLocked() {
     __atomic_store_n(&fIhActive, false, __ATOMIC_RELEASE);
     __atomic_store_n(&fCompIrqProven, false, __ATOMIC_RELEASE);
     __atomic_store_n(&fCompSoloPending, false, __ATOMIC_RELEASE);
+    const uint32_t armed = __atomic_exchange_n(&fDcnVblArmMask, 0u, __ATOMIC_ACQ_REL);
     if (fKmd && fKmd->hasMmio()) {
+        if (armed != 0u) {
+            for (uint32_t h = 0u; h < 4u; h++) {
+                if ((armed & (1u << h)) == 0u) continue;
+                const uint32_t reg = ninpia::regs::kDcnOtg0GlobalSyncStatus + h * ninpia::regs::kDcnOtgStride;
+                const uint32_t cur = fKmd->rreg(reg);
+                if (cur != 0xFFFFFFFFu)
+                    fKmd->wreg(reg, encodeOtgVblIrqDisable(cur));
+            }
+        }
         const uint32_t c = fKmd->rreg(ninpia::regs::kIhRbCntl) & ~(1u | (1u << 17));
         fKmd->wreg(ninpia::regs::kIhRbCntl, c);
         fKmd->wreg(ninpia::regs::kIhRbRptr, 0u);
@@ -1247,7 +1381,9 @@ void RingScheduler::ihEnableHwLocked() {
     fKmd->wreg(ninpia::regs::kIhDoorbellRptr, 0u);
     fIhRptr = 0u;
 
-    fKmd->wreg(ninpia::regs::kIhStormClient, fKmd->rreg(ninpia::regs::kIhStormClient) | (1u << 18));
+    /* Keep bit 4 (SOC21_IH_CLIENTID_DCN) CLEAR so 120 Hz DCN VBL IVs are never storm-dropped */
+    fKmd->wreg(ninpia::regs::kIhStormClient,
+               (fKmd->rreg(ninpia::regs::kIhStormClient) & ~(1u << ninpia::regs::kIhClientIdDcn)) | (1u << 18));
     fKmd->wreg(ninpia::regs::kIhFloodCntl, fKmd->rreg(ninpia::regs::kIhFloodCntl) | (1u << 3));
     fKmd->wreg(ninpia::regs::kIhMsiStorm, (fKmd->rreg(ninpia::regs::kIhMsiStorm) & ~0xFFFu) | 3u);
 

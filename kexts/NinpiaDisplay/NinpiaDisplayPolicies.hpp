@@ -937,6 +937,37 @@ static inline VblIdlePlan evalIdleVblPeriodNs(bool relaxEnabled,
     return VblIdlePlan{ kVblIdleRelaxPeriodNs, true };
 }
 
+/* ---- 7b. Hardware DCN OTG VBLANK Interrupt & Watchdog Fallback Policy ---- */
+static constexpr uint64_t kHwVblWatchdogNs   = 250000000ull; /* 250 ms (4 Hz) housekeeping when HW VBL live */
+static constexpr uint64_t kHwVblFirstProofNs =  80000000ull; /* 80 ms initial proof window right after arming */
+static constexpr uint64_t kHwVblStaleNs      =  60000000ull; /* 60 ms silence -> seamless SW VBL fallback */
+
+/* Arm hardware OTG VUPDATE_NO_LOCK VBLANK interrupts ONLY when KMD IH v6.0 is active,
+ * the pipe is live & awake, wake_curtain is off, Battery 20 Hz vbl_relax is NOT active,
+ * and at least one VBL listener slot is enabled. */
+static inline bool shouldArmHwVbl(bool hwVblEnabled, bool kmdIhActive,
+                                  bool online, bool pipeLive,
+                                  bool darkPower, bool stopping,
+                                  int wakeCurtainMode, bool vblRelaxed,
+                                  bool hasEnabledVblSlot) {
+    return hwVblEnabled && kmdIhActive && online && pipeLive &&
+           !darkPower && !stopping &&
+           (wakeCurtainMode == kWakeCurtainOff) &&
+           !vblRelaxed && hasEnabledVblSlot;
+}
+
+static inline bool isHwVblStalled(bool hwVblArmed, uint64_t nowNs,
+                                  uint64_t lastEventOrArmNs,
+                                  uint64_t staleThreshNs = kHwVblStaleNs) {
+    if (!hwVblArmed || lastEventOrArmNs == 0ull || nowNs <= lastEventOrArmNs)
+        return false;
+    return (nowNs - lastEventOrArmNs) > staleThreshNs;
+}
+
+static inline uint64_t selectHwVblWatchdogNs(bool hasDeliveredEvent) {
+    return hasDeliveredEvent ? kHwVblWatchdogNs : kHwVblFirstProofNs;
+}
+
 /* ---- 8. Gated Experimental eDP PSR1 State Machine (Default OFF; LINK_TRAIN_REQ=1 Safe) ---- */
 static constexpr uint64_t kPsr1IdleEnterNs = 1000000000ull; /* 1.0 s flip-free before PSR1 enter */
 static constexpr uint32_t kDmubGpintGetPsrState = 7u;
@@ -1204,6 +1235,22 @@ static inline uint32_t computeReportedVramMb(uint64_t hwFbSizeBytes, int bootOve
     }
     const uint32_t hwMb = static_cast<uint32_t>(hwFbSizeBytes >> 20);
     return (hwMb < 2048u) ? 2048u : hwMb;
+}
+
+/* Issue #12: returnToHomeLocked() must also run whenever HUBPREQ0_DCN_VM_MX_L1_TLB_CNTL (0x3B03)
+ * is still non-zero while on VMID=0, otherwise DCN 3.1.4 continues latching VM faults on homeMc
+ * (0x08000000) and permanently blocks runtime 1->0->1 / post-shallow-wake zero-copy re-arm. */
+static inline bool shouldReturnToHomeLinear(bool zcActive, bool hwVmid15,
+                                            bool hwL1TlbOn, bool needFmtRestore) {
+    return zcActive || hwVmid15 || hwL1TlbOn || needFmtRestore;
+}
+
+/* Issue #8: XNU IOPMrootDomain systemWillShutdown specifiers for shutdown / restart. */
+static constexpr uint32_t kPowerMsgWillPowerOff = 0xe0000250u;
+static constexpr uint32_t kPowerMsgWillRestart  = 0xe0000310u;
+
+static inline bool isShutdownPowerSpecifier(uint32_t specifier) {
+    return (specifier == kPowerMsgWillPowerOff) || (specifier == kPowerMsgWillRestart);
 }
 
 } /* namespace ninpia::display */
