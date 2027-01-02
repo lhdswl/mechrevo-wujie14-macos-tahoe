@@ -343,12 +343,25 @@ static inline SleepPlan evalSleepPlan(const std::string &sleep_req, bool has_s0i
         sp.disable_sleep = false;
     } else {
         sp.effective_mode = "display";
+        sp.oshint = 0;
         sp.dcn_s0i3 = 0;
         sp.vcn_s0i3 = 0;
         sp.d3hot = 0;
         sp.disable_sleep = true;
     }
     return sp;
+}
+
+/* Drift guard for ctl/sleep-mode=display: 3rd-party tools (e.g. ToDesk_XPCHelper) can
+ * run `pmset -a disablesleep 0` after login, silently re-enabling Idle Sleep. Re-assert
+ * at most once every 60s when IOPMrootDomain reports SleepDisabled == false. */
+static inline bool shouldReassertDisableSleep(bool want_disable_sleep,
+                                              bool sleep_disabled_live,
+                                              int64_t now_sec,
+                                              int64_t last_reassert_sec) {
+    if (!want_disable_sleep || sleep_disabled_live) return false;
+    if (last_reassert_sec <= 0) return true;
+    return (now_sec - last_reassert_sec) >= 60;
 }
 
 static inline RsmuDecision evalRsmuStep(RsmuState &st,

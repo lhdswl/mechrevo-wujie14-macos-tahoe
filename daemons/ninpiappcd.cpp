@@ -16,8 +16,10 @@
  * Emergency kill-switch: touch /Users/Shared/ninpia/use-legacy-ppcd to exec ninpiappcd.sh.
  */
 #include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
 #include <IOKit/ps/IOPSKeys.h>
 #include <IOKit/ps/IOPowerSources.h>
+#include <IOKit/pwr_mgt/IOPMLib.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -118,10 +120,12 @@ struct DaemonState {
     int64_t last_vcn_recover = 0;
     int64_t boot_sec = 0;
     int64_t last_wake_sec = 0;
+    int64_t last_disablesleep_sync = 0;
     uint64_t tick = 0;
     time_t edp_link_mtime = 0;
     bool panel_vrr_ok = true;
     int panel_vrr_min_hz = 48;
+    IOPMAssertionID display_sleep_aid = kIOPMNullAssertionID;
 
     AutoBoostState auto_boost{};
     RsmuState rsmu{};
@@ -291,6 +295,43 @@ bool queryAcPower() {
         CFRelease(info);
     }
     return ac;
+}
+
+/* Zero-fork read of IOPMrootDomain's live SleepDisabled boolean (returns true if unknown). */
+bool querySleepDisabledLive() {
+    io_service_t rd = IOServiceGetMatchingService(MACH_PORT_NULL, IOServiceMatching("IOPMrootDomain"));
+    if (!rd) return true;
+    bool disabled = false;
+    CFTypeRef prop = IORegistryEntryCreateCFProperty(rd, CFSTR("SleepDisabled"), kCFAllocatorDefault, 0);
+    if (prop) {
+        if (CFGetTypeID(prop) == CFBooleanGetTypeID()) {
+            disabled = CFBooleanGetValue(static_cast<CFBooleanRef>(prop));
+        }
+        CFRelease(prop);
+    }
+    IOObjectRelease(rd);
+    return disabled;
+}
+
+/* Hold kIOPMAssertionTypePreventSystemSleep ONLY in ctl/sleep-mode=display so 3rd-party
+ * apps resetting `pmset -a disablesleep 0` (e.g. ToDesk_XPCHelper) can never silently drop
+ * a display-only machine into Idle/Clamshell Sleep, while Display Sleep still turns off the panel. */
+void syncDisplaySleepAssertion(bool want_prevent) {
+    if (want_prevent) {
+        if (gSt.display_sleep_aid == kIOPMNullAssertionID) {
+            IOPMAssertionID aid = kIOPMNullAssertionID;
+            if (IOPMAssertionCreateWithName(
+                    kIOPMAssertionTypePreventSystemSleep,
+                    kIOPMAssertionLevelOn,
+                    CFSTR("com.ninpia.ppcd.display-only-sleep"),
+                    &aid) == kIOReturnSuccess) {
+                gSt.display_sleep_aid = aid;
+            }
+        }
+    } else if (gSt.display_sleep_aid != kIOPMNullAssertionID) {
+        IOPMAssertionRelease(gSt.display_sleep_aid);
+        gSt.display_sleep_aid = kIOPMNullAssertionID;
+    }
 }
 
 int runCmdQuiet(char *const argv[]) {
@@ -888,33 +929,35 @@ void runPolicyTick(bool from_event) {
         gSt.pmset_init_done = true;
     }
     SleepPlan sp = evalSleepPlan(readCtl("sleep-mode", "s0i3"), gSt.has_s0i3_kmd);
+    syncDisplaySleepAssertion(sp.disable_sleep);
     if (gSt.s0ix_ready && (sp.effective_mode != gSt.last_sleep_mode || woke)) {
-        if (sp.effective_mode == "s0i3" || sp.effective_mode == "shallow" || sp.effective_mode == "shallow-compat") {
-            sysctlSetInt("debug.ninpia_deep_idle_resume", sp.deep_idle_resume);
-            sysctlSetInt("debug.ninpia_s0ix_cstate", sp.cstate);
-            sysctlSetInt("debug.ninpia_s0ix_oshint", sp.oshint);
-            sysctlSetInt("debug.ninpia_s0ix_hpetfix", sp.hpetfix);
-            sysctlSetInt("debug.ninpia_s0ix_gpe_only", sp.gpe_only);
-            sysctlSetInt("debug.ninpia_s0ix_gpe_mask", sp.gpe_mask);
-            sysctlSetInt("debug.ninpia_s0ix_gpe_clear", sp.gpe_clear);
-            sysctlSetInt("debug.ninpia_s0ix_ec_drain", sp.ec_drain);
-            sysctlSetInt("debug.ninpia_s0ix_gpio_wake", sp.gpio_wake);
-            sysctlSetInt("debug.ninpia_s0ix_gpio_pin", sp.gpio_pin);
-            sysctlSetInt("debug.ninpia_s0ix_ec_mods", sp.ec_mods);
-            if (sp.effective_mode == "s0i3") {
-                sysctlSetInt("debug.ninpia_s0ix_trace_cmos", sp.trace_cmos);
-                sysctlSetInt("debug.ninpia_s0ix_trace_awake", sp.trace_awake);
-            }
-            sysctlSetInt("debug.ninpia_s0ix_d3hot", sp.d3hot);
-            sysctlSetInt("debug.ninpia_s0ix_lps0", sp.lps0);
-            sysctlSetInt("debug.ninpia_s0ix_pc6_en", sp.pc6_en);
-            sysctlSetInt("debug.ninpia_s0ix_aspm_l12", sp.aspm_l12);
-            sysctlSetInt("debug.ninpia_s0ix_acpi_ps3", sp.acpi_ps3);
-            sysctlSetInt("debug.ninpia_pm_dcn_s0i3", sp.dcn_s0i3);
-            sysctlSetInt("debug.ninpia_pm_vcn_s0i3", sp.vcn_s0i3);
-            if (sp.effective_mode == "s0i3" && !fileExists(kS0i3TestActive) && !fileExists(kAllowRtcWake)) {
-                sysctlSetInt("debug.ninpia_s0ix_no_rtc_wake", 1);
-            }
+        /* Always arm the complete wake-source profile across ALL modes (including display!)
+         * so even if a forced sleep ever occurs in display mode, keyboard/touchpad/USB/power-button
+         * wake sources remain 100% functional (never leave gpe_only=1 with bare 0x4800 & gpio_wake=0). */
+        sysctlSetInt("debug.ninpia_deep_idle_resume", sp.deep_idle_resume);
+        sysctlSetInt("debug.ninpia_s0ix_cstate", sp.cstate);
+        sysctlSetInt("debug.ninpia_s0ix_oshint", sp.oshint);
+        sysctlSetInt("debug.ninpia_s0ix_hpetfix", sp.hpetfix);
+        sysctlSetInt("debug.ninpia_s0ix_gpe_only", sp.gpe_only);
+        sysctlSetInt("debug.ninpia_s0ix_gpe_mask", sp.gpe_mask);
+        sysctlSetInt("debug.ninpia_s0ix_gpe_clear", sp.gpe_clear);
+        sysctlSetInt("debug.ninpia_s0ix_ec_drain", sp.ec_drain);
+        sysctlSetInt("debug.ninpia_s0ix_gpio_wake", sp.gpio_wake);
+        sysctlSetInt("debug.ninpia_s0ix_gpio_pin", sp.gpio_pin);
+        sysctlSetInt("debug.ninpia_s0ix_ec_mods", sp.ec_mods);
+        sysctlSetInt("debug.ninpia_s0ix_trace_cmos", sp.trace_cmos);
+        sysctlSetInt("debug.ninpia_s0ix_trace_awake", sp.trace_awake);
+        sysctlSetInt("debug.ninpia_s0ix_d3hot", sp.d3hot);
+        sysctlSetInt("debug.ninpia_s0ix_lps0", sp.lps0);
+        sysctlSetInt("debug.ninpia_s0ix_pc6_en", sp.pc6_en);
+        sysctlSetInt("debug.ninpia_s0ix_aspm_l12", sp.aspm_l12);
+        sysctlSetInt("debug.ninpia_s0ix_acpi_ps3", sp.acpi_ps3);
+        sysctlSetInt("debug.ninpia_pm_dcn_s0i3", sp.dcn_s0i3);
+        sysctlSetInt("debug.ninpia_pm_vcn_s0i3", sp.vcn_s0i3);
+        if (sp.effective_mode == "s0i3" && !fileExists(kS0i3TestActive) && !fileExists(kAllowRtcWake)) {
+            sysctlSetInt("debug.ninpia_s0ix_no_rtc_wake", 1);
+        }
+        if (!sp.disable_sleep) {
             char *pm[] = {const_cast<char *>("/usr/bin/pmset"), const_cast<char *>("-a"),
                           const_cast<char *>("disablesleep"), const_cast<char *>("0"),
                           const_cast<char *>("hibernatemode"), const_cast<char *>("0"),
@@ -924,19 +967,25 @@ void runPolicyTick(bool from_event) {
                           const_cast<char *>("proximitywake"), const_cast<char *>("0"),
                           const_cast<char *>("womp"), const_cast<char *>("0"), nullptr};
             runCmdQuiet(pm);
+            gSt.last_disablesleep_sync = 0;
         } else {
-            sysctlSetInt("debug.ninpia_pm_dcn_s0i3", 0);
-            sysctlSetInt("debug.ninpia_pm_vcn_s0i3", 0);
-            sysctlSetInt("debug.ninpia_s0ix_d3hot", 0);
-            sysctlSetInt("debug.ninpia_s0ix_gpe_only", 1);
             char *pm[] = {const_cast<char *>("/usr/bin/pmset"), const_cast<char *>("-a"),
                           const_cast<char *>("disablesleep"), const_cast<char *>("1"),
                           const_cast<char *>("tcpkeepalive"), const_cast<char *>("0"),
                           const_cast<char *>("proximitywake"), const_cast<char *>("0"),
                           const_cast<char *>("womp"), const_cast<char *>("0"), nullptr};
             runCmdQuiet(pm);
+            gSt.last_disablesleep_sync = now_s;
         }
         gSt.last_sleep_mode = sp.effective_mode;
+    } else if (sp.disable_sleep && !from_event && gSt.tick > 0 && (gSt.tick % 10 == 0)) {
+        if (shouldReassertDisableSleep(true, querySleepDisabledLive(), now_s, gSt.last_disablesleep_sync)) {
+            char *pm[] = {const_cast<char *>("/usr/bin/pmset"), const_cast<char *>("-a"),
+                          const_cast<char *>("disablesleep"), const_cast<char *>("1"), nullptr};
+            runCmdQuiet(pm);
+            gSt.last_disablesleep_sync = now_s;
+            logLine("sleepMode(display): re-asserted SleepDisabled=1 after external override");
+        }
     }
 
     // 3. Runtime PCIe ASPM L1.2 for AX200 Wi-Fi (2:0.0 ASPM=2)
@@ -1333,6 +1382,7 @@ int main(int argc, char **argv) {
         CFRunLoopTimerInvalidate(timer);
         CFRelease(timer);
     }
+    syncDisplaySleepAssertion(false);
     if (gKqCfd) { CFFileDescriptorInvalidate(gKqCfd); CFRelease(gKqCfd); }
     if (gSigCfd) { CFFileDescriptorInvalidate(gSigCfd); CFRelease(gSigCfd); }
     if (gKqFd >= 0) close(gKqFd);

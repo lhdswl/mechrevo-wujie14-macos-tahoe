@@ -105,4 +105,44 @@ static inline NinpiaTrailingSignalAction ninpia_trailing_signal_action(NinpiaBat
     return NINPIA_TRAILING_NONE;
 }
 
+/* WindowServer early-Scheduled gate:
+ * Only allow WindowServer to signal Scheduled (and let commitAndWaitUntilSubmitted return)
+ * before GPU retirement when EVERY written IOSurface in the command buffer was confirmed by
+ * NinpiaDisplayPipe as a live display swapchain surface (NINPIA_SURF_MARK_DISPLAY_SWAPCHAIN).
+ * Non-display IOSurfaces (CGDisplayCreateImage / CGWindowListCreateImage / SCStream / ToDesk /
+ * OBS / CARenderServer offscreen snapshots) bypass NinpiaDisplay and are read directly over
+ * Mach IPC / CPU IOSurfaceLock, so they MUST wait for GPU retirement + GL2 writeback. */
+static inline bool ninpia_ws_can_early_schedule(int rc,
+                                                uint64_t async_seq,
+                                                bool all_gpu_submitted,
+                                                size_t gpu_shadow_done_count,
+                                                size_t direct_multiplane_out_count,
+                                                bool has_held_sids,
+                                                bool all_display_swapchain) {
+    return (rc == 0 &&
+            async_seq != 0ull &&
+            all_gpu_submitted &&
+            gpu_shadow_done_count == 0u &&
+            direct_multiplane_out_count == 0u &&
+            has_held_sids &&
+            all_display_swapchain);
+}
+
+static inline bool ninpia_ws_commit_must_wait_completed(bool is_windowserver,
+                                                        bool force_wait_env,
+                                                        bool kernel_waits,
+                                                        bool writes_iosurfaces,
+                                                        bool allow_early_schedule) {
+    if (!is_windowserver) {
+        return false;
+    }
+    if (force_wait_env) {
+        return true;
+    }
+    if (!writes_iosurfaces) {
+        return false;
+    }
+    return (!kernel_waits || !allow_early_schedule);
+}
+
 } /* namespace phx */

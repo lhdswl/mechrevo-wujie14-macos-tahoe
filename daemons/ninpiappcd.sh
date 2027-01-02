@@ -653,7 +653,27 @@ while [[ "${EXITING}" -eq 0 ]]; do
                 pmset -a disablesleep 0 hibernatemode 0 standby 0 autopoweroff 0 tcpkeepalive 0 proximitywake 0 womp 0 >/dev/null 2>&1 || true
                 ;;
             display)
-                sysctl -w debug.ninpia_pm_dcn_s0i3=0 debug.ninpia_pm_vcn_s0i3=0 debug.ninpia_s0ix_d3hot=0 debug.ninpia_s0ix_gpe_only=1 >/dev/null 2>&1 || true
+                sysctl -w \
+                    debug.ninpia_deep_idle_resume=1 \
+                    debug.ninpia_s0ix_cstate=2 \
+                    debug.ninpia_s0ix_oshint=0 \
+                    debug.ninpia_s0ix_hpetfix=1 \
+                    debug.ninpia_s0ix_gpe_only=1 \
+                    debug.ninpia_s0ix_gpe_mask=51464 \
+                    debug.ninpia_s0ix_gpe_clear=1 \
+                    debug.ninpia_s0ix_ec_drain=1 \
+                    debug.ninpia_s0ix_gpio_wake=7 \
+                    debug.ninpia_s0ix_gpio_pin=0 \
+                    debug.ninpia_s0ix_ec_mods=11 \
+                    debug.ninpia_s0ix_trace_cmos=127 \
+                    debug.ninpia_s0ix_trace_awake=0 \
+                    debug.ninpia_s0ix_d3hot=0 \
+                    debug.ninpia_s0ix_lps0=0 \
+                    debug.ninpia_s0ix_pc6_en=0 \
+                    debug.ninpia_s0ix_aspm_l12=0 \
+                    debug.ninpia_s0ix_acpi_ps3=0 \
+                    debug.ninpia_pm_dcn_s0i3=0 \
+                    debug.ninpia_pm_vcn_s0i3=0 >/dev/null 2>&1 || true
                 pmset -a disablesleep 1 tcpkeepalive 0 proximitywake 0 womp 0 >/dev/null 2>&1 || true
                 ;;
         esac

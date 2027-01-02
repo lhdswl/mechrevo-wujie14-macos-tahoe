@@ -65,6 +65,19 @@ enum {
     NINPIAN_SEL_TOPOLOGY      = 11,
 };
 
+/* Return status codes for NINPIAN_SEL_SURF_GPU_MARK (out_status):
+ *   sid == 0 (probe): 0 = display surf-sync enabled, 1 = disabled.
+ *   sid != 0, pending == 1:
+ *     0 = marked pending, surface NOT yet confirmed as a display swapchain
+ *         (e.g., CGDisplayCreateImage / CGWindowListCreateImage / SCStream /
+ *         ToDesk / OBS capture or 1st cold frame; WindowServer MUST wait for
+ *         GPU completion before returning).
+ *     2 = marked pending AND confirmed display swapchain surface presented on
+ *         NinpiaDisplayPipe (safe for WindowServer early Scheduled / async flip). */
+#define NINPIA_SURF_MARK_OK                 0u
+#define NINPIA_SURF_MARK_DISABLED           1u
+#define NINPIA_SURF_MARK_DISPLAY_SWAPCHAIN  2u
+
 /* phxn_info.flags */
 #define NINPIAN_INFO_HUNG         (1u << 0)
 #define NINPIAN_INFO_S1B_POSITIVE (1u << 1)

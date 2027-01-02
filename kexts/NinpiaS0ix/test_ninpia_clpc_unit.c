@@ -745,6 +745,28 @@ static void test_s0ix_clamshell_lid_reopen_guard(void) {
     assert(!ninpia_s0ix_should_abort_halt_for_lid(false, 0x00u));
 }
 
+static void test_s0ix_gpe_wake_safety_guard(void) {
+    bool strict = false;
+    /* Full S0i3 / shallow / display config: gpe_mask=0xC908, gpe_only=1, gpio_wake=7 -> strict */
+    assert(ninpia_s0ix_effective_gpe_en(0x00010800u, 0xC908u, 1, 7, &strict) == 0xC908u);
+    assert(strict);
+    /* Explicit EC+LID mask WITH GPIO wake armed -> strict allowed */
+    assert(ninpia_s0ix_effective_gpe_en(0x00010800u, 0x4800u, 1, 7, &strict) == 0x4800u);
+    assert(strict);
+    /* Expanded XHC/USB mask even with gpio_wake=0 -> strict allowed */
+    assert(ninpia_s0ix_effective_gpe_en(0x00010800u, 0xC908u, 1, 0, &strict) == 0xC908u);
+    assert(strict);
+    /* Deadly deaf-sleep trap: gpe_only=1 with bare default 0x4800 and gpio_wake=0 -> MUST preserve saved GPEs! */
+    assert(ninpia_s0ix_effective_gpe_en(0x00010800u, 0x4800u, 1, 0, &strict) == 0x00014800u);
+    assert(!strict);
+    /* Zero mask must never wipe saved GPEs even with gpe_only=1 */
+    assert(ninpia_s0ix_effective_gpe_en(0x00010800u, 0u, 1, 7, &strict) == 0x00010800u);
+    assert(!strict);
+    /* gpe_only=0 always ORs want mask onto saved GPEs */
+    assert(ninpia_s0ix_effective_gpe_en(0x00010000u, 0x4800u, 0, 0, &strict) == 0x00014800u);
+    assert(!strict);
+}
+
 int main(void) {
     test_ryzen_7840hs_all_cores();
     test_qos_modes_and_caps_edge_cases();
@@ -759,6 +781,7 @@ int main(void) {
     test_v22_7_virtual_ecore_cluster();
     test_ui_fast_pid_promotion();
     test_s0ix_clamshell_lid_reopen_guard();
-    printf("PASS: test_ninpia_clpc_unit (Software-Defined Virtual E-Core Cluster + Race-to-Idle, UI-fast PID promotion, S0i3 lid-reopen abort guard, all 8 Phoenix preferred cores, QoS modes, RT C-state guard, pmChooseCPU SMT steering, adaptive CC6, thermal closed-loop, WRMSR hysteresis, CC6/BG-SMT/E-Core packing, V/f caps, exhaustive matrix)\n");
+    test_s0ix_gpe_wake_safety_guard();
+    printf("PASS: test_ninpia_clpc_unit (Software-Defined Virtual E-Core Cluster + Race-to-Idle, UI-fast PID promotion, S0i3 lid-reopen & GPE wake-safety guards, all 8 Phoenix preferred cores, QoS modes, RT C-state guard, pmChooseCPU SMT steering, adaptive CC6, thermal closed-loop, WRMSR hysteresis, CC6/BG-SMT/E-Core packing, V/f caps, exhaustive matrix)\n");
     return 0;
 }

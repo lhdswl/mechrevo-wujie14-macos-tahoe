@@ -20,7 +20,7 @@
 #include "ninpia/NinpiaDisplayLink.h"
 #include "NinpiaKmdPolicies.hpp"
 
-static constexpr uint32_t kNinpiaKmdBuild = 113u;
+static constexpr uint32_t kNinpiaKmdBuild = 114u;
 
 namespace ninpia::kmd {
 class GpuVmManager;
@@ -169,6 +169,7 @@ private:
     uint32_t   fClientId{0};
     uint32_t   fNextCtxId{0};
     bool       fFromProxy{false};
+    bool       fTaskRefHeld{false};
     IOLock    *fLock{nullptr};
     IOBufferMemoryDescriptor *fDebugSysBuf{nullptr};
 };

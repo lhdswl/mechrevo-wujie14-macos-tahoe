@@ -462,11 +462,12 @@ gfx11_sampler_border_t ninpia_map_sampler_border(MTLSamplerBorderColor c)
             [_device ninpiaRecycleOrFreeBo:_bo storageMode:_storageMode timeoutGen:_allocTimeoutGen];
             _bo = nullptr;
         } else if (_device && !_device->_drainingDealloc &&
-                   (!_deallocator || _device->_isWindowServer)) {
-            /* v61: Offload zero-copy host-import BO unmap/TLB-flush to serial _reaperQueue so
-             * WindowServer / _waitQueue (and deallocator:nil callers) never stall synchronously in
-             * NinpiaKMD::doBoFree. Non-WindowServer buffers with a custom deallocator stay
-             * synchronous so callers checking deallocator immediately after release see it fire. */
+                   _deallocator && _device->_isWindowServer) {
+            /* Only offload zero-copy host-import BO unmap/TLB-flush to _reaperQueue when
+             * a deallocator block owns freeing _hostPtr AFTER ninpia_bo_free() completes!
+             * For deallocator:nil buffers, the caller may munmap(_hostPtr) the instant
+             * [buffer release] returns, so ninpia_bo_free() MUST complete synchronously
+             * before dealloc returns (paired with KMD synchronous hostImported complete()). */
             ninpia_bo_t *bo = _bo;
             _bo = nullptr;
             void (^deallocBlock)(void *, NSUInteger) = _deallocator;

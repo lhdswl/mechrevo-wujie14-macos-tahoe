@@ -904,7 +904,10 @@ void NinpiaAMDFramebuffer::updatePanelOnlineForLid() {
         fZcHwPixFmt = 0u;
         if (fLock) IOLockUnlock(fLock);
         startVblTimer();
-        if (!fDarkPower && mmioSafe() && !gpuSleeping()) {
+        const bool blAllowed = ninpia::display::shouldRestoreBacklightAfterDark(
+            __atomic_load_n(&fShuttingDown, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE));
+        if (!fDarkPower && blAllowed && mmioSafe() && !gpuSleeping()) {
             if (fBrightness == 0u)
                 fBrightness = (fLastNonZeroBrightness >= 16u) ? fLastNonZeroBrightness : 512u;
             writeHardwareBrightnessRaw(fBrightness);
@@ -1284,6 +1287,9 @@ void NinpiaAMDFramebuffer::stop(IOService *provider) {
         if (NinpiaVblRegFn regFn = __atomic_load_n(&gKmdVblRegFn, __ATOMIC_ACQUIRE)) {
             (void)regFn(nullptr, 0);
             __atomic_store_n(&gKmdVblCbRegistered, false, __ATOMIC_RELEASE);
+        }
+        if (__atomic_load_n(&fShuttingDown, __ATOMIC_ACQUIRE) && mmioSafe() && !gpuSleeping()) {
+            writeHardwareBrightnessRaw(0u);
         }
     }
     returnToHomeLinear();
@@ -3553,7 +3559,10 @@ void NinpiaAMDFramebuffer::completeWakeReveal(bool timedOut) {
     } else {
         fDeflashOk++;
     }
-    if (!fDarkPower && !curtained && fHead == 0 && fOnline && mmioSafe() && !gpuSleeping()) {
+    const bool blAllowed = ninpia::display::shouldRestoreBacklightAfterDark(
+        __atomic_load_n(&fShuttingDown, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE));
+    if (!fDarkPower && !curtained && blAllowed && fHead == 0 && fOnline && mmioSafe() && !gpuSleeping()) {
         if (fLock) IOLockLock(fLock);
         fGammaBypassSynced = false;
         fCscBypassSynced = false;
@@ -3636,7 +3645,10 @@ void NinpiaAMDFramebuffer::setDarkPower(bool dark) {
         }
         if (fOnline && !fVblRunning)
             startVblTimer();
-        if (fHead == 0 && wasDark) {
+        const bool blAllowed = ninpia::display::shouldRestoreBacklightAfterDark(
+            __atomic_load_n(&fShuttingDown, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE));
+        if (fHead == 0 && wasDark && blAllowed) {
             uint64_t nowNs = 0;
             absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
             __atomic_store_n(&fBlWakeZeroGraceEndNs, nowNs + ninpia::display::kBlWakeZeroGraceNs, __ATOMIC_RELEASE);
@@ -3767,7 +3779,10 @@ void NinpiaAMDFramebuffer::forceWakeDisplay() {
             refreshHardwareGamma();
             refreshHardwareCsc();
         }
-        if (!blonCurtained) {
+        const bool blAllowed = ninpia::display::shouldRestoreBacklightAfterDark(
+            __atomic_load_n(&fShuttingDown, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE));
+        if (!blonCurtained && blAllowed) {
             if (fBrightness == 0u)
                 fBrightness = (fLastNonZeroBrightness >= 16u) ? fLastNonZeroBrightness : 512u;
             writeHardwareBrightnessRaw(fBrightness);
@@ -4400,11 +4415,16 @@ IOReturn NinpiaAMDFramebuffer::setPowerState(unsigned long powerStateOrdinal, IO
 }
 
 void NinpiaAMDFramebuffer::systemWillShutdown(IOOptionBits specifier) {
-    /* Issue #8 (shutdown/restart white-screen fix): atomically disable zero-copy,
-     * drain any in-flight async flip & VMID15 back to VMID=0 + L1 TLB=0, and restore
-     * native Head 0 scanout (fHomeMc + DSCL0 bypass) before WindowServer exits and
-     * kPEEnableScreen switches back to XNU's -v verbose text console. */
+    /* Issue #8 + #15 (shutdown/restart white-screen & late-unblank fix):
+     * latch fShuttingDown so late IOKit setDarkPower(false) unblank events never re-light
+     * a frozen frame, atomically disable zero-copy, drain async flips & VMID15 (0x3B03=0),
+     * restore native Head 0 scanout (fHomeMc + DSCL0 bypass), and blank home linear to clean
+     * black so -v verbose console text draws cleanly without a stale desktop frame. */
     if (ninpia::display::isShutdownPowerSpecifier(static_cast<uint32_t>(specifier))) {
+        __atomic_store_n(&fShuttingDown, true, __ATOMIC_RELEASE);
+        __atomic_store_n(&fPendingReveal, false, __ATOMIC_RELEASE);
+        if (fRevealCall)
+            thread_call_cancel(fRevealCall);
         __atomic_store_n(&gFbZeroCopy, 0, __ATOMIC_RELEASE);
         for (uint32_t w = 0u; w < 50u && NinpiaAccelerator::isHeadAsyncBusy(fHead); w++)
             IOSleep(1);
@@ -4418,6 +4438,8 @@ void NinpiaAMDFramebuffer::systemWillShutdown(IOOptionBits specifier) {
                 if (pipeLiveForHw())
                     restoreNativeScaleRegsLocked();
             }
+            if (mmioSafe() && !gpuSleeping())
+                blankHomeLinearLocked();
             IOLockUnlock(fLock);
         }
     }

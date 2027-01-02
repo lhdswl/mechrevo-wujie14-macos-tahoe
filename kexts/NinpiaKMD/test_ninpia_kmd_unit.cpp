@@ -613,6 +613,38 @@ int main() {
         assert(encodeOtgVblIrqDisable(sample) == 0x00010001u); /* clears bit12, sets bit16, preserves bit0 */
     }
 
-    std::printf("PASS: test_ninpia_kmd_unit (SMU DPM+Race+IdleBackoff+VcnWatchdog, Adaptive GFXOFF, Batch VM sel14, RAM-Scaled PT Pool + TLB Dedup, IH v6.0 DCN VBL Isolation, Comp0 Isolation/VMID/MSI/Wake/WrapAlign/Quarantine, PTE_FRAG+Split, Contig Backoff, VMID Evict, VCN4 DPG/Isolation, GFX11 SQ_CMD/ENG1/S0i3-VMID/CanonVA/IB, CP_DEBUG/MSI/FaultDecode, Dynamic UMA/GTT + >=2GB VRAM + HW CU Fuse Topology)\n");
+    /* 23. GPUVM Host-Import Sync Retire & Cross-Hub (GFX+MMHUB) TLB Hardening (Build 114) */
+    {
+        /* Host-imported user-task BOs MUST NEVER defer complete()/release() into pendingRetire */
+        assert(!canDeferBoRetire(true,  false, true,  false, 0u, 128u, 0ull, 4096ull, 128ull << 20));
+        assert(!canDeferBoRetire(true,  true,  true,  false, 0u, 128u, 0ull, 4096ull, 128ull << 20));
+        /* Untracked BOs, disabled defer, cap full, or byte limit exceeded -> cannot defer */
+        assert(!canDeferBoRetire(true,  false, false, true,  0u, 128u, 0ull, 4096ull, 128ull << 20));
+        assert(!canDeferBoRetire(false, false, false, false, 0u, 128u, 0ull, 4096ull, 128ull << 20));
+        assert(!canDeferBoRetire(true,  false, false, false, 128u, 128u, 0ull, 4096ull, 128ull << 20));
+        assert(!canDeferBoRetire(true,  false, false, false, 1u, 128u, 127ull << 20, 2ull << 20, 128ull << 20));
+        /* Normal kernel-owned BO within cap -> safely deferred */
+        assert(canDeferBoRetire(true,   false, false, false, 1u, 128u, 10ull << 20, 4ull << 20, 128ull << 20));
+        assert(canDeferBoRetire(false,  true,  false, false, 1u, 128u, 200ull << 20, 4ull << 20, 128ull << 20));
+
+        /* Dual-hub (GFXHUB + MMHUB) submit TLB coordinator */
+        /* Single-hub client (otherBound=false): never requests peer flush */
+        const auto dhSingle = decideDualHubSubmitTlbAction(true, false, true, true, true, false, false);
+        assert(dhSingle.flushPrimary && !dhSingle.flushOther && dhSingle.drainRetire);
+        /* Dual-hub client draining retire while peer hub is still dirty -> MUST flush BOTH hubs! */
+        const auto dhBothDirty = decideDualHubSubmitTlbAction(true, true, true, true, true, false, false);
+        assert(dhBothDirty.flushPrimary && dhBothDirty.flushOther && dhBothDirty.drainRetire);
+        /* Dual-hub client draining retire when primary was already flushed but peer was not -> flush peer ONLY */
+        const auto dhPeerOnly = decideDualHubSubmitTlbAction(false, true, false, true, true, true, false);
+        assert(!dhPeerOnly.flushPrimary && dhPeerOnly.flushOther && dhPeerOnly.drainRetire);
+        /* Dual-hub client when BOTH hubs already flushed & clean -> drain with ZERO extra HW flushes */
+        const auto dhClean = decideDualHubSubmitTlbAction(false, true, false, true, true, true, true);
+        assert(!dhClean.flushPrimary && !dhClean.flushOther && dhClean.drainRetire);
+        /* Dual-hub client when retire not ready yet -> do NOT flush peer hub prematurely */
+        const auto dhNotReady = decideDualHubSubmitTlbAction(true, true, true, true, false, false, false);
+        assert(dhNotReady.flushPrimary && !dhNotReady.flushOther && !dhNotReady.drainRetire);
+    }
+
+    std::printf("PASS: test_ninpia_kmd_unit (SMU DPM+Race+IdleBackoff+VcnWatchdog, Adaptive GFXOFF, Batch VM sel14, RAM-Scaled PT Pool + Dual-Hub TLB + HostImport Sync Retire, IH v6.0 DCN VBL Isolation, Comp0 Isolation/VMID/MSI/Wake/WrapAlign/Quarantine, PTE_FRAG+Split, Contig Backoff, VMID Evict, VCN4 DPG/Isolation, GFX11 SQ_CMD/ENG1/S0i3-VMID/CanonVA/IB, CP_DEBUG/MSI/FaultDecode, Dynamic UMA/GTT + >=2GB VRAM + HW CU Fuse Topology)\n");
     return 0;
 }

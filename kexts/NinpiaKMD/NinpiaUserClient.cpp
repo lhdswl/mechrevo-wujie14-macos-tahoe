@@ -11,6 +11,7 @@
 #include "NinpiaFwBoot.hpp"
 
 #include <IOKit/IOLib.h>
+#include <kern/task.h>
 
 #define super IOUserClient
 OSDefineMetaClassAndStructors(NinpiaKmdUserClient, IOUserClient);
@@ -35,7 +36,9 @@ bool NinpiaKmdUserClient::initForProxy(task_t userTask) {
         return false;
     if (!super::initWithTask(kernel_task, nullptr, NINPIA_UC_TYPE, nullptr))
         return false;
+    task_reference(userTask);
     fTask = userTask;
+    fTaskRefHeld = true;
     fFromProxy = true;
     fLock = IOLockAlloc();
     return fLock != nullptr;
@@ -67,6 +70,11 @@ void NinpiaKmdUserClient::stop(IOService *provider) {
 }
 
 void NinpiaKmdUserClient::free() {
+    if (fTaskRefHeld && fTask) {
+        task_deallocate(fTask);
+        fTask = nullptr;
+        fTaskRefHeld = false;
+    }
     if (fLock) {
         IOLockFree(fLock);
         fLock = nullptr;

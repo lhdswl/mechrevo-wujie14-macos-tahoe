@@ -288,6 +288,7 @@ private:
     bool     fLidClosed{false};
     uint32_t fLidEvents{0};
     volatile bool fWsAsleep{false};
+    volatile bool fShuttingDown{false};
     bool     fStopping{false};
     bool     fVblRunning{false};
     bool     fDarkPower{false};

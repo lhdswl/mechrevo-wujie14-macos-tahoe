@@ -33,8 +33,15 @@ chk "AppleBacklightDisplay matched + DisplayProductID=0x717 + brightness live" b
 chk "MPCC OGAM v2 hardware Gamma LUT ready (pwr_fails == 0)" bash -c "sysctl -n debug.ninpia_fb_gamma_stat 2>/dev/null | grep -q 'pwr_fails=0'"
 chk "Embedded AMD CPPC active (supported == 1, enable == 1)" test "$(sysctl -n debug.ninpia_cppc_supported 2>/dev/null || echo 0)" -eq 1 -a "$(sysctl -n debug.ninpia_cppc_enable 2>/dev/null || echo 0)" -eq 1
 chk "0-WRMSR idle invariant (idle_epp_ac/dc == -1)" test "$(sysctl -n debug.ninpia_s0ix_clpc_idle_epp_ac 2>/dev/null || echo 0)" -eq -1 -a "$(sysctl -n debug.ninpia_s0ix_clpc_idle_epp_dc 2>/dev/null || echo 0)" -eq -1
-chk "S0i3 DCN invariant (debug.ninpia_pm_dcn_s0i3 == 127)" test "$(sysctl -n debug.ninpia_pm_dcn_s0i3 2>/dev/null || echo 0)" -eq 127
-chk "True S0i3 kernel armed (cstate=2 oshint=1 d3hot=64)" test "$(sysctl -n debug.ninpia_s0ix_cstate 2>/dev/null || echo 0)" -eq 2 -a "$(sysctl -n debug.ninpia_s0ix_oshint 2>/dev/null || echo 0)" -eq 1 -a "$(sysctl -n debug.ninpia_s0ix_d3hot 2>/dev/null || echo 0)" -eq 64
+SLEEP_MODE_LIVE="$(tr -d '[:space:]' < /Users/Shared/ninpia/ctl/sleep-mode 2>/dev/null || echo s0i3)"
+[[ -z "${SLEEP_MODE_LIVE}" ]] && SLEEP_MODE_LIVE="s0i3"
+if [[ "${SLEEP_MODE_LIVE}" == "s0i3" ]]; then
+    chk "S0i3 DCN invariant (debug.ninpia_pm_dcn_s0i3 == 127)" test "$(sysctl -n debug.ninpia_pm_dcn_s0i3 2>/dev/null || echo 0)" -eq 127
+    chk "True S0i3 kernel armed (cstate=2 oshint=1 d3hot=64)" test "$(sysctl -n debug.ninpia_s0ix_cstate 2>/dev/null || echo 0)" -eq 2 -a "$(sysctl -n debug.ninpia_s0ix_oshint 2>/dev/null || echo 0)" -eq 1 -a "$(sysctl -n debug.ninpia_s0ix_d3hot 2>/dev/null || echo 0)" -eq 64
+else
+    chk "Sleep-mode '${SLEEP_MODE_LIVE}' DCN invariant (debug.ninpia_pm_dcn_s0i3 == 0)" test "$(sysctl -n debug.ninpia_pm_dcn_s0i3 2>/dev/null || echo -1)" -eq 0
+    chk "Sleep-mode '${SLEEP_MODE_LIVE}' wake safety armed (cstate=2 oshint=0 gpe_mask=51464 gpio_wake=7)" test "$(sysctl -n debug.ninpia_s0ix_cstate 2>/dev/null || echo 0)" -eq 2 -a "$(sysctl -n debug.ninpia_s0ix_oshint 2>/dev/null || echo -1)" -eq 0 -a "$(sysctl -n debug.ninpia_s0ix_gpe_mask 2>/dev/null || echo 0)" -eq 51464 -a "$(sysctl -n debug.ninpia_s0ix_gpio_wake 2>/dev/null || echo 0)" -eq 7
+fi
 chk "PCIe ASPM L1.2 telemetry active (AX200 ASPM=2 if present)" bash -c "out=\"\$(sysctl -n debug.ninpia_s0ix_pcie_aspm 2>/dev/null || true)\"; test -n \"\$out\" && { ! grep -Fq '8086:2723' <<< \"\$out\" || grep -Fq '(8086:2723) ASPM=2' <<< \"\$out\"; }"
 chk "External 4-head display & S0i3 KMD hooks active" bash -c "sysctl -n debug.ninpia_fb1_hw >/dev/null 2>&1 && sysctl -n debug.ninpia_wake_flags >/dev/null 2>&1"
 chk "4-head external hotplug daemon active (HDMI + dual USB-C DP)" bash -c "ps -Ao args | grep -q 'ninpiahdmid.sh$' && ps -Ao args | grep -q 'ninpiahdmid.sh dp$' && ps -Ao args | grep -q 'ninpiahdmid.sh dp2$'"

@@ -13,7 +13,7 @@ This step-by-step guide covers deploying `ninpia` on a brand-new AMD Phoenix / H
 | **APU / iGPU** | AMD Phoenix1 (`1002:15BF`, Radeon 780M / 760M), Hawk Point (`1002:15BF` rev `0xD0+` / `1002:1900`), and Phoenix2 (`1002:15C8`, Radeon 740M) are auto-detected: `setup_deps.sh`, `install_ninpia.sh`, and `ninpiabringup` automatically select the matching `gc_11_0_1 / psp_13_0_4` or `gc_11_0_4 / psp_13_0_11` microcode set. |
 | **Operating System** | macOS Tahoe 26.x (`x86_64`) with Xcode Command Line Tools (`xcode-select --install`) and `python3`. |
 | **BIOS Settings** | `UMA Frame Buffer Size >= 512 MB` (`512 MB` or `1 GB` recommended — `ninpia` dynamically allocates 75% of RAM for GPUVM UMA/GTT and reports a **`>= 2 GB` VRAM floor** to macOS without wasting BIOS carveout); `Above 4G Decoding = Enabled`; disable `Secure Boot` and `Fast Boot`. |
-| **Built-in Panel & S0i3 Note** | Boot scanout, Metal 3, VCN 4.0.2, ProMotion DRR, universal `DSCL0` hardware HiDPI scaling, and external HDMI/USB-C DP dynamically adapt to **any panel resolution** via UEFI GOP / HUBP0 / EDID (optional boot-args: `-ninpia_scale_off`, `ninpia_vram_mb=4096`).<br>On first cold boot, `ninpiaboot.sh` automatically runs `ninpiadmub edpcapture` to snapshot your panel's native Pipe 0 timings, 1/2/4-lane DPCD link rate, and PWM dividers for True S0i3 cold retrain. If an OEM panel still exhibits S0i3 quirks, run `echo dark > /Users/Shared/ninpia/ctl/sleep-mode`. |
+| **Built-in Panel & S0i3 Note** | Boot scanout, Metal 3, VCN 4.0.2, ProMotion DRR, universal `DSCL0` hardware HiDPI scaling, and external HDMI/USB-C DP dynamically adapt to **any panel resolution** via UEFI GOP / HUBP0 / EDID (optional boot-args: `-ninpia_scale_off`, `ninpia_vram_mb=4096`).<br>On first cold boot, `ninpiaboot.sh` automatically runs `ninpiadmub edpcapture` to snapshot your panel's native Pipe 0 timings, 1/2/4-lane DPCD link rate, and PWM dividers for True S0i3 cold retrain. If an OEM panel still exhibits S0i3 quirks, run `echo shallow > /Users/Shared/ninpia/ctl/sleep-mode` or `echo display > /Users/Shared/ninpia/ctl/sleep-mode`. |
 
 ---
 
@@ -92,7 +92,7 @@ sudo bash scripts/install_ninpia.sh --cutover
 
 ### Upgrading from Previous Versions
 
-#### Scenario A: Migrating from Legacy `mechrevo-wujie14-macos-tahoe` (`Phx*` Driver Stack) to `ninpia v1.0.0`
+#### Scenario A: Migrating from Legacy `mechrevo-wujie14-macos-tahoe` (`Phx*` Driver Stack) to Latest `ninpia` (`v1.1.0+`)
 1. **Clone & prepare build dependencies**:
    ```bash
    git clone https://github.com/lhdswl/ninpia.git
@@ -113,7 +113,7 @@ sudo bash scripts/install_ninpia.sh --cutover
    - Rebuilds a clean `AuxiliaryKernelExtensions.kc` for `NinpiaDisplay.kext` (+ `AppleHDA` if present), cleans up legacy LaunchDaemons & duplicate AV1 plugins, and switches the menu-bar agent to `NinpiaBar.app`.
 4. **Reboot** and run Section 6 verification (`35/35` & `25/25` PASS). If anything goes wrong, `sudo bash scripts/rollback_ninpia.sh` restores your exact pre-migration state.
 
-#### Scenario B: Upgrading from an Earlier `ninpia` Commit (`cac4a88` / `0109b10`) to `ninpia v1.0.0`
+#### Scenario B: Upgrading from an Earlier `ninpia` Commit / `v1.0.x` to Latest (`v1.1.0+`)
 Existing `third_party/MacKernelSDK`, `third_party/mesa-aco`, and `firmware/` remain 100% compatible — **no need to re-run `make deps`**:
 ```bash
 cd ninpia
@@ -121,7 +121,7 @@ git pull --ff-only
 make build && make test
 sudo bash scripts/install_ninpia.sh --update   # updates all 3 kexts, AuxKC, Metal/VCN bundles, daemons & NinpiaBar
 ```
-> **Reboot after `--update`** so the updated `NinpiaS0ix` (full-speed AC CLPC), `NinpiaDisplay` (universal `DSCL0` hardware HiDPI scaling + `>= 2 GB` VRAM floor), and `NinpiaKMD` (dynamic 75% UMA + `Comp0` isolation) become active. On the first cold boot, `ninpiaboot.sh` automatically captures your panel's native eDP S0i3 plan.
+> **Reboot after `--update`** so the updated `NinpiaS0ix`, `NinpiaDisplay` (true HW DCN OTG VBL, universal `DSCL0` HiDPI, atomic `0x3B03` L1 TLB & shutdown VMID15 drain), and `NinpiaKMD` (16K/32K RAM-scaled GPUVM PT pool + HW CU fuse probing) become active. On cold boot, `ninpiaboot.sh` automatically captures your panel's native eDP S0i3 plan and runs `vcn-prime` / `dcfrelax` SoC power relaxation.
 
 ### Routine Incremental Updates
 - **Userspace hot-update (Metal 3 / VCN / tools / daemons / NinpiaBar — no AuxKC rebuild)**:

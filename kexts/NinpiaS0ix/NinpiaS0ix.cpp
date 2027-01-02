@@ -1063,15 +1063,13 @@ static void amdPmCPUHalt(void) {
         const uint32_t savedHaltGpe = pioInl(gPortGpe0En);
         gSt.gpe0EnBefore = static_cast<int>(savedHaltGpe);
         const uint32_t wantGpe = static_cast<uint32_t>(gGpeMask);
-        if (gGpeClear != 0 && wantGpe != 0)
+        bool gpeStrictApplied = false;
+        const uint32_t effGpe = ninpia_s0ix_effective_gpe_en(
+            savedHaltGpe, wantGpe, gGpeOnly, gGpioWake, &gpeStrictApplied);
+        if (gGpeClear != 0 && wantGpe != 0 && (gpeStrictApplied || gGpeOnly == 0))
             pioOutl(gPortGpe0Sts, wantGpe);
-        if (gGpeOnly) {
-            if (savedHaltGpe != wantGpe)
-                pioOutl(gPortGpe0En, wantGpe);
-        } else if (wantGpe) {
-            if ((savedHaltGpe & wantGpe) != wantGpe)
-                pioOutl(gPortGpe0En, savedHaltGpe | wantGpe);
-        }
+        if (savedHaltGpe != effGpe)
+            pioOutl(gPortGpe0En, effGpe);
         const uint64_t t0 = readTsc();
         const int testMs = gTestMs;
         const uint64_t maxTicks = (testMs > 0) ? (static_cast<uint64_t>(testMs) * gTscPerMs) : 0ull;
@@ -1177,7 +1175,7 @@ static void amdPmCPUHalt(void) {
             ioapicWrite(0x1Eu, savIrq7);
         if (blockRtc)
             pioOutw(gPortPm1Sts, kPm1RtcBit); // clear any RTC_STS latched during sleep; awake PM1_EN keeps RTC_EN=0
-        if (gGpeOnly && pioInl(gPortGpe0En) != savedHaltGpe)
+        if (gpeStrictApplied && pioInl(gPortGpe0En) != savedHaltGpe)
             pioOutl(gPortGpe0En, savedHaltGpe);
         __atomic_store_n(&gWake[0].flag, kWakeRunning, __ATOMIC_RELEASE);
         lcpu->state   = LCPU_RUN;

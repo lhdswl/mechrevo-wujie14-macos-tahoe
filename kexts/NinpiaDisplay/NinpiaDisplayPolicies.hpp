@@ -184,6 +184,55 @@ static inline uint32_t surfTableBucket(uint32_t sid, uint32_t cap) {
     return ((sid * 2654435761u) >> 24) & (cap - 1u);
 }
 
+/* Return status codes for NinpiaAccelerator::markSurfaceGpuPending() (matches NINPIA_SURF_MARK_*) */
+static constexpr int kSurfMarkOk               = 0;
+static constexpr int kSurfMarkDisabled         = 1;
+static constexpr int kSurfMarkDisplaySwapchain = 2;
+static constexpr uint32_t kDisplaySwapRingCap  = 32u;
+
+/* Fixed-size ring of IOSurfaceIDs actually presented to NinpiaDisplayPipe::performTransaction.
+ * Only surfaces confirmed to belong to a live display swapchain are eligible for WindowServer's
+ * early-Scheduled off-thread flip fast-path; all capture/screenshot/offscreen IOSurfaces
+ * (CGDisplayCreateImage, CGWindowListCreateImage, SCStream, ToDesk, OBS) stay strictly
+ * GPU-completed before returning to WindowServer. */
+struct DisplaySwapchainRing {
+    uint32_t sids[kDisplaySwapRingCap];
+    uint32_t nextSlot;
+
+    void clear() {
+        for (uint32_t i = 0u; i < kDisplaySwapRingCap; ++i)
+            sids[i] = 0u;
+        nextSlot = 0u;
+    }
+
+    bool contains(uint32_t sid) const {
+        if (sid == 0u) return false;
+        for (uint32_t i = 0u; i < kDisplaySwapRingCap; ++i) {
+            if (sids[i] == sid)
+                return true;
+        }
+        return false;
+    }
+
+    void record(uint32_t sid) {
+        if (sid == 0u || contains(sid))
+            return;
+        sids[nextSlot] = sid;
+        nextSlot = (nextSlot + 1u) % kDisplaySwapRingCap;
+    }
+};
+
+static inline int classifySurfaceMarkStatus(bool syncEnabled,
+                                            uint32_t sid,
+                                            uint32_t pending,
+                                            bool isDisplaySwapchain) {
+    if (sid == 0u)
+        return syncEnabled ? kSurfMarkOk : kSurfMarkDisabled;
+    if (!syncEnabled || pending == 0u)
+        return kSurfMarkOk;
+    return isDisplaySwapchain ? kSurfMarkDisplaySwapchain : kSurfMarkOk;
+}
+
 /* Pull the VBL timer forward immediately when DRR snaps from 48 Hz back to 120 Hz
  * so the first interactive frame never waits out the remaining 20.8 ms 48 Hz tick. */
 static inline bool shouldRescheduleVblOnDrrSnap(uint64_t nowAbs, uint64_t nextVblAbs, uint64_t newFrameAbs) {
@@ -1251,6 +1300,12 @@ static constexpr uint32_t kPowerMsgWillRestart  = 0xe0000310u;
 
 static inline bool isShutdownPowerSpecifier(uint32_t specifier) {
     return (specifier == kPowerMsgWillPowerOff) || (specifier == kPowerMsgWillRestart);
+}
+
+/* Issue #15: never re-light backlight on late IOKit unblank (setDarkPower(false) /
+ * completeWakeReveal / forceWakeDisplay) once systemWillShutdown() or stop() has begun. */
+static inline bool shouldRestoreBacklightAfterDark(bool shuttingDown, bool stopping) {
+    return !shuttingDown && !stopping;
 }
 
 } /* namespace ninpia::display */

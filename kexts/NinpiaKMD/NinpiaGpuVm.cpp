@@ -860,6 +860,7 @@ IOReturn GpuVmManager::freeBo(uint32_t clientId, uint32_t handle) {
     uint32_t mapCount = 0u;
     bool wasMapped = false;
     bool hasUntracked = false;
+    bool isHostImported = false;
     bool hadMmhub = false;
     uint64_t waitGfx = 0ull, waitComp = 0ull, waitVcn = 0ull;
     uint32_t boundGfxVmid = 0u;
@@ -880,6 +881,7 @@ IOReturn GpuVmManager::freeBo(uint32_t clientId, uint32_t handle) {
         }
         wasMapped = (mapCount > 0u) || c.bos[handle].everMapped;
         hasUntracked = c.bos[handle].hasUntrackedMaps;
+        isHostImported = c.bos[handle].hostImported;
         md = c.bos[handle].mem;
         const uint64_t boBytes = c.bos[handle].size;
         if (c.bos[handle].hostImported) {
@@ -916,6 +918,13 @@ IOReturn GpuVmManager::freeBo(uint32_t clientId, uint32_t handle) {
                 break;
             }
             unmapRangeLocked(c, curVa, rem, c.pendingRetire);
+            /* Mark TLBs dirty & bump vmGen in the SAME lock acquisition as PTE unmap so no
+             * concurrent submitIbs() can skip ENG17 TLB flush before step 5 completes! */
+            c.tlbDirty = true;
+            if (c.mmhubBound) c.mmTlbDirty = true;
+            c.vmGen = ++fNextVmGen;
+            c.pendingRetire.tlbFlushed = false;
+            c.pendingRetire.mmTlbFlushed = false;
             if (rem > 0 && c.pendingRetire.count > 0u) {
                 overflowRetire = c.pendingRetire;
                 c.pendingRetire = {};
@@ -971,9 +980,9 @@ IOReturn GpuVmManager::freeBo(uint32_t clientId, uint32_t handle) {
             if (postComp > c.pendingRetire.retireCompSeq) c.pendingRetire.retireCompSeq = postComp;
             if (postVcn > c.pendingRetire.retireVcnSeq) c.pendingRetire.retireVcnSeq = postVcn;
             const bool sleeping = (fKmd && fKmd->isSleeping());
-            if ((tlbDeferEnabled || sleeping) && !hasUntracked &&
-                c.pendingRetire.count < PtRetireList::kCap &&
-                (sleeping || (c.pendingRetire.totalBytes + mdBytes <= kMaxRetireBytes))) {
+            if (canDeferBoRetire(tlbDeferEnabled != 0, sleeping, isHostImported, hasUntracked,
+                                 c.pendingRetire.count, PtRetireList::kCap,
+                                 c.pendingRetire.totalBytes, mdBytes, kMaxRetireBytes)) {
                 if (c.tlbDirty) fTlbCoalesced++;
                 else            fTlbDeferred++;
                 c.tlbDirty = true;
@@ -993,6 +1002,7 @@ IOReturn GpuVmManager::freeBo(uint32_t clientId, uint32_t handle) {
                 if (boundMmVmid != 0u)  c.mmTlbDirty = false;
             } else {
                 c.tlbDirty = true;
+                if (c.mmhubBound) c.mmTlbDirty = true;
             }
         }
     }
@@ -1082,6 +1092,7 @@ IOReturn GpuVmManager::freeBoBatch(uint32_t clientId, const uint32_t *handles, u
     uint64_t mdBytes[NINPIA_VM_BATCH_MAX]{};
     bool mdWasMapped[NINPIA_VM_BATCH_MAX]{};
     bool mdUntracked[NINPIA_VM_BATCH_MAX]{};
+    bool mdHostImported[NINPIA_VM_BATCH_MAX]{};
     uint32_t mdMapCount[NINPIA_VM_BATCH_MAX]{};
     uint32_t nDetached = 0u;
 
@@ -1104,6 +1115,13 @@ IOReturn GpuVmManager::freeBoBatch(uint32_t clientId, const uint32_t *handles, u
             c.bos[h].maps[m] = {};
             while (rem > 0ull) {
                 unmapRangeLocked(c, curVa, rem, c.pendingRetire);
+                /* Mark TLBs dirty & bump vmGen immediately under fLock after PTE unmap so no
+                 * concurrent submitIbs() can skip ENG17 TLB flush before step 5 finishes. */
+                c.tlbDirty = true;
+                if (c.mmhubBound) c.mmTlbDirty = true;
+                c.vmGen = ++fNextVmGen;
+                c.pendingRetire.tlbFlushed = false;
+                c.pendingRetire.mmTlbFlushed = false;
                 if (rem > 0ull && c.pendingRetire.count > 0u) {
                     PtRetireList overflowRetire = c.pendingRetire;
                     c.pendingRetire = {};
@@ -1128,6 +1146,7 @@ IOReturn GpuVmManager::freeBoBatch(uint32_t clientId, const uint32_t *handles, u
             mdBytes[nDetached] = c.bos[h].mem->getLength();
             mdWasMapped[nDetached] = (mcnt > 0u) || c.bos[h].everMapped;
             mdUntracked[nDetached] = c.bos[h].hasUntrackedMaps;
+            mdHostImported[nDetached] = c.bos[h].hostImported;
             mdMapCount[nDetached] = mcnt;
             if (c.bos[h].hostImported) {
                 if (fHostImportBytes >= c.bos[h].size)
@@ -1201,9 +1220,9 @@ IOReturn GpuVmManager::freeBoBatch(uint32_t clientId, const uint32_t *handles, u
             c.vmGen = ++fNextVmGen;
             bumpedGen = true;
         }
-        if ((tlbDeferEnabled || sleeping) && !mdUntracked[i] &&
-            c.pendingRetire.count < PtRetireList::kCap &&
-            (sleeping || (c.pendingRetire.totalBytes + mdBytes[i] <= kMaxRetireBytes))) {
+        if (canDeferBoRetire(tlbDeferEnabled != 0, sleeping, mdHostImported[i], mdUntracked[i],
+                             c.pendingRetire.count, PtRetireList::kCap,
+                             c.pendingRetire.totalBytes, mdBytes[i], kMaxRetireBytes)) {
             if (c.tlbDirty) fTlbCoalesced++;
             else            fTlbDeferred++;
             c.tlbDirty = true;
@@ -1216,7 +1235,10 @@ IOReturn GpuVmManager::freeBoBatch(uint32_t clientId, const uint32_t *handles, u
             c.pendingRetire.mmTlbFlushed = false;
         } else {
             if (!sleeping) needImmediateFlush = true;
-            else           c.tlbDirty = true;
+            else {
+                c.tlbDirty = true;
+                if (c.mmhubBound) c.mmTlbDirty = true;
+            }
             immFree[nImmFree++] = mds[i];
         }
     }
@@ -1767,10 +1789,17 @@ IOReturn GpuVmManager::tryBindClientVmid(uint32_t clientId, bool needMmhub,
     const bool retireReady = canReleaseRetiredMemory3(
         c.pendingRetire.retireGfxSeq, c.pendingRetire.retireCompSeq, c.pendingRetire.retireVcnSeq,
         gfxRetiredNow, compRetiredNow, vcnRetiredNow);
+    uint32_t peerVmidToFlush = 0u;
     if (needMmhub) {
         c.mmhubBound = true;
         c.mmTlbDirty = false;
-        if (c.boundVmid == 0u && c.pendingRetire.count > 0u && retireReady) {
+        const uint32_t gfxVmid = (c.boundVmid >= kFirstVmid && fVmidOwner[c.boundVmid - kFirstVmid] == clientId)
+                                     ? c.boundVmid : 0u;
+        if (c.pendingRetire.count > 0u && retireReady) {
+            if (gfxVmid != 0u && (c.tlbDirty || !c.pendingRetire.tlbFlushed)) {
+                c.tlbDirty = false;
+                peerVmidToFlush = gfxVmid;
+            }
             toRelease = c.pendingRetire;
             c.pendingRetire = {};
         } else if (c.pendingRetire.count > 0u) {
@@ -1778,7 +1807,14 @@ IOReturn GpuVmManager::tryBindClientVmid(uint32_t clientId, bool needMmhub,
         }
     } else {
         c.tlbDirty = false;
+        const uint32_t mmVmid = (c.mmhubBound && c.boundMmVmid >= kMmFirstVmid &&
+                                 fMmVmidOwner[c.boundMmVmid - kMmFirstVmid] == clientId)
+                                    ? c.boundMmVmid : 0u;
         if (c.pendingRetire.count > 0u && retireReady) {
+            if (mmVmid != 0u && (c.mmTlbDirty || !c.pendingRetire.mmTlbFlushed)) {
+                c.mmTlbDirty = false;
+                peerVmidToFlush = mmVmid;
+            }
             toRelease = c.pendingRetire;
             c.pendingRetire = {};
         } else if (c.pendingRetire.count > 0u) {
@@ -1790,6 +1826,8 @@ IOReturn GpuVmManager::tryBindClientVmid(uint32_t clientId, bool needMmhub,
     if (needMmhub) {
         programMmVmidRoot(vmid, rootPhys);
         flushMmhubTlbEng17(vmid);
+        if (peerVmidToFlush != 0u)
+            flushGfxhubTlbEng17(peerVmidToFlush);
     } else {
         /* Note: caller (RingScheduler::submitIbs) already holds fQueueLock; monotonic 64-bit
          * vmGen = ++fNextVmGen above guarantees Compute MEC emits an in-ring ENG1 VM flush
@@ -1798,6 +1836,8 @@ IOReturn GpuVmManager::tryBindClientVmid(uint32_t clientId, bool needMmhub,
         ScopedGfxAwake awake(fKmd ? fKmd->pm() : nullptr);
         programGfxVmidRoot(vmid, rootPhys);
         flushGfxhubTlbEng17(vmid);
+        if (peerVmidToFlush != 0u)
+            flushMmhubTlbEng17(peerVmidToFlush);
     }
     if (toRelease.count > 0u) {
         if (deferredReleaseOut && deferredReleaseOut->count == 0u)
@@ -1816,6 +1856,7 @@ void GpuVmManager::flushTlbIfDirty(uint32_t clientId, uint32_t vmid, bool isMmhu
                                    PtRetireList *deferredReleaseOut) {
     if (!fLock || clientId == 0 || clientId >= kMaxClients) return;
     bool needFlush = false;
+    uint32_t peerVmidToFlush = 0u;
     PtRetireList toRelease{};
     IOLockLock(fLock);
     if (fClients[clientId].active) {
@@ -1824,25 +1865,43 @@ void GpuVmManager::flushTlbIfDirty(uint32_t clientId, uint32_t vmid, bool isMmhu
             c.pendingRetire.retireGfxSeq, c.pendingRetire.retireCompSeq, c.pendingRetire.retireVcnSeq,
             gfxRetiredNow, compRetiredNow, vcnRetiredNow);
         if (isMmhub && c.boundMmVmid == vmid) {
-            const bool canDrain = (c.boundVmid == 0u && c.pendingRetire.count > 0u);
-            const auto act = decideSubmitTlbAction(c.mmTlbDirty, canDrain, retireReady, c.pendingRetire.mmTlbFlushed);
-            if (act.needHwFlush) {
+            const uint32_t gfxVmid = (c.boundVmid >= kFirstVmid && fVmidOwner[c.boundVmid - kFirstVmid] == clientId)
+                                         ? c.boundVmid : 0u;
+            const auto act = decideDualHubSubmitTlbAction(
+                c.mmTlbDirty, gfxVmid != 0u, c.tlbDirty,
+                c.pendingRetire.count > 0u, retireReady,
+                c.pendingRetire.mmTlbFlushed, c.pendingRetire.tlbFlushed);
+            if (act.flushPrimary) {
                 c.mmTlbDirty = false;
                 if (c.pendingRetire.count > 0u && !act.drainRetire)
                     c.pendingRetire.mmTlbFlushed = true;
                 needFlush = true;
+            }
+            if (act.flushOther && gfxVmid != 0u) {
+                c.tlbDirty = false;
+                peerVmidToFlush = gfxVmid;
             }
             if (act.drainRetire) {
                 toRelease = c.pendingRetire;
                 c.pendingRetire = {};
             }
         } else if (!isMmhub && c.boundVmid == vmid) {
-            const auto act = decideSubmitTlbAction(c.tlbDirty, c.pendingRetire.count > 0u, retireReady, c.pendingRetire.tlbFlushed);
-            if (act.needHwFlush) {
+            const uint32_t mmVmid = (c.mmhubBound && c.boundMmVmid >= kMmFirstVmid &&
+                                     fMmVmidOwner[c.boundMmVmid - kMmFirstVmid] == clientId)
+                                        ? c.boundMmVmid : 0u;
+            const auto act = decideDualHubSubmitTlbAction(
+                c.tlbDirty, mmVmid != 0u, c.mmTlbDirty,
+                c.pendingRetire.count > 0u, retireReady,
+                c.pendingRetire.tlbFlushed, c.pendingRetire.mmTlbFlushed);
+            if (act.flushPrimary) {
                 c.tlbDirty = false;
                 if (c.pendingRetire.count > 0u && !act.drainRetire)
                     c.pendingRetire.tlbFlushed = true;
                 needFlush = true;
+            }
+            if (act.flushOther && mmVmid != 0u) {
+                c.mmTlbDirty = false;
+                peerVmidToFlush = mmVmid;
             }
             if (act.drainRetire) {
                 toRelease = c.pendingRetire;
@@ -1854,6 +1913,10 @@ void GpuVmManager::flushTlbIfDirty(uint32_t clientId, uint32_t vmid, bool isMmhu
     if (needFlush) {
         if (isMmhub) flushMmhubTlbEng17(vmid);
         else         flushGfxhubTlbEng17(vmid);
+    }
+    if (peerVmidToFlush != 0u) {
+        if (isMmhub) flushGfxhubTlbEng17(peerVmidToFlush);
+        else         flushMmhubTlbEng17(peerVmidToFlush);
     }
     if (toRelease.count > 0u) {
         if (deferredReleaseOut && deferredReleaseOut->count == 0u)

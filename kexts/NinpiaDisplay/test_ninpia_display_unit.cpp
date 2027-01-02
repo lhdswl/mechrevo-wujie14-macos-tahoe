@@ -663,7 +663,7 @@ int main() {
         assert(selectHwVblWatchdogNs(true)  == kHwVblWatchdogNs);   /* 250 ms steady-state */
     }
 
-    /* 20. Issue #12 (DCN VM L1 TLB 0x3B03 teardown) & Issue #8 (Shutdown/Restart VMID15 drain) */
+    /* 20. Issue #12 (DCN VM L1 TLB 0x3B03 teardown), Issue #8 (Shutdown VMID15 drain) & Issue #15 (Shutdown backlight mute) */
     {
         assert(!shouldReturnToHomeLinear(false, false, false, false));
         assert(shouldReturnToHomeLinear(true,  false, false, false));
@@ -675,8 +675,48 @@ int main() {
         assert(isShutdownPowerSpecifier(kPowerMsgWillRestart));
         assert(!isShutdownPowerSpecifier(0xe0000280u)); /* kIOMessageSystemWillSleep is NOT shutdown */
         assert(!isShutdownPowerSpecifier(0u));
+
+        /* Issue #15: never re-light backlight once shutdown or stop has begun */
+        assert(shouldRestoreBacklightAfterDark(false, false));
+        assert(!shouldRestoreBacklightAfterDark(true,  false));
+        assert(!shouldRestoreBacklightAfterDark(false, true));
+        assert(!shouldRestoreBacklightAfterDark(true,  true));
     }
 
-    std::printf("PASS: test_ninpia_display_unit (DRR v2.1 + VBL relax + HW DCN VBL Watchdog, MPCC OGAM v2 + MPC_OUT0_CSC, ZC VMID15 + L1 TLB/Shutdown Drain, HW-Latched VSYNC + OTG Phase-Lock, BLON gate, PSR1 gate, Zero-Flash Wake/SurfSkip, AppleBacklightDisplay, WSAA/Sync, DSCL0 64p Universal HiDPI Scaler, Dynamic Native Panel + >=2GB VRAM, Wake Idempotency + Mode-Switch VMID15 Sync)\n");
+    /* 21. WindowServer Display-Swapchain vs Non-Display Capture IOSurface Sync Gating */
+    {
+        DisplaySwapchainRing ring{};
+        ring.clear();
+        assert(!ring.contains(0u));
+        assert(!ring.contains(101u));
+
+        /* Zero SID is ignored; recording swapchain SIDs deduplicates cleanly */
+        ring.record(0u);
+        assert(!ring.contains(0u));
+        ring.record(101u);
+        ring.record(102u);
+        ring.record(101u); /* duplicate must not advance nextSlot */
+        assert(ring.contains(101u) && ring.contains(102u) && !ring.contains(999u));
+        assert(ring.nextSlot == 2u);
+
+        /* Ring wraparound keeps the latest 32 swapchain SIDs across all 4 heads */
+        for (uint32_t s = 200u; s < 200u + kDisplaySwapRingCap; ++s) {
+            ring.record(s);
+        }
+        assert(!ring.contains(101u) && !ring.contains(102u));
+        assert(ring.contains(200u) && ring.contains(200u + kDisplaySwapRingCap - 1u));
+        ring.clear();
+        assert(!ring.contains(200u) && ring.nextSlot == 0u);
+
+        /* Return status contract: probe (sid=0) preserves 0/1; pending=1 returns 2 ONLY for swapchain */
+        assert(classifySurfaceMarkStatus(true,  0u,   0u, false) == kSurfMarkOk);
+        assert(classifySurfaceMarkStatus(false, 0u,   0u, false) == kSurfMarkDisabled);
+        assert(classifySurfaceMarkStatus(true,  101u, 1u, true)  == kSurfMarkDisplaySwapchain);
+        assert(classifySurfaceMarkStatus(true,  999u, 1u, false) == kSurfMarkOk); /* capture/screenshot */
+        assert(classifySurfaceMarkStatus(true,  101u, 0u, true)  == kSurfMarkOk); /* unmark */
+        assert(classifySurfaceMarkStatus(false, 101u, 1u, true)  == kSurfMarkOk); /* surf_sync=0 */
+    }
+
+    std::printf("PASS: test_ninpia_display_unit (DRR v2.1 + VBL relax + HW DCN VBL Watchdog, MPCC OGAM v2 + MPC_OUT0_CSC, ZC VMID15 + L1 TLB/Shutdown Drain + #15 Backlight Mute, HW-Latched VSYNC + OTG Phase-Lock, BLON gate, PSR1 gate, Zero-Flash Wake/SurfSkip, AppleBacklightDisplay, WSAA/Sync, DisplaySwapchain Capture Gate, DSCL0 64p Universal HiDPI Scaler, Dynamic Native Panel + >=2GB VRAM, Wake Idempotency + Mode-Switch VMID15 Sync)\n");
     return 0;
 }

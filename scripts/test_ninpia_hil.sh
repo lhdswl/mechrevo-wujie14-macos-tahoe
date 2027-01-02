@@ -132,11 +132,17 @@ else
     s0ix_st="STALE_BINARY(run install_ninpia.sh --userspace first)"
 fi
 echo "  ninpias0ixd -> ${s0ix_st}"
+SLEEP_MODE_LIVE="$(tr -d '[:space:]' < "${BASE}/ctl/sleep-mode" 2>/dev/null || echo s0i3)"
+[[ -z "${SLEEP_MODE_LIVE}" ]] && SLEEP_MODE_LIVE="s0i3"
 chk "ninpias0ixd daemon running" pgrep -qx ninpias0ixd
-chk "ninpias0ixd --check-state reports mode=s0i3 & gpu_sleeping=0" bash -c "grep -Fq 'mode=s0i3' <<< '${s0ix_st}' && grep -Fq 'gpu_sleeping=0' <<< '${s0ix_st}'"
+chk "ninpias0ixd --check-state reports mode=${SLEEP_MODE_LIVE} & gpu_sleeping=0" bash -c "grep -Fq 'mode=${SLEEP_MODE_LIVE}' <<< '${s0ix_st}' && grep -Fq 'gpu_sleeping=0' <<< '${s0ix_st}'"
 chk "AppleClamshellCausesSleep == Yes" bash -c "ioreg -r -k AppleClamshellCausesSleep 2>/dev/null | grep -Fq '\"AppleClamshellCausesSleep\" = Yes'"
 chk "All 4 NinpiaAMDFramebuffer heads CurrentPowerState == 1" bash -c "test \"\$(ioreg -l -w 0 -r -c NinpiaAMDFramebuffer 2>/dev/null | grep -c '\"CurrentPowerState\"=1')\" -ge 4"
-chk "No PreventSystemSleep assertion blocking clamshell sleep" bash -c "pmset -g assertions 2>/dev/null | grep -Eq 'PreventSystemSleep[[:space:]]+0'"
+if [[ "${SLEEP_MODE_LIVE}" == "display" ]]; then
+    chk "Display-only sleep guard active (PreventSystemSleep == 1 & wake masks armed)" bash -c "pmset -g assertions 2>/dev/null | grep -Eq 'PreventSystemSleep[[:space:]]+1' && test \"\$(sysctl -n debug.ninpia_s0ix_gpe_mask 2>/dev/null || echo 0)\" -eq 51464 && test \"\$(sysctl -n debug.ninpia_s0ix_gpio_wake 2>/dev/null || echo 0)\" -eq 7"
+else
+    chk "No PreventSystemSleep assertion blocking clamshell sleep" bash -c "pmset -g assertions 2>/dev/null | grep -Eq 'PreventSystemSleep[[:space:]]+0'"
+fi
 
 echo "=== [6/7] Live Metal IOSurface Storm & VCN 4.0.2 Fault-Zero Check ==="
 hang0="$(sysctl -n debug.ninpia_hang_stat 2>/dev/null || echo '')"

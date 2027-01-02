@@ -89,7 +89,16 @@ int main() {
     auto sp_compat = evalSleepPlan("s0i3", false);
     assert(sp_compat.effective_mode == "shallow-compat" && sp_compat.dcn_s0i3 == 127 && sp_compat.oshint == 0);
     auto sp_disp = evalSleepPlan("display", true);
-    assert(sp_disp.disable_sleep && sp_disp.dcn_s0i3 == 0);
+    assert(sp_disp.disable_sleep && sp_disp.dcn_s0i3 == 0 && sp_disp.vcn_s0i3 == 0 &&
+           sp_disp.oshint == 0 && sp_disp.d3hot == 0 && sp_disp.cstate == 2 &&
+           sp_disp.gpe_only == 1 && sp_disp.gpe_mask == 51464 &&
+           sp_disp.gpio_wake == 7 && sp_disp.ec_mods == 11 && sp_disp.trace_awake == 0);
+    // Display-mode SleepDisabled drift guard (e.g. ToDesk_XPCHelper resetting disablesleep=0)
+    assert(!shouldReassertDisableSleep(false, false, 1000, 0));
+    assert(!shouldReassertDisableSleep(true, true, 1000, 0));
+    assert(shouldReassertDisableSleep(true, false, 1000, 0));
+    assert(!shouldReassertDisableSleep(true, false, 1059, 1000));
+    assert(shouldReassertDisableSleep(true, false, 1060, 1000));
 
     // 6. RSMU Option A dual-track (Battery auto -> 15W dc15, auto-boost -> 28W dc) + wake defer
     RsmuState rs{};

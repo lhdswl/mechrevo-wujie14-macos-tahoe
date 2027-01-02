@@ -151,6 +151,29 @@ int main() {
         CHECK(ninpia_trailing_signal_action(NINPIA_BATCH_GPU, 0) == NINPIA_TRAILING_NONE);
     }
 
-    std::printf("PASS: test_ninpia_waitq_policy_unit (9/9 async _waitQueue handoff cases)\n");
+    /* 10. WindowServer early-Scheduled gating: display swapchain fast-path vs capture IOSurface sync. */
+    {
+        /* Confirmed display swapchain surface -> allow early Scheduled (zero display latency regression). */
+        CHECK(ninpia_ws_can_early_schedule(0, 77ull, true, 0u, 0u, true, true));
+        /* Non-display capture IOSurface (CGDisplayCreateImage/QQ/SCStream/ToDesk) -> MUST NOT early-schedule. */
+        CHECK(!ninpia_ws_can_early_schedule(0, 77ull, true, 0u, 0u, true, false));
+        /* Any error, zero seq, pending GPU batches, shadow/multiplane seed, or empty heldSids -> MUST NOT early-schedule. */
+        CHECK(!ninpia_ws_can_early_schedule(-5, 77ull, true, 0u, 0u, true, true));
+        CHECK(!ninpia_ws_can_early_schedule(0, 0ull, true, 0u, 0u, true, true));
+        CHECK(!ninpia_ws_can_early_schedule(0, 77ull, false, 0u, 0u, true, true));
+        CHECK(!ninpia_ws_can_early_schedule(0, 77ull, true, 1u, 0u, true, true));
+        CHECK(!ninpia_ws_can_early_schedule(0, 77ull, true, 0u, 1u, true, true));
+        CHECK(!ninpia_ws_can_early_schedule(0, 77ull, true, 0u, 0u, false, true));
+
+        /* commitAndWaitUntilSubmitted completion wait gate: */
+        CHECK(!ninpia_ws_commit_must_wait_completed(false, true, false, true, false)); /* non-WindowServer */
+        CHECK(ninpia_ws_commit_must_wait_completed(true, true, true, false, true));    /* NINPIA_WS_WAIT_COMPLETION=1 */
+        CHECK(!ninpia_ws_commit_must_wait_completed(true, false, true, false, false)); /* no IOSurface write */
+        CHECK(!ninpia_ws_commit_must_wait_completed(true, false, true, true, true));   /* display swapchain fast-path */
+        CHECK(ninpia_ws_commit_must_wait_completed(true, false, true, true, false));   /* capture/non-display IOSurface! */
+        CHECK(ninpia_ws_commit_must_wait_completed(true, false, false, true, true));   /* surf_gpu_on=0 */
+    }
+
+    std::printf("PASS: test_ninpia_waitq_policy_unit (10/10 async _waitQueue & WS swapchain-gate cases)\n");
     return 0;
 }

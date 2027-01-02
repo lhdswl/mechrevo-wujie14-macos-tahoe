@@ -395,8 +395,15 @@ def check_safety_and_invariants() -> None:
     if "shouldArmHwVbl(" not in fb_txt or "isHwVblStalled(" not in fb_txt or "disarmHwVblLocked(" not in fb_txt:
         err("HW-VBL DISPLAY GUARD: NinpiaFramebuffer.cpp must gate HW VBL via shouldArmHwVbl/isHwVblStalled/disarmHwVblLocked")
     gpuvm_txt = (ROOT / "kexts/NinpiaKMD/NinpiaGpuVm.cpp").read_text()
-    if "computePtPoolConfig(" not in gpuvm_txt or "sweepEmptyPtsLocked(" not in gpuvm_txt or "decideSubmitTlbAction(" not in gpuvm_txt:
-        err("GPUVM-PT-POOL GUARD: NinpiaGpuVm.cpp must use computePtPoolConfig, sweepEmptyPtsLocked, and decideSubmitTlbAction")
+    if ("computePtPoolConfig(" not in gpuvm_txt or "sweepEmptyPtsLocked(" not in gpuvm_txt or
+            "decideDualHubSubmitTlbAction(" not in gpuvm_txt or "canDeferBoRetire(" not in gpuvm_txt):
+        err("GPUVM-PT-POOL GUARD: NinpiaGpuVm.cpp must use computePtPoolConfig, sweepEmptyPtsLocked, decideDualHubSubmitTlbAction, and canDeferBoRetire")
+    uc_txt = (ROOT / "kexts/NinpiaKMD/NinpiaUserClient.cpp").read_text()
+    if "task_reference(" not in uc_txt or "task_deallocate(" not in uc_txt:
+        err("KMD-TASK-REF GUARD: NinpiaUserClient.cpp::initForProxy() must balance task_reference()/task_deallocate() for fTask")
+    mtl_res_txt = (ROOT / "metal/src/frontend/NinpiaMTLResources.mm").read_text()
+    if "(!_deallocator || _device->_isWindowServer)" in mtl_res_txt:
+        err("METAL-HOST-UNMAP GUARD: NinpiaMTLResources.mm must NOT offload deallocator:nil zero-copy buffers to _reaperQueue (races caller munmap against KMD complete())")
 
     # Metal incremental build hygiene guard: Makefile must include .d files AND zero stale .o files allowed!
     mtl_mk = (ROOT / "metal/Makefile").read_text()
@@ -413,13 +420,17 @@ def check_safety_and_invariants() -> None:
         err("PROXY-SILENT GUARD: NinpiaAccelerator.cpp must map proxy selectors 15/16 -> 3/9 to silence WebKit.GPU Seatbelt audit logs")
     if "isModeSwitching()" not in acc_txt:
         err("MODE-SWITCH ZC GUARD: NinpiaAccelerator.cpp must gate performTransaction/runAsyncFlip on fb->isModeSwitching()")
+    if "gDisplaySwapRing" not in acc_txt or "classifySurfaceMarkStatus(" not in acc_txt or "recordDisplaySwapchainSid(" not in acc_txt:
+        err("WS-CAPTURE-SYNC GUARD: NinpiaAccelerator.cpp must track confirmed display swapchain SIDs via gDisplaySwapRing/classifySurfaceMarkStatus")
     if "NINPIA_PROP_CU_ACTIVE" not in acc_txt or "NINPIA_PROP_CU_ACTIVE" not in kmd_txt:
         err("HW-CU-DETECT GUARD: NinpiaKMD must probe/publish NINPIA_PROP_CU_ACTIVE and NinpiaAccelerator must pass it to detectAmdGpuProfile()")
     if "decodeGfx11PhoenixCuTopology(" not in kmd_txt or "kGcGrbmGfxIndexBroadcast" not in kmd_txt:
         err("HW-CU-DETECT GUARD: NinpiaKmdService.cpp must decode hardware CU fuses and restore GRBM_GFX_INDEX broadcast (0xE0000000)")
     mtl_cmd_txt = (ROOT / "metal/src/frontend/NinpiaMTLCommand.mm").read_text()
-    if "if (ninpia_is_windowserver())" not in mtl_cmd_txt or "c.hot_gl2 = 0;" not in mtl_cmd_txt:
-        err("METAL-GL2-WS GUARD: NinpiaMTLCommand.mm must disable hot_gl2 by default for WindowServer desktop compositing")
+    if "int hot_gl2 = 0;" not in mtl_cmd_txt:
+        err("METAL-GL2-DEFAULT-OFF GUARD: NinpiaMTLCommand.mm must default hot_gl2 = 0 globally (prevents 16px dirty-GL2 stripes in WindowServer, WallpaperImageExtension & IOSurface producers)")
+    if "NINPIA_SURF_MARK_DISPLAY_SWAPCHAIN" not in mtl_cmd_txt or "ninpia_ws_can_early_schedule(" not in mtl_cmd_txt or "ninpia_ws_commit_must_wait_completed(" not in mtl_cmd_txt:
+        err("WS-CAPTURE-SYNC GUARD: NinpiaMTLCommand.mm must gate WindowServer early Scheduled on NINPIA_SURF_MARK_DISPLAY_SWAPCHAIN (non-display capture IOSurfaces must waitUntilCompleted)")
     if "((acquireGcrCntl & GFX11_GCR_GL2_WB) == 0u)" not in mtl_cmd_txt:
         err("METAL-GL2-DIRTY GUARD: compute_dirty_l2 must track ANY GCR mask omitting GFX11_GCR_GL2_WB (including HOT_GL2_META)")
     if "GFX11_DCC_CLEAR_0001_UNORM" in mtl_cmd_txt or "GFX11_DCC_CLEAR_1110_UNORM" in mtl_cmd_txt:
@@ -429,6 +440,12 @@ def check_safety_and_invariants() -> None:
         err("S0IX-ECO GUARD: NinpiaS0ix.cpp must support dc15 (15W battery eco RSMU profile with AC guard)")
     if "ninpia_s0ix_should_abort_halt_for_lid(" not in s0ix_txt or "gLidClosedAtSleep" not in s0ix_txt:
         err("S0IX-LID-ABORT GUARD: NinpiaS0ix.cpp must guard amdPmCPUHalt() against clamshell lid reopen during sleep commit")
+    if "ninpia_s0ix_effective_gpe_en(" not in s0ix_txt:
+        err("S0IX-GPE-WAKE-SAFETY GUARD: NinpiaS0ix.cpp::amdPmCPUHalt() must compute GPE0_EN via ninpia_s0ix_effective_gpe_en() so bare 0x4800 + gpio_wake=0 never wipes XHC/USB wake GPEs")
+    if "kIOPMAssertionTypePreventSystemSleep" not in ppcd_cpp or "shouldReassertDisableSleep(" not in ppcd_cpp:
+        err("DISPLAY-MODE-SLEEP GUARD: daemons/ninpiappcd.cpp must hold PreventSystemSleep assertion and drift-check SleepDisabled in display mode")
+    if "IOCancelPowerChange(" not in s0ixd:
+        err("DISPLAY-MODE-VETO GUARD: daemons/ninpias0ixd.c must veto idle kIOMessageCanSystemSleep in display mode via IOCancelPowerChange()")
     s0ix_fsm_txt = (ROOT / "daemons/ninpia_s0ix_fsm.h").read_text()
     if "const int lid_opened = f->saw_lid_closed && ((lids & 1ul) != 0ul);" not in s0ix_fsm_txt:
         err("S0IX-FSM-LID GUARD: daemons/ninpia_s0ix_fsm.h must promote DarkWake -> FullWake when saw_lid_closed && lid is now open")
@@ -454,6 +471,8 @@ def check_safety_and_invariants() -> None:
         err("ISSUE-12 GUARD: NinpiaFramebuffer.cpp::tryPresentSurfaceZeroCopy() must call !ensureZcVmReadyLocked() BEFORE checkZcFaultLocked()")
     if "void NinpiaAMDFramebuffer::systemWillShutdown(" not in fb_txt or "isShutdownPowerSpecifier(" not in fb_txt:
         err("ISSUE-8 SHUTDOWN GUARD: NinpiaFramebuffer.cpp must override systemWillShutdown() to drain VMID15 before shutdown/restart")
+    if "shouldRestoreBacklightAfterDark(" not in fb_txt or "fShuttingDown" not in fb_txt:
+        err("ISSUE-15 SHUTDOWN-BL GUARD: NinpiaFramebuffer.cpp must latch fShuttingDown and guard backlight restore via shouldRestoreBacklightAfterDark()")
     if "gShallowZcWas" not in s0ixd:
         err("ISSUE-8 SHALLOW GUARD: daemons/ninpias0ixd.c must drain debug.ninpia_fb_zerocopy before shallow sleep and re-arm cleanly after wake")
     obj_dir = ROOT / "build/obj/NinpiaMTLDriver"

@@ -1035,6 +1035,26 @@ static inline bool ninpia_s0ix_should_abort_halt_for_lid(bool lid_closed_at_slee
     return lid_closed_at_sleep && ninpia_s0ix_is_ec_lid_open(ec_lids_now);
 }
 
+// Wake-safety GPE0_EN guard:
+// Never allow gpe_only=1 with only the bare default mask (0x4800 = EC0|LID) and gpio_wake=0
+// to wipe out XHC/USB/HID/PCIe wake GPEs during Deep Idle halt (which leaves the system
+// completely deaf to keyboard/mouse/touchpad wake if Idle Sleep triggers unexpectedly).
+// Strict gpe_only restriction is applied ONLY when at least one additional wake source is
+// armed (gpio_wake != 0 OR non-default wake GPE bits outside 0x4800 are present in gpe_mask).
+static inline uint32_t ninpia_s0ix_effective_gpe_en(uint32_t saved_gpe,
+                                                    uint32_t gpe_mask,
+                                                    int gpe_only,
+                                                    int gpio_wake,
+                                                    bool *strict_applied_out) {
+    const bool strict_safe = (gpe_only != 0) && (gpe_mask != 0u) &&
+                             ((gpio_wake != 0) || ((gpe_mask & ~0x4800u) != 0u));
+    if (strict_applied_out)
+        *strict_applied_out = strict_safe;
+    if (strict_safe)
+        return gpe_mask;
+    return saved_gpe | gpe_mask;
+}
+
 #ifdef __cplusplus
 }
 #endif

@@ -18,10 +18,10 @@
 
 | 子系统 | 实测能力与关键指标 |
 |---|---|
-| **原生 Metal 3.2** (`NinpiaMTLDriver`) | `AIR → Mesa NIR → ACO GFX11.0.3` 零翻译层直出原生 ISA；**Geekbench 7.1.0 Metal 满血实测 `34,908` 分**（`0` Fault / `0` 卡死）；支持 **HTILE Hi-Z / Fast Depth Clear + Compute Expand**、**PWS 零气泡硬件屏障**、全量 `WindowServer` 接管（全量 GL2 写回 + 位通用 DCC）、同 PDB0 尺寸分区分槽 VA、MetalFX、WMMA、MTLIO、`MTLResidencySet`、Adaptive Burst CB Coalescing、16-Slot 流水线、16-BO 合并回收（`-86.8%` 内核陷入）、512 MiB IOSurface 缓存；动态统一内存池（75% 内存，16G 机型为 **12 GiB UMA / 8 GiB 单 BO**）与按内存扩展 **16,384 / 32,768 页表池** + **`>= 2 GB` 显存上报保底** |
+| **原生 Metal 3.2** (`NinpiaMTLDriver`) | `AIR → Mesa NIR → ACO GFX11.0.3` 零翻译层直出原生 ISA；**Geekbench 7.1.0 Metal 满血实测 `35,227` 分**（`0` Fault / `0` 卡死）；支持 **HTILE Hi-Z / Fast Depth Clear + Compute Expand**、**PWS 零气泡硬件屏障**、全局默认全量 GL2 写回（`hot_gl2=0` 根治 16px 壁纸/桌面条纹）+ 位通用 DCC、WindowServer 显示交换链白名单门控同步（保持 120Hz 零延迟翻页同时根治 QQ/`CGDisplayCreateImage`/录屏/远程桌面半帧竞态）、同 PDB0 尺寸分区分槽 VA、同步释放 `deallocator:nil` 零拷贝 BO、MetalFX、WMMA、MTLIO、`MTLResidencySet`、Adaptive Burst CB Coalescing、16-Slot 流水线、16-BO 合并回收（`-86.8%` 内核陷入）、512 MiB IOSurface 缓存；动态统一内存池（75% 内存，16G 机型为 **12 GiB UMA / 8 GiB 单 BO**）与按内存扩展 **16,384 / 32,768 页表池** + **`>= 2 GB` 显存上报保底** |
 | **VCN 4.0.2 全硬解/硬编** (`VideoToolbox`) | 系统级 **H.264 / HEVC（8&10-bit 4K）/ VP9（8&10-bit）/ AV1（8&10-bit 4K）** 全硬件编解码与 16-Slot IOSurface GPUVM 零拷贝；实测 7 档 PSNR 评分卡 **7/7 PASS**：`AV1 8b 1080p 175.0 fps`、`AV1 10b 1080p 158.1 fps`、`AV1 10b 4K 41.9 fps`、`HEVC 8b 1080p 85.9 fps`（`stuck=0`、`MMHUB fault=0x0`） |
-| **DCN 3.1.4 4 头显示** (`NinpiaDisplay`) | **真硬件 DCN OTG `VUPDATE_NO_LOCK` VBLANK 中断**（经 OSSSYS IH v6.0 1:1 零回退 + 电池 20 Hz 降频自动静音）；UEFI GOP/HUBP0 自动识别任意原生内屏分辨率与刷新率 + `DisplayProductID=0x717` + **通用纯整数 `DSCL0` 64 相位硬件 HiDPI 缩放**（16:10 / 16:9 / 3:2 全适配）+ 4 头外接 4K60；全部原生与缩放档位 **100% VMID15 零拷贝**（含 10-bit `'l10r'`、`~11 µs`、原子 `0x3B03` L1 TLB 卸载与关机 `systemWillShutdown` 无白屏回退）；DPCD/EDID VRR 门控硬件 ProMotion DRR v2.1；零 FPU `MPCC_OGAM` Gamma LUT v2 + 4 档 `MPC_OUT0_CSC` 色彩矩阵 |
-| **真硬件 S0i3 与功耗调度** (`NinpiaS0ix` + `NinpiaKMD`) | 盒盖真硬件 S0i3 待机 **`< 0.5 W`**（`98.5%` 硬件驻留 + 合盖边界开盖护栏 + `shallow` 睡前零拷贝卸载），冷启动自动抓取本机任意面板 eDP S0i3 方案（`ninpiadmub edpcapture`）+ **冷启/醒后 `vcn-prime` & `DCFCLK 400/100 MHz` 降压（`VDDCR_SOC -1.65 W`，空载 APU 低至 `4.49 W`）**；0-WRMSR 空闲每核 CLPC + 内置原生 AMD CPPC MSR 引擎；AC 全速模式实测 Zen 4 AVX2 全核 **`1.077 TFLOP/s`**；电池态虚拟 E-Core 簇（`6P+2E`）+ `15 W` 静音墙 + 30s 醒后瞬时助推 + `vcn_boost=0`（重负载自动 28 W / 2400 MHz） |
+| **DCN 3.1.4 4 头显示** (`NinpiaDisplay`) | **真硬件 DCN OTG `VUPDATE_NO_LOCK` VBLANK 中断**（经 OSSSYS IH v6.0 1:1 零回退 + 电池 20 Hz 降频自动静音）；UEFI GOP/HUBP0 自动识别任意原生内屏分辨率与刷新率 + `DisplayProductID=0x717` + **通用纯整数 `DSCL0` 64 相位硬件 HiDPI 缩放**（16:10 / 16:9 / 3:2 全适配）+ 4 头外接 4K60；全部原生与缩放档位 **100% VMID15 零拷贝**（含 10-bit `'l10r'`、`~11 µs`、原子 `0x3B03` L1 TLB 卸载与关机 `systemWillShutdown` 纯黑 `-v` 交接 + 背光静音）；DPCD/EDID VRR 门控硬件 ProMotion DRR v2.1；零 FPU `MPCC_OGAM` Gamma LUT v2 + 4 档 `MPC_OUT0_CSC` 色彩矩阵 |
+| **真硬件 S0i3 与功耗调度** (`NinpiaS0ix` + `NinpiaKMD`) | 盒盖真硬件 S0i3 待机 **`< 0.5 W`**（`98.5%` 硬件驻留 + 合盖边界开盖护栏 + `shallow` 睡前零拷贝卸载 + `display` 仅息屏模式三层防劫持/唤醒兜底），冷启动自动抓取本机任意面板 eDP S0i3 方案（`ninpiadmub edpcapture`）+ **冷启/醒后 `vcn-prime` & `DCFCLK 400/100 MHz` 降压（`VDDCR_SOC -1.65 W`，空载 APU 低至 `4.49 W`）**；0-WRMSR 空闲每核 CLPC + 内置原生 AMD CPPC MSR 引擎；AC 全速模式实测 Zen 4 AVX2 全核 **`1.077 TFLOP/s`**；电池态虚拟 E-Core 簇（`6P+2E`）+ `15 W` 静音墙 + 30s 醒后瞬时助推 + `vcn_boost=0`（重负载自动 28 W / 2400 MHz） |
 | **自动化验证门禁** | `make test` 全套 **ASan+UBSan 单元测试** + 本机 Tahoe KC **100% KPI 符号校验** + **静态契约/VRAM 数学不重叠证明**（`audit_contracts.py`）+ **Clean-Room 零污染审计**（`audit_cleanroom.py`）；实机 `verify_ninpia.sh` **35/35 PASS**、`test_ninpia_hil.sh` **25/25 PASS** |
 
 ---
@@ -46,8 +46,8 @@
 | 层级 | 组件 | Bundle ID / 路径 | 核心职责 |
 |---|---|---|---|
 | **电源与调度内核** | `NinpiaS0ix.kext` | `com.ninpia.NinpiaS0ix` | 真硬件 S0i3、ACPI `PM1_EN.RTC_EN` DarkWake 屏蔽、0-WRMSR 每核 CLPC（`down_hold_us=4000` / `bg_up_hold_us=500`、RT/FG 0 µs 零迟滞）、`pmChooseCPU`、虚拟 E-Core 簇（`6P+2E`）、内置 AMD CPPC MSR 引擎、15W/28W RSMU 功耗档位 |
-| **显示与加速内核** | `NinpiaDisplay.kext` | `com.ninpia.NinpiaDisplay` | 4 头 DCN 3.1.4 `IOFramebuffer`、ProMotion DRR v2.1 + `vbl_relax`、硬件 VSYNC 锁存与 OTG 相位锁、MPCC OGAM v2 + 4 档硬件 CSC 色彩矩阵、VMID15 零拷贝（含 4 头 10-bit `'l10r'`）、由本机 Tahoe `SystemKernelExtensions.kc` 生成的 `IOGraphicsAccelerator2` + `AGDC` + 静默沙盒代理 |
-| **GPU 内核驱动** | `NinpiaKMD.kext` | `com.ninpia.NinpiaKMD` | 模块化 AMD Phoenix KMD：4 级非连续 GPUVM（批量 2 MiB 页表、`NINPIA_SEL_VM_MAP_BATCH` 16-BO 合并释放、`PTE_FRAG`、256 KiB 连续 BO、延迟 TLB、惰性空页表保留）、GFX/Compute/VCN 环调度 + IH v6.0 纯 MSI + `SQ_CMD` 软恢复、SMU 13.0.4 DPM 自愈 / 自适应 GFXOFF / VCN VCLK 升频与看门狗、PSP 13.0.4 固件加载、自有 `'NPGA'` IOUserClient ABI |
+| **显示与加速内核** | `NinpiaDisplay.kext` | `com.ninpia.NinpiaDisplay` | 4 头 DCN 3.1.4 `IOFramebuffer`、真硬件 DCN OTG `VUPDATE_NO_LOCK` VBL、ProMotion DRR v2.1 + `vbl_relax`、MPCC OGAM v2 + 4 档硬件 CSC、VMID15 零拷贝（含 4 头 10-bit `'l10r'`、原子 `0x3B03` L1 TLB 卸载与关机 `systemWillShutdown` 排空）、本机 Tahoe KC 生成的 `IOGraphicsAccelerator2` + `AGDC` + 静默沙盒代理 |
+| **GPU 内核驱动** | `NinpiaKMD.kext` | `com.ninpia.NinpiaKMD` | 模块化 AMD Phoenix KMD：4 级非连续 GPUVM（按内存自适应 **16,384 / 32,768 页表池**、空页表主动回收、`NINPIA_SEL_VM_MAP_BATCH` 16-BO 合并、`PTE_FRAG`、256 KiB 连续 BO、延迟 TLB 去重）、GFX/Compute/VCN 环调度 + IH v6.0 纯 MSI（含 DCN VBL 分发）+ `SQ_CMD` 软恢复、真实 CU 熔丝探测、SMU 13.0.4 DPM / 自适应 GFXOFF / VCN 看门狗、PSP 13.0.4 固件加载、自有 `'NPGA'` ABI |
 | **原生 Metal 3.2** | `NinpiaMTLDriver.bundle` | `com.ninpia.NinpiaMTLDriver` | `NinpiaMTLDevice` 原生 Metal 3.2（`AIR → NIR → ACO GFX11.0.3`）、ARC 安全内联 16-BO 批量回收、Adaptive Burst CB Coalescing、16-Slot 流水线、512 MiB IOSurface 缓存、沙盒自适应 `.phxaco` 着色器缓存 |
 | **VCN 4.0.2 硬解/硬编** | `NinpiaVADriver.bundle`<br>`NinpiaAV1VideoDecoder.bundle`<br>`NinpiaAV1VideoEncoder.bundle` | `com.ninpia.*` | VideoToolbox H.264 / HEVC（8&10-bit 4K）/ VP9（8&10-bit）/ AV1（8&10-bit 4K）全硬件编解码、递归锁防重入、零拷贝直出码流、16-Slot IOSurface GPUVM LRU 缓存 |
 | **工具与零唤醒守护** | `ninpiactl`, `ninpiabringup`, `ninpiadmub`, `ninpias0ixd`, `ninpiappcd`, `ninpiahdmid`, `ninpiaboot.sh` | `/Users/Shared/ninpia/bin/` | 统一硬件 CLI、冷启动失败安全回退、DCN/DMUB 诊断、亮屏 0 唤醒 S0i3 守护、纯事件驱动 C++ 电源/CLPC/AWDL/VCN 自适应守护（`IOPS` + `kqueue`） |
@@ -117,7 +117,7 @@ make preflight
   # （多 ESP 机器可显式指定 OC_EFI_DEV=/dev/diskXsY）
   sudo bash scripts/install_ninpia.sh --cutover
   ```
-- **从早期 `ninpia` 提交升级至 `v1.0.0`**（无需重跑 `make deps`，直接更新代码、编译并安装）：
+- **从旧版 `ninpia` 升级至最新版（`v1.1.0+`）**（无需重跑 `make deps`，直接更新代码、编译并安装）：
   ```bash
   git pull --ff-only
   make build && make test

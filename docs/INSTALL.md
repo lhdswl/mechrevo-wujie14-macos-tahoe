@@ -13,7 +13,7 @@
 | **核显芯片** | AMD Phoenix1（`1002:15BF`，Radeon 780M / 760M）、Hawk Point（`1002:15BF` rev `0xD0+` / `1002:1900`）与 Phoenix2（`1002:15C8`，Radeon 740M）均支持自动识别：`setup_deps.sh`、`install_ninpia.sh` 与 `ninpiabringup` 会按本机 PCI ID 自动匹配 `gc_11_0_1 / psp_13_0_4` 或 `gc_11_0_4 / psp_13_0_11` 微码集。 |
 | **操作系统** | macOS Tahoe 26.x（`x86_64`），且已安装 Xcode Command Line Tools（`xcode-select --install`）与 `python3`。 |
 | **BIOS 设置** | `UMA Frame Buffer Size >= 512 MB`（推荐 `512 MB` 或 `1 GB`；驱动会自动按系统内存 75% 动态分配统一显存池并向 macOS 保底上报 **`>= 2 GB` 显存**，无需在 BIOS 中强划 2–4 GB 浪费内存）；`Above 4G Decoding = Enabled`；关闭 `Secure Boot` 与 `Fast Boot`。 |
-| **内置面板与 S0i3 说明** | 开机点亮、Metal 3、VCN 4.0.2、ProMotion DRR、通用 `DSCL0` 硬件 HiDPI 多档缩放与外接 HDMI/USB-C DP 均通过 UEFI GOP / HUBP0 / EDID 自动适配**任意分辨率面板**（支持 `-ninpia_scale_off` 关闭缩放、`ninpia_vram_mb=4096` 自定义显存上报）。<br>首次冷启动时 `ninpiaboot.sh` 会自动调用 `ninpiadmub edpcapture` 抓取本机原生 Pipe 0 寄存器与 DPCD 链路参数（支持 1/2/4-lane 与本机 PWM 频率），供后续真硬件 S0i3 唤醒自动使用；如个别 OEM 面板 S0i3 仍有兼容差异，可随时切换 `echo dark > /Users/Shared/ninpia/ctl/sleep-mode`。 |
+| **内置面板与 S0i3 说明** | 开机点亮、Metal 3、VCN 4.0.2、ProMotion DRR、通用 `DSCL0` 硬件 HiDPI 多档缩放与外接 HDMI/USB-C DP 均通过 UEFI GOP / HUBP0 / EDID 自动适配**任意分辨率面板**（支持 `-ninpia_scale_off` 关闭缩放、`ninpia_vram_mb=4096` 自定义显存上报）。<br>首次冷启动时 `ninpiaboot.sh` 会自动调用 `ninpiadmub edpcapture` 抓取本机原生 Pipe 0 寄存器与 DPCD 链路参数（支持 1/2/4-lane 与本机 PWM 频率），供后续真硬件 S0i3 唤醒自动使用；如个别 OEM 面板 S0i3 仍有兼容差异，可随时切换 `echo shallow > /Users/Shared/ninpia/ctl/sleep-mode` 或 `echo display > /Users/Shared/ninpia/ctl/sleep-mode`。 |
 
 ---
 
@@ -91,7 +91,7 @@ sudo bash scripts/install_ninpia.sh --cutover
 
 ### 从旧版本升级指南
 
-#### 场景 A：从老仓库（`mechrevo-wujie14-macos-tahoe` 旧版 `Phx*` 驱动栈）迁移到 `ninpia v1.0.0`
+#### 场景 A：从老仓库（`mechrevo-wujie14-macos-tahoe` 旧版 `Phx*` 驱动栈）迁移到 `ninpia` 最新版（`v1.1.0+`）
 1. **拉取新仓库并准备构建依赖**：
    ```bash
    git clone https://github.com/lhdswl/ninpia.git
@@ -112,7 +112,7 @@ sudo bash scripts/install_ninpia.sh --cutover
    - 重建纯净 `AuxiliaryKernelExtensions.kc`（仅含 `NinpiaDisplay.kext` 及现有 `AppleHDA`）、清理旧 `LaunchDaemons` 与旧 AV1 插件、并将菜单栏自动切换为 `NinpiaBar.app`。
 4. **重启电脑**，执行下方第 6 节验证命令确认 `35/35` 与 `25/25` 全绿（如遇任何异常可随时 `sudo bash scripts/rollback_ninpia.sh` 一键无损回退）。
 
-#### 场景 B：从早期 `ninpia` 提交（`cac4a88` / `0109b10`）升级到 `ninpia v1.0.0`
+#### 场景 B：从早期 `ninpia` 提交 / `v1.0.x` 升级到最新版（`v1.1.0+`）
 已有 `third_party/MacKernelSDK`、`third_party/mesa-aco` 和 `firmware/` 均完全兼容，**无需重跑 `make deps`**：
 ```bash
 cd ninpia
@@ -120,7 +120,7 @@ git pull --ff-only
 make build && make test
 sudo bash scripts/install_ninpia.sh --update   # 同步更新 3 个 Kext、AuxKC、Metal/VCN Bundle、守护进程与 NinpiaBar
 ```
-> 升级完成后**请重启电脑**，使新版 `NinpiaS0ix`（AC 全速调度修复）、`NinpiaDisplay`（通用 `DSCL0` 硬件 HiDPI 缩放 + `>= 2 GB` 显存保底）与 `NinpiaKMD`（动态 75% UMA + `Comp0` 隔离自愈）生效；重启后首次冷启动 `ninpiaboot.sh` 会自动抓取本机面板的 S0i3 eDP 方案。
+> 升级完成后**请重启电脑**，使新版 `NinpiaS0ix`、`NinpiaDisplay`（真硬件 DCN OTG VBL、通用 `DSCL0` HiDPI、`0x3B03` L1 TLB 卸载与关机 VMID15 排空）与 `NinpiaKMD`（16K/32K 动态页表池 + 硬件 CU 熔丝探测）生效；重启后首次冷启动 `ninpiaboot.sh` 会自动抓取本机面板的 S0i3 eDP 方案并执行 `vcn-prime` / `dcfrelax` 降压。
 
 ### 后续日常增量更新
 - **仅更新用户态（Metal 3 / VCN / 工具守护 / NinpiaBar，无需重建 AuxKC 与重启）**：

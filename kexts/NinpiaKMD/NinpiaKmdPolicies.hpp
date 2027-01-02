@@ -723,6 +723,47 @@ static inline SubmitTlbAction decideSubmitTlbAction(bool tlbDirty, bool hasPendi
     return SubmitTlbAction{false, false};
 }
 
+/* Host-imported BOs wrap user-task virtual addresses (IOMemoryDescriptor::withAddressRange):
+ * NEVER defer their complete()/release() into pendingRetire past freeBo() returning to userspace,
+ * so user munmap()/IOSurface teardown can never race with delayed kernel unwire. */
+static inline bool canDeferBoRetire(bool tlbDeferEnabled, bool sleeping,
+                                    bool hostImported, bool hasUntrackedMaps,
+                                    uint32_t pendingCount, uint32_t pendingCap,
+                                    uint64_t pendingBytes, uint64_t boBytes,
+                                    uint64_t maxRetireBytes) {
+    if (hostImported || hasUntrackedMaps)
+        return false;
+    if (!tlbDeferEnabled && !sleeping)
+        return false;
+    if (pendingCount >= pendingCap)
+        return false;
+    if (!sleeping && (boBytes > maxRetireBytes || pendingBytes > maxRetireBytes - boBytes))
+        return false;
+    return true;
+}
+
+struct DualHubTlbAction {
+    bool flushPrimary;
+    bool flushOther;
+    bool drainRetire;
+};
+
+/* Cross-hub (GFXHUB + MMHUB) submit TLB & retire coordinator: when a client holds VMIDs on
+ * both hubs and pendingRetire is ready to drain, flush the peer hub too if its TLB is still
+ * dirty/unflushed before unwiring any retired BO or PT pages. */
+static inline DualHubTlbAction decideDualHubSubmitTlbAction(bool primaryDirty,
+                                                            bool otherBound,
+                                                            bool otherDirty,
+                                                            bool hasPendingRetire,
+                                                            bool retireReady,
+                                                            bool primaryRetireFlushed,
+                                                            bool otherRetireFlushed) {
+    const SubmitTlbAction base = decideSubmitTlbAction(
+        primaryDirty, hasPendingRetire, retireReady, primaryRetireFlushed);
+    const bool flushOther = base.drainRetire && otherBound && (otherDirty || !otherRetireFlushed);
+    return DualHubTlbAction{base.needHwFlush, flushOther, base.drainRetire};
+}
+
 /* ---- 12. Batch GPUVM Map/Unmap/BO-Free Validation (Build 109, Selector 14) ---- */
 struct VmBatchSummary {
     bool     valid;

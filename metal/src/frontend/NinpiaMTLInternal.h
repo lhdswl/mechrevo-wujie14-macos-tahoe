@@ -1769,6 +1769,7 @@ struct NinpiaRenderEncoderState;
     BOOL _retainedReferences;
     BOOL _committed;
     BOOL _writesIOSurfaces;
+    BOOL _wsAllowEarlySchedule;
     double _kernelStartTime;
     double _kernelEndTime;
     double _gpuStartTime;

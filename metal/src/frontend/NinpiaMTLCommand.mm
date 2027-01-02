@@ -40,8 +40,13 @@ static bool ninpia_is_windowserver() {
     return sIsWs;
 }
 
+struct NinpiaWsPendingSurf {
+    uint32_t count = 0u;
+    bool isDisplaySwapchain = false;
+};
+
 static pthread_mutex_t g_ws_surf_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_map<uint32_t, uint32_t> g_ws_pending_surf_counts;
+static std::unordered_map<uint32_t, NinpiaWsPendingSurf> g_ws_pending_surf_counts;
 
 static bool ninpia_ws_kernel_waits(ninpia_dev_t *dev) {
     if (!dev || !ninpia_is_windowserver()) return false;
@@ -56,27 +61,36 @@ static bool ninpia_ws_kernel_waits(ninpia_dev_t *dev) {
         pthread_mutex_unlock(&g_ws_surf_lock);
         return cached;
     }
-    uint32_t st = 1u;
+    uint32_t st = NINPIA_SURF_MARK_DISABLED;
     const int rc = ninpia_surf_gpu_mark(dev, 0u, false, &st);
-    const bool on = (rc == 0 && st == 0u);
+    const bool on = (rc == 0 && st == NINPIA_SURF_MARK_OK);
     sCachedOn = on;
     sLastCheckNs = nowNs ? nowNs : 1ull;
     pthread_mutex_unlock(&g_ws_surf_lock);
     return on;
 }
 
-static void ninpia_ws_surf_mark_pending(ninpia_dev_t *dev, const std::vector<uint32_t> &sids) {
-    if (!dev || sids.empty()) return;
+static bool ninpia_ws_surf_mark_pending(ninpia_dev_t *dev, const std::vector<uint32_t> &sids) {
+    if (!dev || sids.empty()) return false;
+    bool allDisplaySwap = true;
+    bool markedAny = false;
     pthread_mutex_lock(&g_ws_surf_lock);
     for (uint32_t sid : sids) {
         if (sid == 0u) continue;
-        uint32_t &cnt = g_ws_pending_surf_counts[sid];
-        if (cnt == 0u) {
-            (void)ninpia_surf_gpu_mark(dev, sid, true, nullptr);
+        markedAny = true;
+        NinpiaWsPendingSurf &entry = g_ws_pending_surf_counts[sid];
+        if (entry.count == 0u) {
+            uint32_t st = NINPIA_SURF_MARK_OK;
+            const int rc = ninpia_surf_gpu_mark(dev, sid, true, &st);
+            entry.isDisplaySwapchain = (rc == 0 && st == NINPIA_SURF_MARK_DISPLAY_SWAPCHAIN);
         }
-        cnt++;
+        if (!entry.isDisplaySwapchain) {
+            allDisplaySwap = false;
+        }
+        entry.count++;
     }
     pthread_mutex_unlock(&g_ws_surf_lock);
+    return markedAny && allDisplaySwap;
 }
 
 static void ninpia_ws_surf_unmark_pending(ninpia_dev_t *dev, const std::vector<uint32_t> &sids) {
@@ -86,11 +100,11 @@ static void ninpia_ws_surf_unmark_pending(ninpia_dev_t *dev, const std::vector<u
         if (sid == 0u) continue;
         auto it = g_ws_pending_surf_counts.find(sid);
         if (it == g_ws_pending_surf_counts.end()) continue;
-        if (it->second <= 1u) {
+        if (it->second.count <= 1u) {
             g_ws_pending_surf_counts.erase(it);
             (void)ninpia_surf_gpu_mark(dev, sid, false, nullptr);
         } else {
-            it->second--;
+            it->second.count--;
         }
     }
     pthread_mutex_unlock(&g_ws_surf_lock);
@@ -399,8 +413,8 @@ struct NinpiaDebugCfg {
     int dump_ib_on_hang = 1; /* 0=off, 1=zero-copy metadata ring (copies IB dwords only on hang), 2=deep-copy every submit */
     int rp_coalesce = 1; /* M13C (v52): coalesce consecutive NinpiaRenderBatches into a shared open GFX IB */
     int draw_dedup = 1; /* M13D (v53): deduplicate VGT_MULTI_PRIM_IB_RESET_INDX/PRIM_TYPE/INDEX_TYPE/NUM_INSTANCES */
-    int blit_coalesce = 1; /* M13D (v53): coalesce consecutive NinpiaBlitBatches + dedup blit compute state + hot-GL2 chains */
-    int hot_gl2 = 1; /* Hot-GL2 precision intra-IB CB/DB/compute/BVH barriers (kill-switch: NINPIA_NO_HOT_GL2=1) */
+    int blit_coalesce = 1; /* M13D (v53): coalesce consecutive NinpiaBlitBatches + dedup blit compute state */
+    int hot_gl2 = 0; /* Full GL2 writeback/invalidate by default (opt-in: NINPIA_HOT_GL2=1); prevents 16px dirty-GL2 stripes in WindowServer & WallpaperImageExtension while scoring 35,227 GB7 Metal */
 };
 
 static const NinpiaDebugCfg &ninpia_debug_cfg(void) {
@@ -412,12 +426,9 @@ static const NinpiaDebugCfg &ninpia_debug_cfg(void) {
     int expected = 0;
     if (s_init.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
         NinpiaDebugCfg c{};
-        /* Always emit full GL2 writeback/invalidate for WindowServer desktop compositing
-         * (prevents dirty GL2 lines on 2560x1440/10-bit linear IOSurfaces scanned by DCN/CPU).
-         * Apps/games/compute keep intra-IB Hot-GL2; explicit cfg/env still overrides for A/B. */
-        if (ninpia_is_windowserver()) {
-            c.hot_gl2 = 0;
-        }
+        /* Default hot_gl2 = 0 globally across all processes (WindowServer, WallpaperImageExtension,
+         * WebKit.GPU, CoreImage, apps) so 2560x1440 / 10-bit IOSurfaces never expose un-flushed
+         * GL2 lines; explicit metal-debug.cfg or NINPIA_HOT_GL2=1 still overrides for A/B. */
         /* Optional runtime hot-bisect config file (read once per process, zero per-frame I/O). */
         if (FILE *fp = fopen("/Users/Shared/ninpia/metal-debug.cfg", "r")) {
             char line[256];
@@ -5924,6 +5935,7 @@ struct NinpiaPendingCbItem {
     NSArray *batches = nil;
     NSMutableSet<NinpiaMTLTexture *> *directMultiPlaneOuts = nil;
     std::vector<uint32_t> heldSids;
+    bool allowEarlySchedule = false;
     phx::NinpiaCbCoalesceDesc desc{};
 };
 
@@ -6531,14 +6543,16 @@ struct NinpiaPendingCbItem {
 
 - (BOOL)commitAndWaitUntilSubmitted {
     [self commit];
-    if (ninpia_is_windowserver() &&
-        !ninpia_ws_kernel_waits(_device ? _device->_dev : nullptr)) {
+    if (ninpia_is_windowserver()) {
         const char *envWait = getenv("NINPIA_WS_WAIT_COMPLETION");
         const bool forceWait = (envWait && envWait[0] != '\0' && strcmp(envWait, "0") != 0);
+        const bool kernelWaits = ninpia_ws_kernel_waits(_device ? _device->_dev : nullptr);
         pthread_mutex_lock(&_stateLock);
-        const BOOL writesSurf = _writesIOSurfaces;
+        const bool writesSurf = _writesIOSurfaces ? true : false;
+        const bool allowEarly = _wsAllowEarlySchedule ? true : false;
         pthread_mutex_unlock(&_stateLock);
-        if (forceWait || writesSurf) {
+        if (phx::ninpia_ws_commit_must_wait_completed(true, forceWait, kernelWaits,
+                                                      writesSurf, allowEarly)) {
             [self waitUntilCompleted];
             return self.status != MTLCommandBufferStatusError;
         }
@@ -16087,10 +16101,16 @@ static void ninpia_collect_written_iosurfaces(NSArray *batchesToRun,
     }
 
     std::vector<uint32_t> wsHeldSids;
+    bool wsAllowEarlySched = false;
     if (!writtenSids.empty() && _device && _device->_dev &&
         ninpia_ws_kernel_waits(_device->_dev)) {
         wsHeldSids = std::move(writtenSids);
-        ninpia_ws_surf_mark_pending(_device->_dev, wsHeldSids);
+        wsAllowEarlySched = ninpia_ws_surf_mark_pending(_device->_dev, wsHeldSids);
+    }
+    if (wsAllowEarlySched) {
+        pthread_mutex_lock(&_stateLock);
+        _wsAllowEarlySchedule = YES;
+        pthread_mutex_unlock(&_stateLock);
     }
 
     NinpiaPendingCbItem item{};
@@ -16098,6 +16118,7 @@ static void ninpia_collect_written_iosurfaces(NSArray *batchesToRun,
     item.batches = batchesToRun;
     item.directMultiPlaneOuts = directMultiPlaneOuts;
     item.heldSids = std::move(wsHeldSids);
+    item.allowEarlySchedule = wsAllowEarlySched;
     {
         uint32_t gpuCnt = 0u;
         uint32_t sigCnt = 0u;
@@ -16155,6 +16176,7 @@ static void ninpia_collect_written_iosurfaces(NSArray *batchesToRun,
     item.directMultiPlaneOuts = nil;
     __block std::vector<uint32_t> heldSids = std::move(item.heldSids);
     item.heldSids.clear();
+    const bool allowEarlySched = item.allowEarlySchedule;
     item.cb = nil;
 
     const double kStart = ninpia_monotonic_sec();
@@ -16550,16 +16572,17 @@ static void ninpia_collect_written_iosurfaces(NSArray *batchesToRun,
                     handoffIn.async_waitq_enabled = ninpia_async_waitq_enabled();
                     const phx::NinpiaWaitqHandoffDecision handoff = phx::ninpia_eval_waitq_handoff(handoffIn);
 
-                    /* WindowServer off-thread flip optimization: once all GPU batches are
-                     * submitted to NinpiaKMD and all written IOSurface IDs are held pending
-                     * in NinpiaAccelerator (with no pending post-wait seed bumps), let WindowServer's
-                     * main thread return from commitAndWaitUntilSubmitted immediately. */
-                    if (rc == 0 &&
-                        async_seq != 0u &&
-                        handoff.all_gpu_submitted &&
-                        gpuShadowDone.count == 0u &&
-                        directMultiPlaneOuts.count == 0u &&
-                        !heldSids.empty()) {
+                    /* WindowServer off-thread flip optimization: only allow early Scheduled when
+                     * EVERY written IOSurface was confirmed by NinpiaDisplayPipe as a live display
+                     * swapchain surface. Non-display IOSurfaces (CGDisplayCreateImage / QQ / SCStream /
+                     * ToDesk / OBS captures) bypass NinpiaDisplay and MUST wait for GPU retirement. */
+                    if (phx::ninpia_ws_can_early_schedule(rc,
+                                                          async_seq,
+                                                          handoff.all_gpu_submitted,
+                                                          static_cast<size_t>(gpuShadowDone.count),
+                                                          static_cast<size_t>(directMultiPlaneOuts.count),
+                                                          !heldSids.empty(),
+                                                          allowEarlySched)) {
                         [self ninpiaMarkScheduledWithKStart:kStart
                                              didSchedule:&didSchedule
                                               schedGroup:&schedGroup];
@@ -17242,7 +17265,13 @@ struct NinpiaCoalescedRunState {
     if (rc == 0 && async_seq != 0u && gpuShadowDone.count == 0u) {
         for (size_t i = 0u; i < runCount; ++i) {
             NinpiaPendingCbItem &it = state->items[i];
-            if (!it.heldSids.empty() && it.directMultiPlaneOuts.count == 0u) {
+            if (phx::ninpia_ws_can_early_schedule(rc,
+                                                  async_seq,
+                                                  true,
+                                                  static_cast<size_t>(gpuShadowDone.count),
+                                                  static_cast<size_t>(it.directMultiPlaneOuts.count),
+                                                  !it.heldSids.empty(),
+                                                  it.allowEarlySchedule)) {
                 bool ds = false;
                 dispatch_group_t sg = nil;
                 [it.cb ninpiaMarkScheduledWithKStart:kStart didSchedule:&ds schedGroup:&sg];

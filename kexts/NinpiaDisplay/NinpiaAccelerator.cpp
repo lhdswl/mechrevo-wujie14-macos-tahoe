@@ -63,6 +63,8 @@ static volatile uint32_t gHeadConsecSurfTmo[NinpiaAMDFramebuffer::kMaxHeads] = {
 static volatile SInt64 gSurfWaitHits = 0;
 static volatile SInt64 gSurfWaitTimeouts = 0;
 static volatile SInt64 gSurfWaitSkips = 0;
+static volatile SInt64 gSurfSwapHits = 0;
+static volatile SInt64 gSurfNonDispSyncs = 0;
 static volatile SInt64 gAsyncFlips = 0;
 static volatile SInt64 gVsyncWaits = 0;
 static volatile SInt64 gHwLatchWaits = 0;
@@ -79,6 +81,7 @@ struct SurfPendingEntry {
 };
 static SurfPendingEntry gSurfTable[kSurfTableCap] = {};
 static uint32_t gSurfActiveCount = 0u;
+static ninpia::display::DisplaySwapchainRing gDisplaySwapRing = {};
 static IOLock *gSurfLock = nullptr;
 
 static int av1CapSysctl SYSCTL_HANDLER_ARGS {
@@ -136,9 +139,9 @@ static int resumeSysctl SYSCTL_HANDLER_ARGS {
 
 static int dispStatSysctl SYSCTL_HANDLER_ARGS {
     (void)oidp; (void)arg1; (void)arg2;
-    char buf[288];
+    char buf[320];
     int n = snprintf(buf, sizeof(buf),
-                     "iop_all=%lld iop_h0=%lld surf_sync=%d surf_waits=%lld surf_tmo=%lld surf_skip=%lld async=%lld vsync=%d(w=%lld,hw_w=%lld,late=%lld)",
+                     "iop_all=%lld iop_h0=%lld surf_sync=%d surf_waits=%lld surf_tmo=%lld surf_skip=%lld async=%lld vsync=%d(w=%lld,hw_w=%lld,late=%lld) swap=%lld/%lld",
                      static_cast<long long>(gIopOkAll),
                      static_cast<long long>(gIopOkH0),
                      gSurfGpuSync,
@@ -149,7 +152,9 @@ static int dispStatSysctl SYSCTL_HANDLER_ARGS {
                      gDispVsync,
                      static_cast<long long>(gVsyncWaits),
                      static_cast<long long>(gHwLatchWaits),
-                     static_cast<long long>(gVsyncLate));
+                     static_cast<long long>(gVsyncLate),
+                     static_cast<long long>(gSurfSwapHits),
+                     static_cast<long long>(gSurfNonDispSyncs));
     if (n < 0) n = 0;
     return SYSCTL_OUT(req, buf, static_cast<size_t>(n) + 1);
 }
@@ -197,6 +202,22 @@ IOReturn NinpiaEventMachine::writeStamp(int idx, vendevtCommandRec*, unsigned in
 IOReturn NinpiaEventMachine::prepareBarrier(vendevtBarrierRec*) { return kIOReturnSuccess; }
 IOReturn NinpiaEventMachine::completeBarrier(vendevtBarrierRec*) { return kIOReturnSuccess; }
 IOReturn NinpiaEventMachine::writeBarrierElement(vendevtBarrierRec*, int, unsigned int) { return kIOReturnSuccess; }
+
+static void recordDisplaySwapchainSid(uint32_t sid) {
+    if (!gSurfLock || sid == 0u)
+        return;
+    IOLockLock(gSurfLock);
+    gDisplaySwapRing.record(sid);
+    IOLockUnlock(gSurfLock);
+}
+
+static void clearDisplaySwapchainRing() {
+    if (!gSurfLock)
+        return;
+    IOLockLock(gSurfLock);
+    gDisplaySwapRing.clear();
+    IOLockUnlock(gSurfLock);
+}
 
 static bool isSurfacePendingLocked(uint32_t sid) {
     if (gSurfActiveCount == 0u || sid == 0u)
@@ -502,12 +523,16 @@ IOReturn NinpiaDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *t
             surf = tx->getPlaneIOSurface(0u, 1u);
         NinpiaAMDFramebuffer *fb = NinpiaAMDFramebuffer::head(fHeadIndex);
         if (surf && fb) {
+            if (fb->isModeSwitching()) {
+                clearDisplaySwapchainRing();
+            }
             if (fb->isDarkPower() || fb->isModeSwitching() ||
                 (fHeadIndex == 0u && NinpiaAMDFramebuffer::isWakeCurtainActive())) {
                 __atomic_store_n(&fFlipCheckHw, false, __ATOMIC_RELEASE);
                 __atomic_store_n(&fFlipVblSeq, 0ull, __ATOMIC_RELEASE);
                 return kIOReturnSuccess;
             }
+            recordDisplaySwapchainSid(surf->getSurfaceID());
             IOMemoryDescriptor *md = surf->getMemoryDescriptor();
             const uint32_t fmt  = surf->getPixelFormat();
             const uint32_t sw   = static_cast<uint32_t>(surf->getWidth());
@@ -1285,9 +1310,9 @@ void NinpiaAccelerator::syncAv1Capabilities(bool enable) {
 
 int NinpiaAccelerator::markSurfaceGpuPending(uint32_t iosurfaceId, uint32_t pending) {
     if (iosurfaceId == 0u)
-        return gSurfGpuSync ? 0 : 1;
+        return ninpia::display::classifySurfaceMarkStatus(gSurfGpuSync != 0, 0u, pending, false);
     if (!gSurfLock || !gSurfGpuSync)
-        return 0;
+        return ninpia::display::kSurfMarkOk;
     IOLockLock(gSurfLock);
     const uint32_t base = ninpia::display::surfTableBucket(iosurfaceId, kSurfTableCap);
     int slot = -1;
@@ -1310,10 +1335,15 @@ int NinpiaAccelerator::markSurfaceGpuPending(uint32_t iosurfaceId, uint32_t pend
         else if (wasPending && !nowPending && gSurfActiveCount > 0u)
             __atomic_sub_fetch(&gSurfActiveCount, 1u, __ATOMIC_RELEASE);
     }
+    const bool isDisplaySwap = (pending != 0u) && gDisplaySwapRing.contains(iosurfaceId);
     if (pending == 0u)
         IOLockWakeup(gSurfLock, &gSurfTable, false);
     IOLockUnlock(gSurfLock);
-    return 0;
+    if (pending != 0u) {
+        if (isDisplaySwap) OSAddAtomic64(1, &gSurfSwapHits);
+        else               OSAddAtomic64(1, &gSurfNonDispSyncs);
+    }
+    return ninpia::display::classifySurfaceMarkStatus(true, iosurfaceId, pending, isDisplaySwap);
 }
 
 int NinpiaAccelerator::resumeDisplayPipes() {
@@ -1321,6 +1351,7 @@ int NinpiaAccelerator::resumeDisplayPipes() {
     if (gSurfLock) {
         IOLockLock(gSurfLock);
         bzero(gSurfTable, sizeof(gSurfTable));
+        gDisplaySwapRing.clear();
         __atomic_store_n(&gSurfActiveCount, 0u, __ATOMIC_RELEASE);
         for (uint32_t i = 0; i < NinpiaAMDFramebuffer::kMaxHeads; i++)
             __atomic_store_n(&gHeadConsecSurfTmo[i], 0u, __ATOMIC_RELEASE);

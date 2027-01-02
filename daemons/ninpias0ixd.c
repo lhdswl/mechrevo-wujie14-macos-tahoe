@@ -923,9 +923,17 @@ static void power_cb(void *refCon, io_service_t service, natural_t msgType, void
     (void)service;
 
     switch (msgType) {
-    case kIOMessageCanSystemSleep:
-        IOAllowPowerChange(gRootPort, (long)msgArg);
+    case kIOMessageCanSystemSleep: {
+        char mode[32];
+        read_sleep_mode(mode, sizeof(mode));
+        if (strcmp(mode, "display") == 0 && access(TEST_LOCK_FILE, F_OK) != 0) {
+            log_msg("canSleep(mode=display): vetoing idle system sleep via IOCancelPowerChange");
+            IOCancelPowerChange(gRootPort, (long)msgArg);
+        } else {
+            IOAllowPowerChange(gRootPort, (long)msgArg);
+        }
         break;
+    }
 
     case kIOMessageSystemWillNotSleep: {
         if (access(TEST_LOCK_FILE, F_OK) == 0) {
